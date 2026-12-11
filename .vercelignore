@@ -1,0 +1,11 @@
+.aistudio/
+.playwright-cli/
+netlify/
+dist/
+coverage/
+node_modules/
+*.log
+.env
+.env.local
+.env.*.local
+public/assets/aistudio/
