@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -2281,6 +2282,8 @@ export default function App() {
         onRequestWithdrawOtp={handleRequestWithdrawOtp}
         onSubmitWithdrawal={handleSubmitCryptoWithdrawal}
       />
+
+      <Analytics />
     </div>
   );
 }
