@@ -671,3 +671,491 @@ export function resolveLedgerSettlementPrice(params: {
     control: params.control,
   });
 }
+
+// ============================================================================
+// UTC-Epoch Hierarchical Dyadic Hash Bridge Deterministic OTC Engine
+// Guarantees identical historical & live OTC candles across reloads and
+// serverless cold starts unless an Admin updates OTC controls.
+// ============================================================================
+
+export interface DeterministicCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
+
+const SEC_15S = 15;
+const SEC_15M = 900;
+const SEC_6H = 21_600;
+const STEPS_15M_PER_6H = 24;
+const STEPS_15S_PER_15M = 60;
+const SUBTICKS_PER_15S = 15;
+
+function splitMix32(x: number): number {
+  let z = (x + 0x9e3779b9) | 0;
+  z = Math.imul(z ^ (z >>> 16), 0x85ebca6b);
+  z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35);
+  z = z ^ (z >>> 16);
+  return (z >>> 0) / 4294967296;
+}
+
+function hashUnit(seedA: number, seedB: number, seedC: number): number {
+  let h = (seedA * 374761393 + seedB * 668265263 + seedC * 1274126177) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return splitMix32(h ^ (h >>> 16));
+}
+
+function getDeterministicSymbolSeed(symbol: AssetSymbol): number {
+  let acc = 2166136261;
+  for (let i = 0; i < symbol.length; i += 1) {
+    acc ^= symbol.charCodeAt(i);
+    acc = Math.imul(acc, 16777619);
+  }
+  return acc | 0;
+}
+
+function getBase6hNodePrice(symbol: AssetSymbol, node6hIdx: number): number {
+  const asset = ASSET_MAP[symbol];
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const hPrev = hashUnit(symSeed, 101, node6hIdx - 1) * 2 - 1;
+  const hCurr = hashUnit(symSeed, 101, node6hIdx) * 2 - 1;
+  const hNext = hashUnit(symSeed, 101, node6hIdx + 1) * 2 - 1;
+  const slowWave = hashUnit(symSeed, 202, Math.floor(node6hIdx / 4)) * 2 - 1;
+  const smoothed = 0.22 * hPrev + 0.44 * hCurr + 0.22 * hNext + 0.12 * slowWave;
+  return asset.basePrice * (1 + smoothed * 0.0042);
+}
+
+const cache15mBlock = new Map<string, Float64Array>();
+const cache15sBlock = new Map<string, Float64Array>();
+
+function setBoundedCache(map: Map<string, Float64Array>, key: string, value: Float64Array, limit: number): void {
+  if (map.size >= limit) {
+    const firstKey = map.keys().next().value;
+    if (firstKey !== undefined) {
+      map.delete(firstKey);
+    }
+  }
+  map.set(key, value);
+}
+
+function get15mNodesFor6hBlock(symbol: AssetSymbol, block6hIdx: number): Float64Array {
+  const cacheKey = `${symbol}:6h:${block6hIdx}`;
+  const cached = cache15mBlock.get(cacheKey);
+  if (cached) return cached;
+
+  const asset = ASSET_MAP[symbol];
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const startPrice = getBase6hNodePrice(symbol, block6hIdx);
+  const endPrice = getBase6hNodePrice(symbol, block6hIdx + 1);
+  const stepAmp = asset.basePrice * 0.00055;
+
+  const cum = new Float64Array(STEPS_15M_PER_6H + 1);
+  cum[0] = 0;
+  for (let i = 1; i <= STEPS_15M_PER_6H; i += 1) {
+    const n1 = hashUnit(symSeed, 303, block6hIdx * 31 + i) * 2 - 1;
+    const n2 = hashUnit(symSeed, 404, block6hIdx * 31 + i * 7) * 2 - 1;
+    const harmonic = Math.sin((block6hIdx * STEPS_15M_PER_6H + i) * 0.65) * 0.35;
+    cum[i] = cum[i - 1] + (n1 * 0.55 + n2 * 0.25 + harmonic * 0.2) * stepAmp;
+  }
+
+  const totalBridgeErr = cum[STEPS_15M_PER_6H];
+  const nodes = new Float64Array(STEPS_15M_PER_6H + 1);
+  for (let i = 0; i <= STEPS_15M_PER_6H; i += 1) {
+    const frac = i / STEPS_15M_PER_6H;
+    const linear = startPrice + (endPrice - startPrice) * frac;
+    nodes[i] = linear + (cum[i] - frac * totalBridgeErr);
+  }
+
+  setBoundedCache(cache15mBlock, cacheKey, nodes, 256);
+  return nodes;
+}
+
+function getBase15mNodePrice(symbol: AssetSymbol, node15mIdx: number): number {
+  const block6hIdx = Math.floor(node15mIdx / STEPS_15M_PER_6H);
+  const localIdx = node15mIdx - block6hIdx * STEPS_15M_PER_6H;
+  const nodes = get15mNodesFor6hBlock(symbol, block6hIdx);
+  return nodes[localIdx];
+}
+
+function get15sBlockBridgeOffsets(symbol: AssetSymbol, block15mIdx: number): Float64Array {
+  const cacheKey = `${symbol}:15m:${block15mIdx}`;
+  const cached = cache15sBlock.get(cacheKey);
+  if (cached) return cached;
+
+  const asset = ASSET_MAP[symbol];
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const startPrice = getBase15mNodePrice(symbol, block15mIdx);
+  const endPrice = getBase15mNodePrice(symbol, block15mIdx + 1);
+  const tickSize = Math.pow(10, -asset.decimals);
+  const barAmp = Math.max(tickSize * 3.5, asset.basePrice * 0.000072);
+
+  // Build realistic alternating impulse/pullback 15s deltas within each 15m bridge
+  const cum = new Float64Array(STEPS_15S_PER_15M + 1);
+  cum[0] = 0;
+  let sameSignRun = 0;
+  let prevSign = 1;
+
+  for (let j = 1; j <= STEPS_15S_PER_15M; j += 1) {
+    const globalIdx = block15mIdx * STEPS_15S_PER_15M + j;
+    const h1 = hashUnit(symSeed, 505, globalIdx) * 2 - 1;
+    const h2 = hashUnit(symSeed, 606, globalIdx * 3 + 17) * 2 - 1;
+    const hMag = hashUnit(symSeed, 707, globalIdx * 5 + 31);
+    const regimeWave = Math.sin(globalIdx * 0.42) * 0.45 + Math.cos(globalIdx * 1.15) * 0.28;
+    let delta = (h1 * 0.48 + h2 * 0.24 + regimeWave * 0.28) * barAmp * (0.55 + hMag * 0.85);
+
+    const sign = delta >= 0 ? 1 : -1;
+    if (sign === prevSign) {
+      sameSignRun += 1;
+    } else {
+      sameSignRun = 1;
+    }
+    // Natural counter-bar pullbacks every 3-4 bars
+    if (sameSignRun >= 4 || (sameSignRun === 3 && Math.abs(h2) > 0.32)) {
+      delta = -prevSign * barAmp * (0.42 + hMag * 0.55);
+      sameSignRun = 1;
+      prevSign = -prevSign;
+    } else {
+      prevSign = sign;
+    }
+    cum[j] = cum[j - 1] + delta;
+  }
+
+  const totalErr = cum[STEPS_15S_PER_15M];
+  // Store [0..60] as pairs or values? Store full price array of 61 elements!
+  const prices = new Float64Array(STEPS_15S_PER_15M + 1);
+  for (let j = 0; j <= STEPS_15S_PER_15M; j += 1) {
+    const frac = j / STEPS_15S_PER_15M;
+    const linear = startPrice + (endPrice - startPrice) * frac;
+    prices[j] = linear + (cum[j] - frac * totalErr);
+  }
+
+  setBoundedCache(cache15sBlock, cacheKey, prices, 1024);
+  return prices;
+}
+
+function getEffectiveSizeScale(
+  mode: OtcCandleSizeMode | undefined,
+  barStartMs: number,
+  controlUpdatedAt: number
+): number {
+  if (!mode || mode === 'MEDIUM' || (controlUpdatedAt > 0 && barStartMs < controlUpdatedAt)) {
+    return 1.0;
+  }
+  return mode === 'SMALL' ? 0.58 : 1.42;
+}
+
+function computeForwardControlDelta(
+  symbol: AssetSymbol,
+  evalMs: number,
+  control: OtcMarketControl
+): number {
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  if (t0 === 0 && control.controlMode === 'NEUTRAL' && control.marketPattern === 'AUTO_MIXED') {
+    return 0;
+  }
+  const dtSec = t0 > 0 ? Math.max(0, (evalMs - t0) / 1000) : Math.max(0, (evalMs % SEC_6H) / 1000);
+  if (dtSec <= 0) return 0;
+
+  const asset = ASSET_MAP[symbol];
+  const tickSize = Math.pow(10, -asset.decimals);
+  const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+  const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
+
+  let offset = 0;
+  const rampIn = Math.min(1, dtSec / 18);
+
+  if (control.marketPattern === 'UPTREND') {
+    const channelBars = Math.min(dtSec / 15, 36);
+    offset += unitVol * (0.48 * channelBars + 1.8 * Math.sin(dtSec * 0.08) * rampIn);
+  } else if (control.marketPattern === 'DOWNTREND') {
+    const channelBars = Math.min(dtSec / 15, 36);
+    offset -= unitVol * (0.48 * channelBars + 1.8 * Math.sin(dtSec * 0.08) * rampIn);
+  } else if (control.marketPattern === 'RANGING') {
+    offset += unitVol * 4.5 * Math.sin(dtSec * 0.055) * rampIn;
+  } else if (control.marketPattern === 'SIDEWAYS') {
+    offset -= unitVol * 1.4 * Math.sin(dtSec * 0.09) * rampIn;
+  }
+
+  if (control.controlMode === 'FORCE_UP') {
+    const biasBars = Math.min(dtSec / 12, 22);
+    offset += unitVol * (0.55 + strength * 0.25) * biasBars * rampIn;
+  } else if (control.controlMode === 'FORCE_DOWN') {
+    const biasBars = Math.min(dtSec / 12, 22);
+    offset -= unitVol * (0.55 + strength * 0.25) * biasBars * rampIn;
+  }
+
+  return offset;
+}
+
+function getBase15sEndpointWithControl(
+  symbol: AssetSymbol,
+  bar15sIdx: number,
+  control: OtcMarketControl
+): number {
+  const block15mIdx = Math.floor(bar15sIdx / STEPS_15S_PER_15M);
+  const localIdx = bar15sIdx - block15mIdx * STEPS_15S_PER_15M;
+  const blockPrices = get15sBlockBridgeOffsets(symbol, block15mIdx);
+  const rawPrice = blockPrices[localIdx];
+
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  const barMs = bar15sIdx * SEC_15S * 1000;
+  const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
+
+  let adjusted = rawPrice;
+  if (sizeScale !== 1.0) {
+    const start15m = blockPrices[0];
+    const end15m = blockPrices[STEPS_15S_PER_15M];
+    const frac = localIdx / STEPS_15S_PER_15M;
+    const linear15m = start15m + (end15m - start15m) * frac;
+    // Scale zero-endpoint 15s bridge fluctuations forward from T0 without disrupting 15m anchor continuity
+    adjusted = linear15m + (rawPrice - linear15m) * sizeScale;
+  }
+
+  if (t0 === 0 || barMs >= t0) {
+    adjusted += computeForwardControlDelta(symbol, barMs, control);
+  }
+  return adjusted;
+}
+
+function getIntrabarSubPoints15s(
+  symbol: AssetSymbol,
+  bar15sIdx: number,
+  control: OtcMarketControl
+): Float64Array {
+  const open = getBase15sEndpointWithControl(symbol, bar15sIdx, control);
+  const close = getBase15sEndpointWithControl(symbol, bar15sIdx + 1, control);
+  const asset = ASSET_MAP[symbol];
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const tickSize = Math.pow(10, -asset.decimals);
+  const barMs = bar15sIdx * SEC_15S * 1000;
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
+  const wickAmp =
+    Math.max(tickSize * 1.5, Math.abs(close - open) * 0.34, asset.basePrice * 0.000024) * sizeScale;
+
+  const smoothScale =
+    control.smoothnessMode === 'NORMAL' ? 1.15 : control.smoothnessMode === 'SMOOTH' ? 0.92 : 0.72;
+
+  const pts = new Float64Array(SUBTICKS_PER_15S + 1);
+  pts[0] = open;
+  pts[SUBTICKS_PER_15S] = close;
+
+  for (let s = 1; s < SUBTICKS_PER_15S; s += 1) {
+    const u = s / SUBTICKS_PER_15S;
+    const bridgeEnv = Math.sin(Math.PI * u); // strictly 0 at u=0 and u=1
+    const hA = hashUnit(symSeed, 808, bar15sIdx * 19 + s) * 2 - 1;
+    const hB = Math.sin((s + (bar15sIdx % 7)) * 0.92) * 0.55;
+    const osc = (hA * 0.62 + hB * 0.38) * wickAmp * smoothScale * bridgeEnv;
+    pts[s] = open + (close - open) * u + osc;
+  }
+
+  return pts;
+}
+
+export function resolveDeterministicOtcEffectiveMs(
+  nowMs: number,
+  control: OtcMarketControl
+): number {
+  if (
+    control.enabled === false &&
+    typeof control.controlUpdatedAt === 'number' &&
+    Number.isFinite(control.controlUpdatedAt) &&
+    control.controlUpdatedAt > 0
+  ) {
+    return Math.min(nowMs, control.controlUpdatedAt);
+  }
+  return nowMs;
+}
+
+export function computeDeterministicOtcPrice(params: {
+  symbol: AssetSymbol;
+  nowMs?: number;
+  control: OtcMarketControl;
+  activeTrades?: readonly ActiveTrade[];
+}): number {
+  const { symbol, nowMs = Date.now(), control, activeTrades = [] } = params;
+  const decimals = ASSET_MAP[symbol].decimals;
+  const tickSize = Math.pow(10, -decimals);
+  const evalMs = resolveDeterministicOtcEffectiveMs(nowMs, control);
+
+  const bar15sIdx = Math.floor(evalMs / (SEC_15S * 1000));
+  const barStartMs = bar15sIdx * SEC_15S * 1000;
+  const frac = Math.max(0, Math.min(0.9999, (evalMs - barStartMs) / (SEC_15S * 1000)));
+  const pts = getIntrabarSubPoints15s(symbol, bar15sIdx, control);
+
+  const pos = frac * SUBTICKS_PER_15S;
+  const idx0 = Math.min(SUBTICKS_PER_15S - 1, Math.floor(pos));
+  const localFrac = pos - idx0;
+  let price = pts[idx0] + (pts[idx0 + 1] - pts[idx0]) * localFrac;
+
+  if (control.enabled !== false && control.controlMode !== 'NEUTRAL' && activeTrades.length > 0) {
+    const exposure = summarizeOtcExposure(symbol, activeTrades, control, evalMs);
+    if (exposure.effectiveBias !== 'NEUTRAL' && exposure.targetBoundaryPrice !== null) {
+      const dirSign = exposure.effectiveBias === 'UP' ? 1 : -1;
+      const dist = (exposure.targetBoundaryPrice - price) * dirSign;
+      if (dist > 0) {
+        const msLeft =
+          exposure.soonestExpiryMs !== null ? Math.max(400, exposure.soonestExpiryMs - evalMs) : 15000;
+        const urgency = msLeft <= 4000 ? 0.85 : msLeft <= 10000 ? 0.55 : 0.32;
+        price = price + dirSign * dist * urgency;
+      }
+    }
+  }
+
+  return roundToDecimals(Math.max(tickSize * 10, price), decimals);
+}
+
+function buildSingle15sCandle(
+  symbol: AssetSymbol,
+  bar15sIdx: number,
+  evalMs: number,
+  control: OtcMarketControl,
+  activeTrades: readonly ActiveTrade[]
+): DeterministicCandle {
+  const asset = ASSET_MAP[symbol];
+  const decimals = asset.decimals;
+  const tickSize = Math.pow(10, -decimals);
+  const barStartMs = bar15sIdx * SEC_15S * 1000;
+  const barEndMs = barStartMs + SEC_15S * 1000;
+  const pts = getIntrabarSubPoints15s(symbol, bar15sIdx, control);
+
+  const open = roundToDecimals(Math.max(tickSize * 10, pts[0]), decimals);
+  const isForming = evalMs >= barStartMs && evalMs < barEndMs;
+
+  if (!isForming) {
+    const close = roundToDecimals(Math.max(tickSize * 10, pts[SUBTICKS_PER_15S]), decimals);
+    let rawHigh = Math.max(open, close);
+    let rawLow = Math.min(open, close);
+    for (let s = 1; s < SUBTICKS_PER_15S; s += 1) {
+      if (pts[s] > rawHigh) rawHigh = pts[s];
+      if (pts[s] < rawLow) rawLow = pts[s];
+    }
+    const { normalCandleBody } = getQuotexTickBounds(decimals, open);
+    const clamped = clampCandleWicks({
+      open,
+      close,
+      rawHigh,
+      rawLow,
+      vol: Math.max(tickSize * 2, normalCandleBody * 0.85),
+      tickSize,
+    });
+    return {
+      time: bar15sIdx * SEC_15S,
+      open,
+      high: Math.max(open, close, roundToDecimals(clamped.high, decimals)),
+      low: Math.min(open, close, roundToDecimals(clamped.low, decimals)),
+      close,
+      volume: Math.round(45 + hashUnit(getDeterministicSymbolSeed(symbol), 909, bar15sIdx) * 130),
+    };
+  }
+
+  // Currently forming bar: evaluate up to evalMs identically to live 250ms ticks
+  const frac = Math.max(0, Math.min(0.9999, (evalMs - barStartMs) / (SEC_15S * 1000)));
+  const maxSub = Math.min(SUBTICKS_PER_15S - 1, Math.floor(frac * SUBTICKS_PER_15S));
+  const currentLive = computeDeterministicOtcPrice({
+    symbol,
+    nowMs: evalMs,
+    control,
+    activeTrades,
+  });
+
+  let rawHigh = Math.max(open, currentLive);
+  let rawLow = Math.min(open, currentLive);
+  for (let s = 1; s <= maxSub; s += 1) {
+    if (pts[s] > rawHigh) rawHigh = pts[s];
+    if (pts[s] < rawLow) rawLow = pts[s];
+  }
+
+  return {
+    time: bar15sIdx * SEC_15S,
+    open,
+    high: Math.max(open, currentLive, roundToDecimals(rawHigh, decimals)),
+    low: Math.min(open, currentLive, roundToDecimals(Math.max(tickSize * 10, rawLow), decimals)),
+    close: currentLive,
+    volume: Math.round(45 + hashUnit(getDeterministicSymbolSeed(symbol), 909, bar15sIdx) * 130),
+  };
+}
+
+function aggregateDeterministic15sBars(
+  bars15s: readonly DeterministicCandle[],
+  intervalSeconds: number
+): DeterministicCandle[] {
+  if (intervalSeconds <= SEC_15S) {
+    return bars15s.slice();
+  }
+  const buckets = new Map<number, DeterministicCandle>();
+  for (const b of bars15s) {
+    const bucketTime = Math.floor(b.time / intervalSeconds) * intervalSeconds;
+    const prev = buckets.get(bucketTime);
+    if (!prev) {
+      buckets.set(bucketTime, { ...b, time: bucketTime });
+    } else {
+      prev.high = Math.max(prev.high, b.high);
+      prev.low = Math.min(prev.low, b.low);
+      prev.close = b.close;
+      prev.volume = (prev.volume ?? 0) + (b.volume ?? 0);
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+export function buildDeterministicOtcCandles(params: {
+  symbol: AssetSymbol;
+  timeframe: '15s' | '1m' | '5m';
+  count?: number;
+  nowMs?: number;
+  control: OtcMarketControl;
+  activeTrades?: readonly ActiveTrade[];
+}): DeterministicCandle[] {
+  const { symbol, timeframe, count = 160, nowMs = Date.now(), control, activeTrades = [] } = params;
+  const intervalSeconds = timeframe === '15s' ? 15 : timeframe === '5m' ? 300 : 60;
+  const evalMs = resolveDeterministicOtcEffectiveMs(nowMs, control);
+  const currentBucketSec = Math.floor(evalMs / 1000 / intervalSeconds) * intervalSeconds;
+  const startBucketSec = currentBucketSec - (Math.max(10, count) - 1) * intervalSeconds;
+
+  const first15sIdx = Math.floor(startBucketSec / SEC_15S);
+  const last15sIdx = Math.floor(evalMs / (SEC_15S * 1000));
+
+  const bars15s: DeterministicCandle[] = [];
+  for (let idx = first15sIdx; idx <= last15sIdx; idx += 1) {
+    bars15s.push(buildSingle15sCandle(symbol, idx, evalMs, control, activeTrades));
+  }
+
+  return aggregateDeterministic15sBars(bars15s, intervalSeconds).slice(-Math.max(10, count));
+}
+
+export function computeDeterministicOtcLiveBar(params: {
+  symbol: AssetSymbol;
+  timeframe: '15s' | '1m' | '5m';
+  nowMs?: number;
+  control: OtcMarketControl;
+  activeTrades?: readonly ActiveTrade[];
+}): DeterministicCandle {
+  const { symbol, timeframe, nowMs = Date.now(), control, activeTrades = [] } = params;
+  const intervalSeconds = timeframe === '15s' ? 15 : timeframe === '5m' ? 300 : 60;
+  const evalMs = resolveDeterministicOtcEffectiveMs(nowMs, control);
+  const currentBucketSec = Math.floor(evalMs / 1000 / intervalSeconds) * intervalSeconds;
+  const first15sIdx = Math.floor(currentBucketSec / SEC_15S);
+  const last15sIdx = Math.floor(evalMs / (SEC_15S * 1000));
+
+  const bars15s: DeterministicCandle[] = [];
+  for (let idx = first15sIdx; idx <= last15sIdx; idx += 1) {
+    bars15s.push(buildSingle15sCandle(symbol, idx, evalMs, control, activeTrades));
+  }
+
+  const aggregated = aggregateDeterministic15sBars(bars15s, intervalSeconds);
+  return aggregated[aggregated.length - 1] ?? buildSingle15sCandle(symbol, last15sIdx, evalMs, control, activeTrades);
+}
+

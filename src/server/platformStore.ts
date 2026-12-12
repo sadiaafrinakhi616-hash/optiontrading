@@ -101,6 +101,7 @@ export interface PlatformData {
   otpSettings?: OtpSecuritySettings;
   hasLocalPaymentEdits?: boolean;
   hasLocalSettingsEdits?: boolean;
+  settingsUpdatedAt?: number;
 }
 
 const CURRENT_OTC_CONTROL_VERSION = 2;
@@ -211,6 +212,11 @@ function normalizeOtcControls(raw: unknown): OtcControlMap {
         candleSizeMode: isValidOtcCandleSizeMode(item.candleSizeMode)
           ? item.candleSizeMode
           : 'MEDIUM',
+        ...(typeof item.controlUpdatedAt === 'number' &&
+        Number.isFinite(item.controlUpdatedAt) &&
+        item.controlUpdatedAt >= 0
+          ? { controlUpdatedAt: Math.floor(item.controlUpdatedAt) }
+          : {}),
       };
     }
   }
@@ -444,6 +450,12 @@ function loadPlatformData(): PlatformData {
         otpSettings: normalizeOtpSettings(raw.otpSettings),
         hasLocalPaymentEdits: Boolean(raw.hasLocalPaymentEdits),
         hasLocalSettingsEdits: Boolean(raw.hasLocalSettingsEdits),
+        settingsUpdatedAt:
+          typeof raw.settingsUpdatedAt === 'number' &&
+          Number.isFinite(raw.settingsUpdatedAt) &&
+          raw.settingsUpdatedAt >= 0
+            ? Math.floor(raw.settingsUpdatedAt)
+            : 0,
       };
       if (needsMigrationSave) {
         savePlatformData(loaded);
@@ -473,6 +485,7 @@ function loadPlatformData(): PlatformData {
     otpSettings: { ...DEFAULT_OTP_SECURITY_SETTINGS },
     hasLocalPaymentEdits: false,
     hasLocalSettingsEdits: false,
+    settingsUpdatedAt: 0,
   };
   savePlatformData(initial);
   return initial;
@@ -661,6 +674,10 @@ export function updateOtpSecuritySettings(
   return { ...next };
 }
 
+export function getSettingsUpdatedAt(): number {
+  return platformCache.settingsUpdatedAt ?? 0;
+}
+
 export function getAssetPayouts(): AssetPayoutMap {
   return { ...platformCache.assetPayouts };
 }
@@ -671,7 +688,7 @@ export function getAssetPayout(symbol: AssetSymbol): number {
 
 export function updateAssetPayouts(
   updates: Partial<Record<AssetSymbol, unknown>>
-): { valid: true; payouts: AssetPayoutMap } | { valid: false; error: string } {
+): { valid: true; payouts: AssetPayoutMap; settingsUpdatedAt: number } | { valid: false; error: string } {
   const next = { ...platformCache.assetPayouts };
   let touched = false;
   for (const [key, value] of Object.entries(updates)) {
@@ -691,10 +708,12 @@ export function updateAssetPayouts(
   if (!touched) {
     return { valid: false, error: 'Provide at least one asset payout percentage to update.' };
   }
+  const now = Date.now();
   platformCache.assetPayouts = next;
   platformCache.hasLocalSettingsEdits = true;
+  platformCache.settingsUpdatedAt = now;
   savePlatformData();
-  return { valid: true, payouts: { ...next } };
+  return { valid: true, payouts: { ...next }, settingsUpdatedAt: now };
 }
 
 export function getOtcControls(): OtcControlMap {
@@ -719,9 +738,10 @@ export function updateOtcControl(
     marketPattern?: unknown;
     smoothnessMode?: unknown;
     candleSizeMode?: unknown;
-  }
+  },
+  overrideTimestamp?: number
 ):
-  | { ok: true; control: OtcMarketControl; otcControls: OtcControlMap }
+  | { ok: true; control: OtcMarketControl; otcControls: OtcControlMap; settingsUpdatedAt: number }
   | { ok: false; status: number; error: string } {
   if (!isOtcSymbol(symbol)) {
     return { ok: false, status: 400, error: 'Unsupported OTC market symbol.' };
@@ -767,13 +787,17 @@ export function updateOtcControl(
     next.candleSizeMode = updates.candleSizeMode;
   }
 
+  const now = typeof overrideTimestamp === 'number' && overrideTimestamp > 0 ? overrideTimestamp : Date.now();
+  next.controlUpdatedAt = now;
   platformCache.otcControls[symbol] = next;
   platformCache.hasLocalSettingsEdits = true;
+  platformCache.settingsUpdatedAt = now;
   savePlatformData();
   return {
     ok: true,
     control: { ...next },
     otcControls: getOtcControls(),
+    settingsUpdatedAt: now,
   };
 }
 
@@ -784,13 +808,14 @@ export function updateAllOtcControls(updates: {
   smoothnessMode?: unknown;
   candleSizeMode?: unknown;
 }):
-  | { ok: true; otcControls: OtcControlMap }
+  | { ok: true; otcControls: OtcControlMap; settingsUpdatedAt: number }
   | { ok: false; status: number; error: string } {
+  const now = Date.now();
   for (const sym of OTC_SYMBOLS) {
-    const res = updateOtcControl(sym, updates);
+    const res = updateOtcControl(sym, updates, now);
     if (!res.ok) return res;
   }
-  return { ok: true, otcControls: getOtcControls() };
+  return { ok: true, otcControls: getOtcControls(), settingsUpdatedAt: now };
 }
 
 export function getPaymentMethods(): PaymentMethodConfig[] {
@@ -1458,12 +1483,43 @@ export function applyCloudPaymentMethods(
 }
 
 export function applyCloudPlatformSettings(
-  cloudSettings: { payouts?: unknown; otcControls?: unknown } | null,
+  cloudSettings: {
+    payouts?: unknown;
+    otcControls?: unknown;
+    settingsUpdatedAt?: unknown;
+  } | null,
   options: { forceCloudOverwrite?: boolean } = {}
 ): boolean {
   if (!cloudSettings) return false;
-  if (!options.forceCloudOverwrite && platformCache.hasLocalSettingsEdits) {
-    return false;
+
+  const nextOtc =
+    cloudSettings.otcControls && typeof cloudSettings.otcControls === 'object'
+      ? normalizeOtcControls(cloudSettings.otcControls)
+      : null;
+
+  let maxCtrlTs = 0;
+  if (nextOtc) {
+    for (const sym of OTC_SYMBOLS) {
+      const ts = nextOtc[sym]?.controlUpdatedAt ?? 0;
+      if (ts > maxCtrlTs) maxCtrlTs = ts;
+    }
+  }
+  const rawSettingsTs =
+    typeof cloudSettings.settingsUpdatedAt === 'number' &&
+    Number.isFinite(cloudSettings.settingsUpdatedAt) &&
+    cloudSettings.settingsUpdatedAt >= 0
+      ? Math.floor(cloudSettings.settingsUpdatedAt)
+      : 0;
+  const cloudUpdatedAt = Math.max(rawSettingsTs, maxCtrlTs);
+  const localUpdatedAt = platformCache.settingsUpdatedAt ?? 0;
+
+  if (!options.forceCloudOverwrite) {
+    if (cloudUpdatedAt > 0 && localUpdatedAt > cloudUpdatedAt) {
+      return false;
+    }
+    if (cloudUpdatedAt === 0 && platformCache.hasLocalSettingsEdits) {
+      return false;
+    }
   }
 
   let changed = false;
@@ -1474,12 +1530,16 @@ export function applyCloudPlatformSettings(
       changed = true;
     }
   }
-  if (cloudSettings.otcControls && typeof cloudSettings.otcControls === 'object') {
-    const nextOtc = normalizeOtcControls(cloudSettings.otcControls);
-    if (JSON.stringify(nextOtc) !== JSON.stringify(platformCache.otcControls)) {
-      platformCache.otcControls = nextOtc;
-      changed = true;
-    }
+  if (nextOtc && JSON.stringify(nextOtc) !== JSON.stringify(platformCache.otcControls)) {
+    platformCache.otcControls = nextOtc;
+    changed = true;
+  }
+  if (cloudUpdatedAt > localUpdatedAt) {
+    platformCache.settingsUpdatedAt = cloudUpdatedAt;
+    platformCache.hasLocalSettingsEdits = false;
+    changed = true;
+  } else if (changed) {
+    platformCache.hasLocalSettingsEdits = false;
   }
   if (changed) {
     savePlatformData();

@@ -85,6 +85,7 @@ export interface CloudPaymentMethodPayload {
 export interface CloudPlatformSettingsPayload {
   payouts: AssetPayoutMap;
   otcControls: OtcControlMap;
+  settingsUpdatedAt?: number;
   isPublicCatalog: true;
   updatedByUid: string;
 }
@@ -467,6 +468,7 @@ export function cloudWalletRequestDocToItem(
 export function sanitizePlatformSettingsForCloud(params: {
   payouts: AssetPayoutMap;
   otcControls: OtcControlMap;
+  settingsUpdatedAt?: number;
   uid: string;
 }): CloudPlatformSettingsPayload | null {
   const cleanUid = clampString(params.uid, 128);
@@ -480,9 +482,19 @@ export function sanitizePlatformSettingsForCloud(params: {
     }
   }
 
+  let maxControlUpdatedAt = 0;
   const otcControls = Object.fromEntries(
     OTC_SYMBOLS.map((sym: OtcSymbol) => {
       const src = params.otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym];
+      const controlUpdatedAt =
+        typeof src.controlUpdatedAt === 'number' &&
+        Number.isFinite(src.controlUpdatedAt) &&
+        src.controlUpdatedAt >= 0
+          ? Math.floor(src.controlUpdatedAt)
+          : undefined;
+      if (controlUpdatedAt && controlUpdatedAt > maxControlUpdatedAt) {
+        maxControlUpdatedAt = controlUpdatedAt;
+      }
       return [
         sym,
         {
@@ -505,14 +517,29 @@ export function sanitizePlatformSettingsForCloud(params: {
           candleSizeMode: isValidOtcCandleSizeMode(src.candleSizeMode)
             ? src.candleSizeMode
             : 'MEDIUM',
+          ...(controlUpdatedAt !== undefined ? { controlUpdatedAt } : {}),
         },
       ];
     })
   ) as OtcControlMap;
 
+  const explicitUpdatedAt =
+    typeof params.settingsUpdatedAt === 'number' &&
+    Number.isFinite(params.settingsUpdatedAt) &&
+    params.settingsUpdatedAt >= 0
+      ? Math.floor(params.settingsUpdatedAt)
+      : undefined;
+  const settingsUpdatedAt =
+    explicitUpdatedAt !== undefined
+      ? explicitUpdatedAt
+      : maxControlUpdatedAt > 0
+        ? maxControlUpdatedAt
+        : Date.now();
+
   return {
     payouts,
     otcControls,
+    settingsUpdatedAt,
     isPublicCatalog: true,
     updatedByUid: cleanUid,
   };

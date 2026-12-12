@@ -42,6 +42,7 @@ import {
   loadPlatformSettingsFromCloud,
   loadUserAccountFromCloud,
   saveUserAccountToCloud,
+  subscribePlatformSettingsFromCloud,
 } from './utils/firebaseConfigStore';
 import { playTradeSound, primeTradeAudio } from './utils/sound';
 import {
@@ -316,6 +317,7 @@ export default function App() {
   );
   const [payouts, setPayouts] = useState<AssetPayoutMap>({ ...DEFAULT_ASSET_PAYOUTS });
   const [otcControls, setOtcControls] = useState<OtcControlMap>({ ...DEFAULT_OTC_CONTROLS });
+  const settingsUpdatedAtRef = useRef<number>(0);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
     DEFAULT_PAYMENT_METHODS
   );
@@ -547,21 +549,49 @@ export default function App() {
     });
   }, []);
 
-  const applyAccountState = useCallback((data: AccountState) => {
-    if (typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
-      setClockOffsetMs(data.serverTime - Date.now());
-    }
-    if (data.payouts) {
-      setPayouts(data.payouts);
-    }
-    if (data.otcControls) {
-      setOtcControls(data.otcControls);
-    }
-    if (Array.isArray(data.paymentMethods) && data.paymentMethods.length > 0) {
-      setPaymentMethods(data.paymentMethods);
-    }
-    setAccount(data);
-  }, []);
+  const applySettingsWithTimestamp = useCallback(
+    (next: {
+      payouts?: AssetPayoutMap;
+      otcControls?: OtcControlMap;
+      settingsUpdatedAt?: number;
+    }) => {
+      const incomingTs =
+        typeof next.settingsUpdatedAt === 'number' && Number.isFinite(next.settingsUpdatedAt)
+          ? next.settingsUpdatedAt
+          : 0;
+      if (incomingTs > 0 && settingsUpdatedAtRef.current > incomingTs) {
+        return;
+      }
+      if (incomingTs > settingsUpdatedAtRef.current) {
+        settingsUpdatedAtRef.current = incomingTs;
+      }
+      if (next.payouts) {
+        setPayouts(next.payouts);
+      }
+      if (next.otcControls) {
+        setOtcControls(next.otcControls);
+      }
+    },
+    []
+  );
+
+  const applyAccountState = useCallback(
+    (data: AccountState) => {
+      if (typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
+        setClockOffsetMs(data.serverTime - Date.now());
+      }
+      applySettingsWithTimestamp({
+        payouts: data.payouts,
+        otcControls: data.otcControls,
+        settingsUpdatedAt: data.settingsUpdatedAt,
+      });
+      if (Array.isArray(data.paymentMethods) && data.paymentMethods.length > 0) {
+        setPaymentMethods(data.paymentMethods);
+      }
+      setAccount(data);
+    },
+    [applySettingsWithTimestamp]
+  );
 
   const hydratePublicFirestoreFallback = useCallback(async () => {
     try {
@@ -573,11 +603,12 @@ export default function App() {
       if (cloudMethods && cloudMethods.length > 0) {
         setPaymentMethods(cloudMethods);
       }
-      if (cloudSettings?.payouts) {
-        setPayouts(cloudSettings.payouts);
-      }
-      if (cloudSettings?.otcControls) {
-        setOtcControls(cloudSettings.otcControls);
+      if (cloudSettings) {
+        applySettingsWithTimestamp({
+          payouts: cloudSettings.payouts,
+          otcControls: cloudSettings.otcControls,
+          settingsUpdatedAt: cloudSettings.settingsUpdatedAt,
+        });
       }
       if (cloudNotifications && cloudNotifications.length > 0) {
         setNotifications(cloudNotifications);
@@ -585,7 +616,7 @@ export default function App() {
     } catch {
       // Non-fatal fallback
     }
-  }, []);
+  }, [applySettingsWithTimestamp]);
 
   const refreshWalletRequests = useCallback(async () => {
     try {
@@ -889,6 +920,7 @@ export default function App() {
         const parsed = await parseApiResponse<{
           tickers?: Record<AssetSymbol, { price: number; change24h: number }>;
           otcControls?: OtcControlMap;
+          settingsUpdatedAt?: number;
           otcFeedMode?: 'EXTERNAL_API_LIVE' | 'SMOOTH_INTERNAL_ENGINE';
           forexMarketStatus?: { open: boolean; reason: string };
           notifications?: AdminBroadcastNotification[];
@@ -927,7 +959,10 @@ export default function App() {
           });
         }
         if (data.otcControls) {
-          setOtcControls(data.otcControls);
+          applySettingsWithTimestamp({
+            otcControls: data.otcControls,
+            settingsUpdatedAt: data.settingsUpdatedAt,
+          });
         }
         if (
           data.otcFeedMode === 'EXTERNAL_API_LIVE' ||
@@ -952,7 +987,14 @@ export default function App() {
       window.removeEventListener('online', handleVisibilityOrOnline);
       document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
     };
-  }, [bootstrapSessionAndMarket]);
+  }, [applySettingsWithTimestamp, bootstrapSessionAndMarket]);
+
+  useEffect(() => {
+    const unsubscribe = subscribePlatformSettingsFromCloud((cloudSettings) => {
+      applySettingsWithTimestamp(cloudSettings);
+    });
+    return () => unsubscribe();
+  }, [applySettingsWithTimestamp]);
 
   const settleExpiredTradesLocally = useCallback(() => {
     const now = Date.now();
@@ -1736,8 +1778,12 @@ export default function App() {
       <AdminDashboard
         userSessionToken={authTokenRef.current}
         onBackToTrade={handleBackFromAdmin}
-        onPayoutsUpdated={setPayouts}
-        onOtcControlsUpdated={setOtcControls}
+        onPayoutsUpdated={(nextPayouts, nextUpdatedAt) =>
+          applySettingsWithTimestamp({ payouts: nextPayouts, settingsUpdatedAt: nextUpdatedAt })
+        }
+        onOtcControlsUpdated={(nextControls, nextUpdatedAt) =>
+          applySettingsWithTimestamp({ otcControls: nextControls, settingsUpdatedAt: nextUpdatedAt })
+        }
         onPaymentMethodsUpdated={setPaymentMethods}
         onNotificationsUpdated={setNotifications}
         onOtpSettingsUpdated={setOtpSettings}

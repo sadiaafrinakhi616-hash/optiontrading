@@ -3,13 +3,16 @@ import {
   DEFAULT_OTC_CONTROLS,
   TIMEFRAME_OPTIONS,
   isOtcSymbol,
+  type ActiveTrade,
   type AssetSymbol,
   type OtcMarketControl,
   type Timeframe,
 } from '../shared/trading.ts';
 import {
   SmoothOTCEngine,
+  buildDeterministicOtcCandles,
   clampCandleWicks,
+  computeDeterministicOtcLiveBar,
   roundToDecimals,
   type OtcExposureSummary,
 } from '../shared/otcEngine.ts';
@@ -189,6 +192,7 @@ export function stepClientFallbackCandle(params: {
   nowMs?: number;
   control?: OtcMarketControl;
   exposure?: OtcExposureSummary;
+  activeTrades?: readonly ActiveTrade[];
   anchorPrice?: number;
   targetPrice?: number | null;
 }): Candle {
@@ -200,6 +204,7 @@ export function stepClientFallbackCandle(params: {
     nowMs = Date.now(),
     control: providedControl,
     exposure: providedExposure,
+    activeTrades = [],
     anchorPrice: providedAnchorPrice,
     targetPrice,
   } = params;
@@ -214,6 +219,19 @@ export function stepClientFallbackCandle(params: {
     typeof providedAnchorPrice === 'number' && Number.isFinite(providedAnchorPrice) && providedAnchorPrice > 0
       ? providedAnchorPrice
       : asset.basePrice;
+
+  if (
+    isOtcSymbol(symbol) &&
+    !(typeof targetPrice === 'number' && Number.isFinite(targetPrice) && targetPrice > 0)
+  ) {
+    return computeDeterministicOtcLiveBar({
+      symbol,
+      timeframe,
+      nowMs,
+      control,
+      activeTrades,
+    });
+  }
 
   const bucket = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
   const isSameBucket = prevBar.time === bucket;
@@ -263,8 +281,22 @@ export function buildClientFallbackCandles(
   symbol: AssetSymbol,
   timeframe: Timeframe,
   count = 140,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  controlOverride?: OtcMarketControl,
+  activeTrades: readonly ActiveTrade[] = []
 ): Candle[] {
+  if (isOtcSymbol(symbol)) {
+    const control = controlOverride ?? DEFAULT_OTC_CONTROLS[symbol];
+    return buildDeterministicOtcCandles({
+      symbol,
+      timeframe,
+      count,
+      nowMs,
+      control,
+      activeTrades,
+    });
+  }
+
   const asset = ASSET_MAP[symbol];
   const stepSec = getTimeframeSeconds(timeframe);
   const tickSize = Math.pow(10, -asset.decimals);

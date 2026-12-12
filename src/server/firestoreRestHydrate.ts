@@ -183,6 +183,7 @@ export async function fetchCloudPaymentMethodsRest(): Promise<
 export async function fetchCloudPlatformSettingsRest(): Promise<{
   payouts?: Record<string, unknown>;
   otcControls?: Record<string, unknown>;
+  settingsUpdatedAt?: number;
 } | null> {
   const cfg = readFirebaseClientConfig();
   if (!cfg) return null;
@@ -207,6 +208,10 @@ export async function fetchCloudPlatformSettingsRest(): Promise<{
     otcControls:
       decoded.otcControls && typeof decoded.otcControls === 'object'
         ? (decoded.otcControls as Record<string, unknown>)
+        : undefined,
+    settingsUpdatedAt:
+      typeof decoded.settingsUpdatedAt === 'number' && Number.isFinite(decoded.settingsUpdatedAt)
+        ? decoded.settingsUpdatedAt
         : undefined,
   };
 }

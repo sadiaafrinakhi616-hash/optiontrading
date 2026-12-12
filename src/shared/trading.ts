@@ -438,6 +438,7 @@ export interface OtcMarketControl {
   marketPattern: OtcMarketPattern;
   smoothnessMode: OtcSmoothnessMode;
   candleSizeMode: OtcCandleSizeMode;
+  controlUpdatedAt?: number;
 }
 
 export type OtcControlMap = Record<OtcSymbol, OtcMarketControl>;
@@ -1145,6 +1146,8 @@ export interface AccountState {
   payouts?: AssetPayoutMap;
   otcControls?: OtcControlMap;
   paymentMethods?: PaymentMethodConfig[];
+  ledgerUpdatedAt?: number;
+  settingsUpdatedAt?: number;
   serverTime: number;
 }
 

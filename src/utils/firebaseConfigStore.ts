@@ -11,6 +11,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -198,6 +199,7 @@ export async function loadPaymentMethodsFromCloud(): Promise<
 export async function loadPlatformSettingsFromCloud(): Promise<{
   payouts?: AssetPayoutMap;
   otcControls?: OtcControlMap;
+  settingsUpdatedAt?: number;
 } | null> {
   const path = 'platformConfig/settings';
   try {
@@ -206,14 +208,51 @@ export async function loadPlatformSettingsFromCloud(): Promise<{
     const data = snap.data() as {
       payouts?: AssetPayoutMap;
       otcControls?: OtcControlMap;
+      settingsUpdatedAt?: number;
     };
     return {
       payouts: data.payouts,
       otcControls: data.otcControls,
+      settingsUpdatedAt:
+        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+          ? data.settingsUpdatedAt
+          : undefined,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribePlatformSettingsFromCloud(
+  onData: (data: {
+    payouts?: AssetPayoutMap;
+    otcControls?: OtcControlMap;
+    settingsUpdatedAt?: number;
+  }) => void
+): () => void {
+  const ref = doc(db, 'platformConfig', 'settings');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as {
+        payouts?: AssetPayoutMap;
+        otcControls?: OtcControlMap;
+        settingsUpdatedAt?: number;
+      };
+      onData({
+        payouts: data.payouts,
+        otcControls: data.otcControls,
+        settingsUpdatedAt:
+          typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+            ? data.settingsUpdatedAt
+            : undefined,
+      });
+    },
+    () => {
+      // Ignore transient listener errors; REST polling remains active as fallback
+    }
+  );
 }
 
 export async function savePaymentMethodToCloud(
@@ -317,11 +356,17 @@ export async function deletePaymentMethodFromCloud(methodId: string): Promise<vo
 
 export async function savePlatformSettingsToCloud(
   payouts: AssetPayoutMap,
-  otcControls: OtcControlMap
+  otcControls: OtcControlMap,
+  settingsUpdatedAt?: number
 ): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) return;
-  const payload = sanitizePlatformSettingsForCloud({ payouts, otcControls, uid });
+  const payload = sanitizePlatformSettingsForCloud({
+    payouts,
+    otcControls,
+    settingsUpdatedAt,
+    uid,
+  });
   if (!payload) return;
 
   const docPath = 'platformConfig/settings';
@@ -335,6 +380,16 @@ export async function savePlatformSettingsToCloud(
         updatedAt: serverTimestamp(),
       });
     } else {
+      const existingData = existing.data() as { settingsUpdatedAt?: unknown } | undefined;
+      const existingUpdatedAt =
+        typeof existingData?.settingsUpdatedAt === 'number' &&
+        Number.isFinite(existingData.settingsUpdatedAt)
+          ? existingData.settingsUpdatedAt
+          : 0;
+      const incomingUpdatedAt = payload.settingsUpdatedAt ?? 0;
+      if (existingUpdatedAt > 0 && incomingUpdatedAt > 0 && existingUpdatedAt > incomingUpdatedAt) {
+        return;
+      }
       await updateDoc(ref, {
         ...payload,
         updatedAt: serverTimestamp(),

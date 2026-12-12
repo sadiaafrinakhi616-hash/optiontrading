@@ -138,6 +138,7 @@ import {
   getPaymentMethods,
   getPublicNotifications,
   getRequestsForUser,
+  getSettingsUpdatedAt,
   isMarketEnabled,
   markCloudSynced,
   mergeCloudBonusCodes,
@@ -176,7 +177,6 @@ import {
   initializeMarketBooks,
   latestMarketPrices,
   refreshLiveFxAnchors,
-  regenerateOtcCandleBooks,
   stepSimulatedMarkets,
   subscribeMarketStream,
 } from './marketEngine.ts';
@@ -523,6 +523,8 @@ export async function createBrokerApp(
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
       paymentMethods: getPaymentMethods(),
+      ledgerUpdatedAt: target.ledgerUpdatedAt ?? 0,
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       serverTime: nowMs,
     };
   }
@@ -922,12 +924,12 @@ export async function createBrokerApp(
 
   async function hydratePlatformFromCloud(force = false): Promise<void> {
     const now = Date.now();
-    const publicFresh = !force && cloudHydratedOnce && now - lastCloudHydrationAt < 60_000;
+    const publicFresh = !force && cloudHydratedOnce && now - lastCloudHydrationAt < 2_000;
     const adminFresh =
       !force &&
       (cloudAdminHydratedOnce
-        ? now - lastCloudAdminHydrationAt < 60_000
-        : now - lastCloudAdminHydrationAt < 5_000);
+        ? now - lastCloudAdminHydrationAt < 15_000
+        : now - lastCloudAdminHydrationAt < 4_000);
     if (publicFresh && adminFresh) {
       return;
     }
@@ -1618,6 +1620,7 @@ export async function createBrokerApp(
   });
 
   app.get('/api/market/tickers', async (req, res) => {
+    await hydratePlatformFromCloud();
     maybeLazyStepMarkets();
     const symbolParam = req.query.symbol;
     const intervalParam = req.query.interval as Timeframe | undefined;
@@ -1627,22 +1630,24 @@ export async function createBrokerApp(
         : '1m';
 
     let activeBar: Candle | null = null;
+    const allLiveTrades = getAllPlatformLiveActiveTrades();
     if (isValidAssetSymbol(symbolParam)) {
       if (isRealMarketSymbol(symbolParam)) {
         const realCandles = await getRealForexCandles(symbolParam, interval);
         activeBar = realCandles.length > 0 ? realCandles[realCandles.length - 1] : null;
       } else {
-        const otcCandles = getEngineCandles(symbolParam, interval);
+        const otcCandles = getEngineCandles(symbolParam, interval, allLiveTrades);
         activeBar = otcCandles.length > 0 ? otcCandles[otcCandles.length - 1] : null;
       }
     }
 
     res.json({
-      tickers: getCombinedMarketTickers(),
+      tickers: getCombinedMarketTickers(allLiveTrades),
       bar: activeBar,
       symbol: isValidAssetSymbol(symbolParam) ? symbolParam : undefined,
       interval: isValidAssetSymbol(symbolParam) ? interval : undefined,
       otcControls: getOtcControls(),
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       otcFeedMode: getOtcExternalFeedStatus().mode,
       forexMarketStatus: isForexMarketOpenUtc(),
       notifications: getPublicNotifications(),
@@ -1747,6 +1752,7 @@ export async function createBrokerApp(
   });
 
   app.get('/api/market/klines', async (req, res) => {
+    await hydratePlatformFromCloud();
     maybeLazyStepMarkets();
     const symbolParam = req.query.symbol;
     const intervalParam = req.query.interval as Timeframe | undefined;
@@ -1777,7 +1783,7 @@ export async function createBrokerApp(
       return;
     }
 
-    const candles = getEngineCandles(symbolParam, interval);
+    const candles = getEngineCandles(symbolParam, interval, getAllPlatformLiveActiveTrades());
     res.json({
       symbol: symbolParam,
       interval,
@@ -2538,6 +2544,7 @@ export async function createBrokerApp(
       withdrawals: requests.withdrawals,
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       otcExposures: getAdminOtcExposures(liveActiveTrades),
       otcFeedStatus: getOtcExternalFeedStatus(),
       paymentMethods: getPaymentMethods(),
@@ -2738,6 +2745,7 @@ export async function createBrokerApp(
       paymentMethods: getPaymentMethods(),
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       traders: getAdminCloudExportTraders(),
       walletRequests: getAdminCloudExportWalletRequests(),
       notifications: getPublicNotifications(),
@@ -2755,6 +2763,7 @@ export async function createBrokerApp(
       paymentMethods?: unknown;
       payouts?: unknown;
       otcControls?: unknown;
+      settingsUpdatedAt?: unknown;
       traders?: unknown;
       userAccounts?: unknown;
       walletRequests?: unknown;
@@ -2781,7 +2790,11 @@ export async function createBrokerApp(
     }
     if (body.payouts || body.otcControls) {
       settingsApplied = applyCloudPlatformSettings(
-        { payouts: body.payouts, otcControls: body.otcControls },
+        {
+          payouts: body.payouts,
+          otcControls: body.otcControls,
+          settingsUpdatedAt: body.settingsUpdatedAt,
+        },
         { forceCloudOverwrite }
       );
     }
@@ -2849,6 +2862,7 @@ export async function createBrokerApp(
       paymentMethods: getPaymentMethods(),
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       traders: getAdminRegisteredTraders(),
       deposits: adminReqs.deposits,
       withdrawals: adminReqs.withdrawals,
@@ -2882,41 +2896,41 @@ export async function createBrokerApp(
     });
   });
 
-  app.get('/api/admin/otc-controls', requireAdmin, (_req, res) => {
+  app.get('/api/admin/otc-controls', requireAdmin, async (_req, res) => {
+    await hydratePlatformFromCloud();
     res.json({
       otcControls: getOtcControls(),
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
       otcFeedStatus: getOtcExternalFeedStatus(),
     });
   });
 
-  app.patch('/api/admin/otc-controls/:symbol', requireAdmin, (req, res) => {
+  app.patch('/api/admin/otc-controls/:symbol', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = updateOtcControl(req.params.symbol, req.body ?? {});
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-    if (req.body?.candleSizeMode !== undefined) {
-      regenerateOtcCandleBooks([result.control.symbol]);
-    }
     res.json({
       control: result.control,
       otcControls: result.otcControls,
+      settingsUpdatedAt: result.settingsUpdatedAt,
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
     });
   });
 
-  app.patch('/api/admin/otc-controls-all', requireAdmin, (req, res) => {
+  app.patch('/api/admin/otc-controls-all', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = updateAllOtcControls(req.body ?? {});
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-    if (req.body?.candleSizeMode !== undefined) {
-      regenerateOtcCandleBooks();
-    }
     res.json({
       otcControls: result.otcControls,
+      settingsUpdatedAt: result.settingsUpdatedAt,
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
     });
   });
@@ -3130,13 +3144,14 @@ export async function createBrokerApp(
     });
   });
 
-  app.patch('/api/admin/payouts', requireAdmin, (req, res) => {
+  app.patch('/api/admin/payouts', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = updateAssetPayouts(req.body?.payouts ?? req.body ?? {});
     if (!result.valid) {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ payouts: result.payouts });
+    res.json({ payouts: result.payouts, settingsUpdatedAt: result.settingsUpdatedAt });
   });
 
   app.post('/api/admin/payment-methods', requireAdmin, (req, res) => {

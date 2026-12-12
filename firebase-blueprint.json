@@ -135,6 +135,10 @@
           "type": "object",
           "description": "Map of OtcSymbol to market control settings."
         },
+        "settingsUpdatedAt": {
+          "type": "number",
+          "description": "Epoch timestamp in milliseconds when payouts or OTC controls were last saved."
+        },
         "isPublicCatalog": {
           "type": "boolean",
           "description": "Marks non-PII platform config readable by trading terminals."
@@ -1054,6 +1058,258 @@
         "updatedAt"
       ]
     },
+    "UserDepositRecord": {
+      "title": "User Deposit Request Record",
+      "description": "Permanent per-user deposit request and approval record stored under /userAccounts/{uid}/deposits.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "methodId": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "network": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "address": { "type": "string", "maxLength": 180 },
+        "txHash": { "type": "string", "maxLength": 160 },
+        "amount": { "type": "number" },
+        "promoCode": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "bonusPercent": { "type": "number" },
+        "bonusAmount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"]
+        },
+        "requestCreatedAt": { "type": "number" },
+        "reviewedAt": { "type": "number" },
+        "reviewNote": { "type": "string", "maxLength": 200 },
+        "isOwnerRecord": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "methodId",
+        "network",
+        "address",
+        "amount",
+        "status",
+        "requestCreatedAt",
+        "isOwnerRecord",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserWithdrawalRecord": {
+      "title": "User Withdrawal Request Record",
+      "description": "Permanent per-user withdrawal request and approval record stored under /userAccounts/{uid}/withdrawals.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "methodId": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "network": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "destinationAddress": { "type": "string", "minLength": 3, "maxLength": 180 },
+        "amount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"]
+        },
+        "requestCreatedAt": { "type": "number" },
+        "reviewedAt": { "type": "number" },
+        "reviewNote": { "type": "string", "maxLength": 200 },
+        "isOwnerRecord": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "methodId",
+        "network",
+        "destinationAddress",
+        "amount",
+        "status",
+        "requestCreatedAt",
+        "isOwnerRecord",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserTransactionRecord": {
+      "title": "User Wallet Transaction Record",
+      "description": "Permanent per-user wallet ledger transaction stored under /userAccounts/{uid}/transactions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "txType": {
+          "type": "string",
+          "enum": ["DEPOSIT", "WITHDRAWAL", "WITHDRAWAL_REFUND", "ADMIN_ADJUSTMENT", "AFFILIATE_TRANSFER"]
+        },
+        "amount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "COMPLETED", "REJECTED"]
+        },
+        "note": { "type": "string", "maxLength": 240 },
+        "txCreatedAt": { "type": "number" },
+        "relatedRequestId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "isOwnerRecord": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "txType",
+        "amount",
+        "status",
+        "note",
+        "txCreatedAt",
+        "isOwnerRecord",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserClosedTradeRecord": {
+      "title": "User Closed Trade Audit Record",
+      "description": "Permanent per-user settled binary trade history stored under /userAccounts/{uid}/closedTrades.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "symbol": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "accountType": { "type": "string", "enum": ["DEMO", "LIVE"] },
+        "side": { "type": "string", "enum": ["BUY", "SELL"] },
+        "amount": { "type": "number" },
+        "payoutPercent": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "openedAt": { "type": "number" },
+        "expiresAt": { "type": "number" },
+        "settledAt": { "type": "number" },
+        "status": { "type": "string", "enum": ["WON", "LOST", "TIED"] },
+        "profitLoss": { "type": "number" },
+        "isOwnerRecord": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "symbol",
+        "accountType",
+        "side",
+        "amount",
+        "payoutPercent",
+        "entryPrice",
+        "exitPrice",
+        "openedAt",
+        "expiresAt",
+        "settledAt",
+        "status",
+        "profitLoss",
+        "isOwnerRecord",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardDailyEntry": {
+      "title": "Daily UTC Leaderboard Standing",
+      "description": "Non-PII public live trader daily PnL record keyed by {YYYY-MM-DD}_{uid} so leaderboard standings persist across serverless cold starts and reset every 24h UTC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "dayKey": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "netProfitUsd": { "type": "number" },
+        "tradesCount": { "type": "number" },
+        "winCount": { "type": "number" },
+        "turnoverUsd": { "type": "number" },
+        "isPublicLeaderboard": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "dayKey",
+        "displayName",
+        "netProfitUsd",
+        "tradesCount",
+        "winCount",
+        "turnoverUsd",
+        "isPublicLeaderboard",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "ConnectionTest": {
       "title": "Firestore Startup Healthcheck",
       "description": "Read-only document path used by testConnection() on app initialization.",
@@ -1115,6 +1371,26 @@
     "/userAccounts/{uid}": {
       "schema": { "$ref": "#/entities/UserAccount" },
       "description": "Private user-scoped Live/Demo wallet state persisted across sessions and deployments."
+    },
+    "/userAccounts/{uid}/deposits/{requestId}": {
+      "schema": { "$ref": "#/entities/UserDepositRecord" },
+      "description": "Permanent per-user deposit request history scoped by parent account UID."
+    },
+    "/userAccounts/{uid}/withdrawals/{requestId}": {
+      "schema": { "$ref": "#/entities/UserWithdrawalRecord" },
+      "description": "Permanent per-user withdrawal request history scoped by parent account UID."
+    },
+    "/userAccounts/{uid}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/UserTransactionRecord" },
+      "description": "Permanent per-user wallet ledger transactions scoped by parent account UID."
+    },
+    "/userAccounts/{uid}/closedTrades/{tradeId}": {
+      "schema": { "$ref": "#/entities/UserClosedTradeRecord" },
+      "description": "Permanent per-user closed trade audit log scoped by parent account UID."
+    },
+    "/leaderboardDaily/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardDailyEntry" },
+      "description": "Public daily UTC live-trading leaderboard standings keyed by {YYYY-MM-DD}_{uid}."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminRecord" },

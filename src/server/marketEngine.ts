@@ -17,12 +17,16 @@ import {
 import {
   SmoothOTCEngine,
   type SmoothSymbolState,
+  buildDeterministicOtcCandles,
   clampCandleWicks,
   computeCandleBudgetMultiplier,
+  computeDeterministicOtcLiveBar,
+  computeDeterministicOtcPrice,
   computeRegimeStep,
   getCandleSizeConfig,
   getQuotexTickBounds,
   resolveActiveRegimePhase,
+  resolveDeterministicOtcEffectiveMs,
   roundToDecimals,
   summarizeOtcExposure,
 } from '../shared/otcEngine.ts';
@@ -256,6 +260,29 @@ export function buildSmoothHistory(
 }
 
 function ensureSymbolBook(symbol: AssetSymbol): CandleBook {
+  if (isOtcSymbol(symbol) && !isExternalOtcConfigured()) {
+    const control = getOtcControl(symbol);
+    const nowMs = Date.now();
+    const book: CandleBook = {
+      '15s': buildDeterministicOtcCandles({ symbol, timeframe: '15s', count: 200, nowMs, control }),
+      '1m': buildDeterministicOtcCandles({ symbol, timeframe: '1m', count: 220, nowMs, control }),
+      '5m': buildDeterministicOtcCandles({ symbol, timeframe: '5m', count: 180, nowMs, control }),
+    };
+    const syncedClose = book['1m'][book['1m'].length - 1]?.close;
+    if (typeof syncedClose === 'number' && Number.isFinite(syncedClose)) {
+      latestMarketPrices[symbol] = syncedClose;
+      const open24h = open24hPrices[symbol] || syncedClose;
+      const change24h = ((syncedClose - open24h) / open24h) * 100;
+      latestTickers[symbol] = {
+        price: syncedClose,
+        change24h: Number.isFinite(change24h) ? Math.round(change24h * 100) / 100 : 0,
+        updatedAt: resolveDeterministicOtcEffectiveMs(nowMs, control),
+      };
+    }
+    candleStore[symbol] = book;
+    return book;
+  }
+
   let book = candleStore[symbol];
   if (!book) {
     const decimals = ASSET_MAP[symbol].decimals;
@@ -285,7 +312,9 @@ export function regenerateOtcCandleBooks(symbols: readonly OtcSymbol[] = OTC_SYM
     delete candleStore[sym];
     ensureSymbolBook(sym);
   }
-  saveOtcMarketsToDisk();
+  if (isExternalOtcConfigured()) {
+    saveOtcMarketsToDisk();
+  }
 }
 
 function sanitizeSavedCandles(raw: unknown, decimals: number): Candle[] {
@@ -548,25 +577,58 @@ export function flushOtcMarketsToDisk(): void {
 }
 
 export function initializeMarketBooks(): void {
-  const restored = loadOtcMarketsFromDisk();
-  let createdMissing = false;
-  for (const sym of STREAM_SYMBOLS) {
-    if (!candleStore[sym]) {
-      createdMissing = true;
+  if (isExternalOtcConfigured()) {
+    const restored = loadOtcMarketsFromDisk();
+    let createdMissing = false;
+    for (const sym of STREAM_SYMBOLS) {
+      if (!candleStore[sym]) {
+        createdMissing = true;
+      }
+      ensureSymbolBook(sym);
     }
-    ensureSymbolBook(sym);
+    if (createdMissing || restored === 0) {
+      saveOtcMarketsToDisk();
+    }
+    return;
   }
-  if (createdMissing || restored === 0) {
-    saveOtcMarketsToDisk();
+  for (const sym of STREAM_SYMBOLS) {
+    ensureSymbolBook(sym);
   }
 }
 
-export function getEngineCandles(symbol: AssetSymbol, interval: Timeframe): Candle[] {
+export function getEngineCandles(
+  symbol: AssetSymbol,
+  interval: Timeframe,
+  activeTrades: readonly ActiveTrade[] = []
+): Candle[] {
+  if (isOtcSymbol(symbol) && !isExternalOtcConfigured()) {
+    const control = getOtcControl(symbol);
+    const nowMs = Date.now();
+    const symTrades = activeTrades.filter((t) => t.symbol === symbol);
+    const candles = buildDeterministicOtcCandles({
+      symbol,
+      timeframe: interval,
+      count: 240,
+      nowMs,
+      control,
+      activeTrades: symTrades,
+    });
+    const last = candles[candles.length - 1];
+    if (last && Number.isFinite(last.close) && last.close > 0) {
+      latestMarketPrices[symbol] = last.close;
+    }
+    return candles;
+  }
   const book = ensureSymbolBook(symbol);
   return book[interval].slice(-240);
 }
 
 export async function refreshLiveFxAnchors(): Promise<void> {
+  // Deterministic OTC candles derive directly from ASSET_MAP[symbol].basePrice via the
+  // UTC-epoch hash bridge so cold serverless instances never shift away from each other.
+  if (!isExternalOtcConfigured()) {
+    return;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4500);
   try {
@@ -613,7 +675,6 @@ export async function refreshLiveFxAnchors(): Promise<void> {
     for (const [symKey, val] of Object.entries(updates)) {
       const sym = symKey as AssetSymbol;
       if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-        // Never overwrite persisted/initialized OTC market anchors or prices
         if (candleStore[sym]) {
           continue;
         }
@@ -642,17 +703,69 @@ export function stepSimulatedMarkets(getAllActiveTrades: () => ActiveTrade[]): v
   const nowMs = Date.now();
   tickCounter += 1;
   const allTrades = getAllActiveTrades();
+  const useExternal = isExternalOtcConfigured();
 
   const updatedTickers: Partial<Record<AssetSymbol, LiveTickerEntry>> = {};
   const updatedBars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>> = {};
 
   for (const sym of STREAM_SYMBOLS) {
     if (!isOtcSymbol(sym)) continue;
-    const seed = phaseSeeds[sym] ?? 1;
     const otcControl = getOtcControl(sym);
+
+    if (!useExternal) {
+      const symTrades = allTrades.filter((t) => t.symbol === sym);
+      const effectiveMs = resolveDeterministicOtcEffectiveMs(nowMs, otcControl);
+      const bar15 = computeDeterministicOtcLiveBar({
+        symbol: sym,
+        timeframe: '15s',
+        nowMs,
+        control: otcControl,
+        activeTrades: symTrades,
+      });
+      const bar1m = computeDeterministicOtcLiveBar({
+        symbol: sym,
+        timeframe: '1m',
+        nowMs,
+        control: otcControl,
+        activeTrades: symTrades,
+      });
+      const bar5m = computeDeterministicOtcLiveBar({
+        symbol: sym,
+        timeframe: '5m',
+        nowMs,
+        control: otcControl,
+        activeTrades: symTrades,
+      });
+
+      const nextPrice = bar15.close;
+      latestMarketPrices[sym] = nextPrice;
+      const open24h = open24hPrices[sym] || nextPrice;
+      const change24h = ((nextPrice - open24h) / open24h) * 100;
+      const tickerEntry: LiveTickerEntry = {
+        price: nextPrice,
+        change24h: Number.isFinite(change24h) ? Math.round(change24h * 100) / 100 : 0,
+        updatedAt: effectiveMs,
+      };
+      latestTickers[sym] = tickerEntry;
+
+      if (!otcControl.enabled) {
+        continue;
+      }
+
+      updatedTickers[sym] = tickerEntry;
+      updatedBars[sym] = {
+        '15s': bar15,
+        '1m': bar1m,
+        '5m': bar5m,
+      };
+      continue;
+    }
+
     if (!otcControl.enabled) {
       continue;
     }
+
+    const seed = phaseSeeds[sym] ?? 1;
     const book = ensureSymbolBook(sym);
     const currentBucket1m = Math.floor(nowMs / 60_000) * 60;
     const latest1m = book['1m'][book['1m'].length - 1];
@@ -662,9 +775,7 @@ export function stepSimulatedMarkets(getAllActiveTrades: () => ActiveTrade[]): v
         : latestMarketPrices[sym];
 
     const exposure = summarizeOtcExposure(sym, allTrades, otcControl, nowMs);
-    const externalPrice = isExternalOtcConfigured()
-      ? getActiveExternalOtcPrice(sym, nowMs)
-      : null;
+    const externalPrice = getActiveExternalOtcPrice(sym, nowMs);
 
     const nextPrice =
       externalPrice !== null
@@ -732,12 +843,11 @@ export function stepSimulatedMarkets(getAllActiveTrades: () => ActiveTrade[]): v
     };
   }
 
-  // Persist OTC markets regularly (~1.5s) so page refreshes & server restarts retain identical candles
-  if (nowMs - lastOtcDiskSaveMs >= 1500) {
+  if (useExternal && nowMs - lastOtcDiskSaveMs >= 1500) {
     saveOtcMarketsToDisk();
   }
 
-  if (streamListeners.size > 0) {
+  if (streamListeners.size > 0 && Object.keys(updatedBars).length > 0) {
     const payload = {
       tickers: updatedTickers,
       bars: updatedBars,
@@ -861,9 +971,36 @@ export function broadcastExternalMarketUpdate(payload: {
   }
 }
 
-export function getCombinedMarketTickers(): Record<AssetSymbol, LiveTickerEntry> {
+export function getCombinedMarketTickers(
+  activeTrades: readonly ActiveTrade[] = []
+): Record<AssetSymbol, LiveTickerEntry> {
   const realTickers = getRealForexTickers();
   const merged = { ...latestTickers };
+
+  if (!isExternalOtcConfigured()) {
+    const nowMs = Date.now();
+    for (const sym of OTC_SYMBOLS) {
+      const control = getOtcControl(sym);
+      const symTrades = activeTrades.filter((t) => t.symbol === sym);
+      const price = computeDeterministicOtcPrice({
+        symbol: sym,
+        nowMs,
+        control,
+        activeTrades: symTrades,
+      });
+      latestMarketPrices[sym] = price;
+      const open24h = open24hPrices[sym] || price;
+      const change24h = ((price - open24h) / open24h) * 100;
+      const entry: LiveTickerEntry = {
+        price,
+        change24h: Number.isFinite(change24h) ? Math.round(change24h * 100) / 100 : 0,
+        updatedAt: resolveDeterministicOtcEffectiveMs(nowMs, control),
+      };
+      latestTickers[sym] = entry;
+      merged[sym] = entry;
+    }
+  }
+
   for (const sym of REAL_MARKET_SYMBOLS) {
     const fx = realTickers[sym];
     if (fx) {
@@ -888,8 +1025,21 @@ export function subscribeMarketStream(listener: StreamListener): () => void {
 export function getAdminOtcExposures(allTrades: ActiveTrade[]): OtcLiveExposure[] {
   const controls = getOtcControls();
   const nowMs = Date.now();
+  const useExternal = isExternalOtcConfigured();
   return OTC_SYMBOLS.map((sym) => {
     const ctrl = controls[sym];
+    const symTrades = allTrades.filter((t) => t.symbol === sym);
+    const livePrice = useExternal
+      ? latestMarketPrices[sym]
+      : computeDeterministicOtcPrice({
+          symbol: sym,
+          nowMs,
+          control: ctrl,
+          activeTrades: symTrades,
+        });
+    if (!useExternal) {
+      latestMarketPrices[sym] = livePrice;
+    }
     const summary = summarizeOtcExposure(sym, allTrades, ctrl, nowMs);
     const activePattern = resolveActiveRegimePhase(
       ctrl.marketPattern,
@@ -899,7 +1049,7 @@ export function getAdminOtcExposures(allTrades: ActiveTrade[]): OtcLiveExposure[
     return {
       symbol: sym,
       pair: ASSET_MAP[sym].pair,
-      price: latestMarketPrices[sym],
+      price: livePrice,
       upVolume: summary.upVolume,
       downVolume: summary.downVolume,
       upCount: summary.upCount,

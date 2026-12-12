@@ -182,8 +182,8 @@ interface AdminAffiliateOverviewData {
 interface AdminDashboardProps {
   userSessionToken?: string | null;
   onBackToTrade: () => void;
-  onPayoutsUpdated: (payouts: AssetPayoutMap) => void;
-  onOtcControlsUpdated?: (controls: OtcControlMap) => void;
+  onPayoutsUpdated: (payouts: AssetPayoutMap, settingsUpdatedAt?: number) => void;
+  onOtcControlsUpdated?: (controls: OtcControlMap, settingsUpdatedAt?: number) => void;
   onPaymentMethodsUpdated: (methods: PaymentMethodConfig[]) => void;
   onNotificationsUpdated?: (notifications: AdminBroadcastNotification[]) => void;
   onOtpSettingsUpdated?: (settings: OtpSecuritySettings) => void;
@@ -650,6 +650,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           withdrawals?: CryptoWithdrawalRequest[];
           payouts?: AssetPayoutMap;
           otcControls?: OtcControlMap;
+          settingsUpdatedAt?: number;
           otcExposures?: OtcLiveExposure[];
           paymentMethods?: PaymentMethodConfig[];
           traders?: AdminTraderSummary[];
@@ -682,11 +683,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
         if (data.payouts) {
           syncPayoutInputs(data.payouts);
-          onPayoutsUpdatedRef.current(data.payouts);
+          onPayoutsUpdatedRef.current(data.payouts, data.settingsUpdatedAt);
         }
         if (data.otcControls) {
           setOtcControls(data.otcControls);
-          onOtcControlsUpdatedRef.current?.(data.otcControls);
+          onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
         }
         if (data.otcExposures) {
           setOtcExposures(data.otcExposures);
@@ -809,6 +810,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       paymentMethods: PaymentMethodConfig[];
       payouts: AssetPayoutMap;
       otcControls: OtcControlMap;
+      settingsUpdatedAt?: number;
       traders: AdminUserBackupInput[];
       walletRequests: AdminWalletRequestBackupInput[];
       notifications: AdminBroadcastNotification[];
@@ -868,6 +870,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             paymentMethods: cloudMethods,
             payouts: cloudSettings?.payouts,
             otcControls: cloudSettings?.otcControls,
+            settingsUpdatedAt: cloudSettings?.settingsUpdatedAt,
             traders: cloudTraders,
             userAccounts: cloudUserAccounts,
             walletRequests: cloudWalletRequests,
@@ -883,6 +886,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           paymentMethods?: PaymentMethodConfig[];
           payouts?: AssetPayoutMap;
           otcControls?: OtcControlMap;
+          settingsUpdatedAt?: number;
           traders?: AdminTraderSummary[];
           deposits?: CryptoDepositRequest[];
           withdrawals?: CryptoWithdrawalRequest[];
@@ -895,7 +899,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const exported = await fetchServerCloudExport(token);
         await Promise.all([
           syncAllPaymentMethodsToCloud(exported.paymentMethods),
-          savePlatformSettingsToCloud(exported.payouts, exported.otcControls),
+          savePlatformSettingsToCloud(
+            exported.payouts,
+            exported.otcControls,
+            exported.settingsUpdatedAt
+          ),
           syncAdminUsersToCloud(exported.traders),
           syncWalletRequestsToCloud(exported.walletRequests ?? []),
           syncAllNotificationsToCloud(exported.notifications ?? []),
@@ -929,11 +937,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
         if (importData.payouts) {
           syncPayoutInputs(importData.payouts);
-          onPayoutsUpdatedRef.current(importData.payouts);
+          onPayoutsUpdatedRef.current(importData.payouts, importData.settingsUpdatedAt);
         }
         if (importData.otcControls) {
           setOtcControls(importData.otcControls);
-          onOtcControlsUpdatedRef.current?.(importData.otcControls);
+          onOtcControlsUpdatedRef.current?.(importData.otcControls, importData.settingsUpdatedAt);
         }
         if (importData.traders) {
           setTraders(importData.traders);
@@ -1614,6 +1622,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const data = await readAdminJson<{
         error?: string;
         otcControls?: OtcControlMap;
+        settingsUpdatedAt?: number;
         otcExposures?: OtcLiveExposure[];
       }>(res, 'Failed to update OTC market setting.');
       if (!data.otcControls) {
@@ -1621,14 +1630,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       setOtcControls(data.otcControls);
       if (data.otcExposures) setOtcExposures(data.otcExposures);
-      onOtcControlsUpdatedRef.current?.(data.otcControls);
+      onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
       if (isCloudAdmin) {
-        await savePlatformSettingsToCloud(payoutsFromDraft(payoutDraft), data.otcControls);
+        await savePlatformSettingsToCloud(
+          payoutsFromDraft(payoutDraft),
+          data.otcControls,
+          data.settingsUpdatedAt
+        );
         await markServerCloudSynced(adminToken, { settings: true });
         setCloudLastSyncedAt(Date.now());
+        setActionMsg(`${msg} (Synced to Cloud Firestore)`);
+      } else {
+        setActionMsg(`${msg} (Saved locally — connect Google Cloud Sync to push across all browsers)`);
       }
       await onWalletUpdated();
-      setActionMsg(msg);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to update OTC control.');
     } finally {
@@ -1661,6 +1676,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const data = await readAdminJson<{
         error?: string;
         otcControls?: OtcControlMap;
+        settingsUpdatedAt?: number;
         otcExposures?: OtcLiveExposure[];
       }>(res, 'Failed to update all OTC markets.');
       if (!data.otcControls) {
@@ -1668,14 +1684,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       setOtcControls(data.otcControls);
       if (data.otcExposures) setOtcExposures(data.otcExposures);
-      onOtcControlsUpdatedRef.current?.(data.otcControls);
+      onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
       if (isCloudAdmin) {
-        await savePlatformSettingsToCloud(payoutsFromDraft(payoutDraft), data.otcControls);
+        await savePlatformSettingsToCloud(
+          payoutsFromDraft(payoutDraft),
+          data.otcControls,
+          data.settingsUpdatedAt
+        );
         await markServerCloudSynced(adminToken, { settings: true });
         setCloudLastSyncedAt(Date.now());
+        setActionMsg(`${msg} (Synced to Cloud Firestore)`);
+      } else {
+        setActionMsg(`${msg} (Saved locally — connect Google Cloud Sync to push across all browsers)`);
       }
       await onWalletUpdated();
-      setActionMsg(msg);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to update OTC presets.');
     } finally {
@@ -2247,7 +2269,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         },
         body: JSON.stringify({ payouts: payload }),
       });
-      const data = await readAdminJson<{ error?: string; payouts?: AssetPayoutMap }>(
+      const data = await readAdminJson<{
+        error?: string;
+        payouts?: AssetPayoutMap;
+        settingsUpdatedAt?: number;
+      }>(
         res,
         'Failed to update payouts.'
       );
@@ -2255,9 +2281,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         throw new Error(data.error ?? 'Failed to update payouts.');
       }
       syncPayoutInputs(data.payouts);
-      onPayoutsUpdatedRef.current(data.payouts);
+      onPayoutsUpdatedRef.current(data.payouts, data.settingsUpdatedAt);
       if (isCloudAdmin) {
-        await savePlatformSettingsToCloud(data.payouts, otcControls);
+        await savePlatformSettingsToCloud(data.payouts, otcControls, data.settingsUpdatedAt);
         await markServerCloudSynced(adminToken, { settings: true });
         setCloudLastSyncedAt(Date.now());
       }
@@ -2265,7 +2291,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setActionMsg(
         isCloudAdmin
           ? 'All market payout percentages updated & synced to Cloud.'
-          : 'All market payout percentages updated across the platform.'
+          : 'All market payout percentages updated locally (connect Google Cloud Sync to push across browsers).'
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Could not update asset payouts.');

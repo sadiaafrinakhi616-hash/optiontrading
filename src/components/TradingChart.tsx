@@ -49,7 +49,11 @@ import {
   type OtcControlMap,
   type Timeframe,
 } from '../shared/trading';
-import { SmoothOTCEngine, summarizeOtcExposure } from '../shared/otcEngine';
+import {
+  SmoothOTCEngine,
+  computeDeterministicOtcLiveBar,
+  resolveDeterministicOtcEffectiveMs,
+} from '../shared/otcEngine';
 import {
   buildClientFallbackCandles,
   parseApiResponse,
@@ -359,10 +363,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   // Imperative 250ms clock & candle countdown text updater (zero React re-renders)
   useEffect(() => {
     const updateClockTexts = () => {
-      const adjusted = Date.now() + clockOffsetRef.current;
+      const rawAdjusted = Date.now() + clockOffsetRef.current;
+      const otcCtrl = isOtcSymbol(selectedSymbol)
+        ? otcControlsRef.current?.[selectedSymbol]
+        : undefined;
+      const adjusted =
+        otcCtrl && isOtcSymbol(selectedSymbol)
+          ? resolveDeterministicOtcEffectiveMs(rawAdjusted, otcCtrl)
+          : rawAdjusted;
       if (clockTextRef.current) {
         clockTextRef.current.textContent = formatTimeWithOffset(
-          adjusted,
+          rawAdjusted,
           timezoneOffsetRef.current,
           true
         );
@@ -379,7 +390,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     updateClockTexts();
     const id = window.setInterval(updateClockTexts, 250);
     return () => clearInterval(id);
-  }, [intervalSeconds, timezoneOffsetMinutes]);
+  }, [intervalSeconds, selectedSymbol, timezoneOffsetMinutes]);
 
   const syncSeriesFullData = useCallback(
     (series: ActiveChartSeries, style: ChartStyle, rawCandles: Candle[]) => {
@@ -1084,11 +1095,35 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           return;
         }
         usedClientFallback = true;
-        applyLoadedCandles(buildClientFallbackCandles(selectedSymbol, timeframe, 140));
+        const fallbackCtrl = isOtcSymbol(selectedSymbol)
+          ? otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
+          : undefined;
+        applyLoadedCandles(
+          buildClientFallbackCandles(
+            selectedSymbol,
+            timeframe,
+            160,
+            Date.now() + clockOffsetRef.current,
+            fallbackCtrl,
+            activeTradesRef.current
+          )
+        );
       } catch {
         if (!cancelled && seriesRef.current) {
           usedClientFallback = true;
-          applyLoadedCandles(buildClientFallbackCandles(selectedSymbol, timeframe, 140));
+          const fallbackCtrl = isOtcSymbol(selectedSymbol)
+            ? otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
+            : undefined;
+          applyLoadedCandles(
+            buildClientFallbackCandles(
+              selectedSymbol,
+              timeframe,
+              160,
+              Date.now() + clockOffsetRef.current,
+              fallbackCtrl,
+              activeTradesRef.current
+            )
+          );
         }
       } finally {
         if (!cancelled) setIsLoading(false);
@@ -1163,24 +1198,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           isRealMarketSymbol(selectedSymbol) || otcFeedModeRef.current === 'EXTERNAL_API_LIVE';
 
         if (!useExternalTarget && isOtcSymbol(selectedSymbol)) {
-          otcAnchorPrice = otcAnchorPrice * 0.995 + prevBar.close * 0.005;
           const control =
             otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol];
           if (control && control.enabled === false) {
             return;
           }
-          const exposure = control
-            ? summarizeOtcExposure(selectedSymbol, activeTradesRef.current, control, nowMs)
-            : undefined;
-          const nextBar = stepClientFallbackCandle({
-            engine: fallbackEngine,
+          const nextBar = computeDeterministicOtcLiveBar({
             symbol: selectedSymbol,
             timeframe,
-            prevBar,
             nowMs,
             control,
-            exposure,
-            anchorPrice: otcAnchorPrice,
+            activeTrades: activeTradesRef.current.filter((t) => t.symbol === selectedSymbol),
           });
           pushLiveBarToSeries(nextBar);
           return;
@@ -1196,7 +1224,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           targetPrice: externalTargetPrice ?? prevBar.close,
         });
         pushLiveBarToSeries(nextBar);
-      }, 260);
+      }, 250);
     }
 
     function connectSseStream() {
@@ -2467,15 +2495,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           ref={chartContainerRef}
           data-testid="trading-chart-canvas"
           onPointerDown={() => {
-            if (mobileToolsOpen) {
-              setMobileToolsOpen(false);
-              setDrawingMenuOpen(false);
-              setShowQuickTfMenu(false);
-              setChartTypeMenuOpen(false);
-            }
-            if (showPairInfo) {
-              setShowPairInfo(false);
-            }
+            setMobileToolsOpen(false);
+            setDrawingMenuOpen(false);
+            setShowQuickTfMenu(false);
+            setChartTypeMenuOpen(false);
+            setShowPairInfo(false);
           }}
           className={`w-full h-full relative z-[1] touch-none select-none ${showOfficialTvWidget ? 'hidden' : 'block'}`}
         />
@@ -2983,7 +3007,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {!showOfficialTvWidget && (
           <div
             data-testid="chart-zoom-controls"
-            className={`hidden lg:inline-flex items-center absolute bottom-7 2xl:bottom-9 left-1/2 -translate-x-1/2 z-[4] border rounded-md overflow-hidden shadow-md ${
+            className={`hidden lg:inline-flex items-center absolute bottom-7 2xl:bottom-9 left-1/2 -translate-x-1/2 z-[16] border rounded-md overflow-hidden shadow-md ${
               isLightTheme
                 ? 'bg-white/95 border-slate-300'
                 : 'bg-[#202736]/90 border-white/[0.09]'
@@ -3592,7 +3616,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             type="button"
             onClick={handleResetView}
             data-testid="chart-jump-live"
-            className={`absolute right-20 bottom-9 z-[5] px-2.5 py-1 rounded-md border text-[11px] font-mono font-semibold shadow-lg cursor-pointer transition-colors ${
+            className={`absolute right-20 bottom-9 z-[16] px-2.5 py-1 rounded-md border text-[11px] font-mono font-semibold shadow-lg cursor-pointer transition-colors ${
               isLightTheme
                 ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-800'
                 : 'bg-[#18212d]/95 hover:bg-[#212d3d] border-white/[0.12] text-slate-100'
