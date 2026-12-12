@@ -34,6 +34,7 @@ import {
 import {
   ASSET_MAP,
   DEFAULT_ASSET_PAYOUTS,
+  DEFAULT_OTC_CONTROLS,
   TIMEFRAME_OPTIONS,
   buildTradingViewWidgetUrl,
   formatAssetPrice,
@@ -48,7 +49,7 @@ import {
   type OtcControlMap,
   type Timeframe,
 } from '../shared/trading';
-import { SmoothOTCEngine } from '../shared/otcEngine';
+import { SmoothOTCEngine, summarizeOtcExposure } from '../shared/otcEngine';
 import {
   buildClientFallbackCandles,
   parseApiResponse,
@@ -210,6 +211,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   onLivePriceRef.current = onLivePrice;
   const clockOffsetRef = useRef(clockOffsetMs);
   clockOffsetRef.current = clockOffsetMs;
+  const otcControlsRef = useRef(otcControls);
+  otcControlsRef.current = otcControls;
+  const activeTradesRef = useRef(activeTrades);
+  activeTradesRef.current = activeTrades;
+  const otcFeedModeRef = useRef(otcFeedMode);
+  otcFeedModeRef.current = otcFeedMode;
 
   // Imperative overlay refs (updated via rAF in lockstep with Lightweight Charts canvas)
   const overlaySvgRef = useRef<SVGSVGElement | null>(null);
@@ -935,7 +942,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     let cancelled = false;
     let eventSource: EventSource | null = null;
     let fallbackTimerId: number | null = null;
+    let externalPollTimerId: number | null = null;
     let usedClientFallback = false;
+    let streamSupportedFromServer = true;
+
+    candlesRef.current = [];
+    haCandlesRef.current = [];
+    rawCandleMapRef.current.clear();
+    setLatestBar(null);
 
     const pushLiveBarToSeries = (bar: Candle) => {
       if (cancelled || !seriesRef.current) return;
@@ -1053,8 +1067,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const parsed = await parseApiResponse<{
           candles?: Candle[];
           source?: 'otc' | 'live_fx';
+          streamSupported?: boolean;
+          serverTime?: number;
         }>(res, 'Failed to load candles');
         if (cancelled || !seriesRef.current) return;
+
+        if (typeof parsed.data?.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
+          clockOffsetRef.current = parsed.data.serverTime - Date.now();
+        }
+        if (parsed.data?.streamSupported === false) {
+          streamSupportedFromServer = false;
+        }
 
         if (parsed.ok && parsed.data && Array.isArray(parsed.data.candles) && parsed.data.candles.length > 0) {
           applyLoadedCandles(parsed.data.candles);
@@ -1072,9 +1095,62 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
-    function startClientFallbackStream() {
+    function startServerlessLiveStream() {
       if (fallbackTimerId !== null || cancelled) return;
       const fallbackEngine = new SmoothOTCEngine();
+      const loadedLast = candlesRef.current[candlesRef.current.length - 1];
+      let otcAnchorPrice =
+        loadedLast && Number.isFinite(loadedLast.close) && loadedLast.close > 0
+          ? loadedLast.close
+          : ASSET_MAP[selectedSymbol].basePrice;
+      let externalTargetPrice: number | null =
+        loadedLast && Number.isFinite(loadedLast.close) && loadedLast.close > 0
+          ? loadedLast.close
+          : null;
+      let pollInFlight = false;
+
+      const pollServerLiveQuote = async () => {
+        if (cancelled || pollInFlight || usedClientFallback) return;
+        const shouldPollServer =
+          isRealMarketSymbol(selectedSymbol) || otcFeedModeRef.current === 'EXTERNAL_API_LIVE';
+        if (!shouldPollServer) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+        pollInFlight = true;
+        try {
+          const res = await fetch(
+            resolveApiUrl(`/api/market/tickers?symbol=${selectedSymbol}&interval=${timeframe}`)
+          );
+          const parsed = await parseApiResponse<{
+            tickers?: Partial<Record<AssetSymbol, { price: number; change24h: number }>>;
+            bar?: Candle | null;
+            serverTime?: number;
+          }>(res, 'Failed to poll live ticker');
+          if (cancelled || !seriesRef.current || !parsed.ok || !parsed.data) return;
+
+          if (typeof parsed.data.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
+            clockOffsetRef.current = parsed.data.serverTime - Date.now();
+          }
+          const serverTicker = parsed.data.tickers?.[selectedSymbol];
+          if (serverTicker && Number.isFinite(serverTicker.price) && serverTicker.price > 0) {
+            externalTargetPrice = serverTicker.price;
+          }
+          if (parsed.data.bar && Number.isFinite(parsed.data.bar.close) && parsed.data.bar.close > 0) {
+            externalTargetPrice = parsed.data.bar.close;
+            pushLiveBarToSeries(parsed.data.bar);
+          }
+        } catch {
+          // Keep smooth stepping on transient network error
+        } finally {
+          pollInFlight = false;
+        }
+      };
+
+      if (isRealMarketSymbol(selectedSymbol) || otcFeedModeRef.current === 'EXTERNAL_API_LIVE') {
+        externalPollTimerId = window.setInterval(() => {
+          void pollServerLiveQuote();
+        }, 1200);
+      }
 
       fallbackTimerId = window.setInterval(() => {
         if (cancelled || !seriesRef.current) return;
@@ -1082,20 +1158,50 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const prevBar = currentList[currentList.length - 1];
         if (!prevBar) return;
 
+        const nowMs = Date.now() + clockOffsetRef.current;
+        const useExternalTarget =
+          isRealMarketSymbol(selectedSymbol) || otcFeedModeRef.current === 'EXTERNAL_API_LIVE';
+
+        if (!useExternalTarget && isOtcSymbol(selectedSymbol)) {
+          otcAnchorPrice = otcAnchorPrice * 0.995 + prevBar.close * 0.005;
+          const control =
+            otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol];
+          if (control && control.enabled === false) {
+            return;
+          }
+          const exposure = control
+            ? summarizeOtcExposure(selectedSymbol, activeTradesRef.current, control, nowMs)
+            : undefined;
+          const nextBar = stepClientFallbackCandle({
+            engine: fallbackEngine,
+            symbol: selectedSymbol,
+            timeframe,
+            prevBar,
+            nowMs,
+            control,
+            exposure,
+            anchorPrice: otcAnchorPrice,
+          });
+          pushLiveBarToSeries(nextBar);
+          return;
+        }
+
         const nextBar = stepClientFallbackCandle({
           engine: fallbackEngine,
           symbol: selectedSymbol,
           timeframe,
           prevBar,
-          nowMs: Date.now(),
+          nowMs,
+          anchorPrice: otcAnchorPrice,
+          targetPrice: externalTargetPrice ?? prevBar.close,
         });
         pushLiveBarToSeries(nextBar);
-      }, 800);
+      }, 260);
     }
 
     function connectSseStream() {
-      if (usedClientFallback) {
-        startClientFallbackStream();
+      if (usedClientFallback || !streamSupportedFromServer) {
+        startServerlessLiveStream();
         return;
       }
       const streamUrl = resolveApiUrl(`/api/market/stream?symbol=${selectedSymbol}&interval=${timeframe}`);
@@ -1108,7 +1214,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             const payload = JSON.parse(event.data as string) as {
               symbol?: AssetSymbol;
               bar?: Candle;
+              serverTime?: number;
             };
+            if (typeof payload.serverTime === 'number' && Number.isFinite(payload.serverTime)) {
+              clockOffsetRef.current = payload.serverTime - Date.now();
+            }
             if (payload.symbol === selectedSymbol && payload.bar) {
               receivedStreamMessage = true;
               pushLiveBarToSeries(payload.bar);
@@ -1118,14 +1228,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           }
         };
         eventSource.onerror = () => {
-          if (!receivedStreamMessage && eventSource?.readyState === EventSource.CLOSED) {
-            eventSource.close();
+          if (!receivedStreamMessage) {
+            eventSource?.close();
             eventSource = null;
-            startClientFallbackStream();
+            startServerlessLiveStream();
           }
         };
       } catch {
-        startClientFallbackStream();
+        startServerlessLiveStream();
       }
     }
 
@@ -1141,6 +1251,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
       if (fallbackTimerId !== null) {
         window.clearInterval(fallbackTimerId);
+      }
+      if (externalPollTimerId !== null) {
+        window.clearInterval(externalPollTimerId);
       }
     };
   }, [selectedSymbol, timeframe, syncSeriesFullData]);
@@ -1191,7 +1304,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     srLinesRef.current = created;
   }, [showSupportResistance, isLoading, selectedSymbol, timeframe, candleCount, seriesVersion]);
 
-  const livePrice = quotes[selectedSymbol]?.price ?? latestBar?.close ?? 0;
+  const livePrice = latestBar?.close ?? quotes[selectedSymbol]?.price ?? 0;
 
   // Imperatively compute and apply exact canvas coordinates with ZERO React re-renders
   const syncOverlayImperatively = useCallback(() => {

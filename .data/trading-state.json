@@ -1,9 +1,22 @@
 {
   "activeMode": "DEMO",
-  "ledgerUpdatedAt": 1796632751546,
+  "ledgerUpdatedAt": 1797064852099,
   "demo": {
-    "balance": 16196.26,
-    "activeTrades": [],
+    "balance": 16096.26,
+    "activeTrades": [
+      {
+        "id": "tr-ff0b5c94-8ce3-416d-bdf5-a53013fda26c",
+        "symbol": "EURUSD_OTC",
+        "pair": "EUR/USD (OTC)",
+        "direction": "UP",
+        "amount": 100,
+        "payoutPercent": 92,
+        "entryPrice": 1.0911,
+        "openedAt": 1797064852099,
+        "expiresAt": 1797064912099,
+        "durationSeconds": 60
+      }
+    ],
     "closedTrades": [
       {
         "id": "tr-aebfea4c-47b7-48b4-895c-7b818da5cafa",

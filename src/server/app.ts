@@ -541,6 +541,24 @@ export async function createBrokerApp(
       }
     }
     const cached = latestMarketPrices[symbol];
+    if (
+      isServerless &&
+      isOtcSymbol(symbol) &&
+      getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
+      typeof clientHint === 'number' &&
+      Number.isFinite(clientHint) &&
+      clientHint > 0
+    ) {
+      const refPrice =
+        typeof cached === 'number' && Number.isFinite(cached) && cached > 0
+          ? cached
+          : ASSET_MAP[symbol]?.basePrice ?? clientHint;
+      if (refPrice > 0 && Math.abs(clientHint - refPrice) / refPrice <= 0.004) {
+        const synced = roundToDecimals(clientHint, decimals);
+        latestMarketPrices[symbol] = synced;
+        return synced;
+      }
+    }
     if (typeof cached === 'number' && Number.isFinite(cached) && cached > 0) {
       return roundToDecimals(cached, decimals);
     }
@@ -571,11 +589,23 @@ export async function createBrokerApp(
           return;
         }
         const decimals = ASSET_MAP[sym].decimals;
-        const basePrice = await getAuthoritativePrice(sym, clientPrices?.[sym], isRealMarketSymbol(sym));
+        let basePrice = await getAuthoritativePrice(sym, clientPrices?.[sym], isRealMarketSymbol(sym));
         if (!isOtcSymbol(sym)) {
           resolvedPrices[sym] = roundToDecimals(basePrice, decimals);
           latestMarketPrices[sym] = resolvedPrices[sym];
           return;
+        }
+        const clientHint = clientPrices?.[sym];
+        if (
+          isServerless &&
+          getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
+          typeof clientHint === 'number' &&
+          Number.isFinite(clientHint) &&
+          clientHint > 0 &&
+          basePrice > 0 &&
+          Math.abs(clientHint - basePrice) / basePrice <= 0.006
+        ) {
+          basePrice = roundToDecimals(clientHint, decimals);
         }
         const symExpired = expired.filter((t) => t.symbol === sym);
         const symLiveActive = platformLiveSnapshot.filter((t) => t.symbol === sym);
@@ -1066,9 +1096,16 @@ export async function createBrokerApp(
   function maybeLazyStepMarkets(): void {
     if (!isServerless) return;
     const now = Date.now();
-    if (now - lastLazyStepMs >= 800) {
+    const elapsed = now - lastLazyStepMs;
+    if (elapsed >= 280) {
+      const steps =
+        lastLazyStepMs === 0
+          ? 1
+          : Math.min(6, Math.max(1, Math.floor(elapsed / 320)));
       lastLazyStepMs = now;
-      stepSimulatedMarkets(getAllPlatformLiveActiveTrades);
+      for (let i = 0; i < steps; i += 1) {
+        stepSimulatedMarkets(getAllPlatformLiveActiveTrades);
+      }
     }
   }
 
@@ -1580,14 +1617,36 @@ export async function createBrokerApp(
     });
   });
 
-  app.get('/api/market/tickers', (_req, res) => {
+  app.get('/api/market/tickers', async (req, res) => {
     maybeLazyStepMarkets();
+    const symbolParam = req.query.symbol;
+    const intervalParam = req.query.interval as Timeframe | undefined;
+    const interval: Timeframe =
+      intervalParam === '15s' || intervalParam === '1m' || intervalParam === '5m'
+        ? intervalParam
+        : '1m';
+
+    let activeBar: Candle | null = null;
+    if (isValidAssetSymbol(symbolParam)) {
+      if (isRealMarketSymbol(symbolParam)) {
+        const realCandles = await getRealForexCandles(symbolParam, interval);
+        activeBar = realCandles.length > 0 ? realCandles[realCandles.length - 1] : null;
+      } else {
+        const otcCandles = getEngineCandles(symbolParam, interval);
+        activeBar = otcCandles.length > 0 ? otcCandles[otcCandles.length - 1] : null;
+      }
+    }
+
     res.json({
       tickers: getCombinedMarketTickers(),
+      bar: activeBar,
+      symbol: isValidAssetSymbol(symbolParam) ? symbolParam : undefined,
+      interval: isValidAssetSymbol(symbolParam) ? interval : undefined,
       otcControls: getOtcControls(),
       otcFeedMode: getOtcExternalFeedStatus().mode,
       forexMarketStatus: isForexMarketOpenUtc(),
       notifications: getPublicNotifications(),
+      streamSupported: !isServerless,
       serverTime: Date.now(),
     });
   });
@@ -1712,6 +1771,7 @@ export async function createBrokerApp(
         source: 'live_fx',
         forexMarketStatus,
         candles,
+        streamSupported: !isServerless,
         serverTime: Date.now(),
       });
       return;
@@ -1724,6 +1784,7 @@ export async function createBrokerApp(
       source: 'otc',
       forexMarketStatus,
       candles,
+      streamSupported: !isServerless,
       serverTime: Date.now(),
     });
   });

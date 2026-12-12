@@ -1,9 +1,10 @@
 {
   "activeMode": "DEMO",
-  "ledgerUpdatedAt": 1796632691398,
+  "ledgerUpdatedAt": 1796632751546,
   "demo": {
     "balance": 16196.26,
-    "activeTrades": [
+    "activeTrades": [],
+    "closedTrades": [
       {
         "id": "tr-aebfea4c-47b7-48b4-895c-7b818da5cafa",
         "symbol": "EURUSD_OTC",
@@ -14,10 +15,13 @@
         "entryPrice": 1.09116,
         "openedAt": 1796632691398,
         "expiresAt": 1796632751398,
-        "durationSeconds": 60
-      }
-    ],
-    "closedTrades": [
+        "durationSeconds": 60,
+        "closePrice": 1.09115,
+        "settledAt": 1796632751546,
+        "outcome": "LOST",
+        "profitLoss": -100,
+        "totalReturn": 0
+      },
       {
         "id": "tr-19501c44-e928-4f46-968b-2e97e65ae497",
         "symbol": "GBPUSD_OTC",
@@ -2536,6 +2540,16 @@
       }
     ],
     "transactions": [
+      {
+        "id": "tx-c47b0569-7d25-4f4d-8181-3197da08617d",
+        "type": "TRADE_LOSS",
+        "amount": -100,
+        "balanceAfter": 16196.26,
+        "methodOrAsset": "EUR/USD (OTC) (UP)",
+        "status": "COMPLETED",
+        "timestamp": 1796632751546,
+        "note": "Expired out of the money (-$100.00)"
+      },
       {
         "id": "tx-f10d806f-c23b-4f89-89ee-5191d6aea198",
         "type": "TRADE_WIN",

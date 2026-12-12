@@ -5,7 +5,10 @@ import {
   buildClientFallbackCandles,
   parseApiResponse,
   resolveApiUrl,
+  stepClientFallbackCandle,
 } from './apiClient.ts';
+import { SmoothOTCEngine } from '../shared/otcEngine.ts';
+import { DEFAULT_OTC_CONTROLS } from '../shared/trading.ts';
 
 test('resolveApiUrl keeps relative paths on same-origin and prepends configured external base cleanly', () => {
   assert.equal(resolveApiUrl('/api/auth/login', ''), '/api/auth/login');
@@ -66,3 +69,52 @@ test('buildClientFallbackCandles produces continuous bounded OHLC bars for stati
     assert.ok(bars[i].low <= Math.min(bars[i].open, bars[i].close));
   }
 });
+
+test('stepClientFallbackCandle interpolates targetPrice smoothly and rolls over at exact timeframe bucket', () => {
+  const engine = new SmoothOTCEngine();
+  const baseMs = 1700000040000; // 1700000040s, 1m bucket = 1700000040 (since 1700000040 % 60 === 40 -> floor is 1700000040 - 40 = 1700000000? wait: 1700000040 / 60 = 28333334.0)
+  const stepSec = 60;
+  const bucket0 = Math.floor(Math.floor(baseMs / 1000) / stepSec) * stepSec;
+  const prevBar = {
+    time: bucket0,
+    open: 1.095,
+    high: 1.0952,
+    low: 1.0948,
+    close: 1.0951,
+  };
+
+  // Same bucket target interpolation
+  const step1 = stepClientFallbackCandle({
+    engine,
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    prevBar,
+    nowMs: bucket0 * 1000 + 5000,
+    targetPrice: 1.0961,
+  });
+  assert.equal(step1.time, bucket0);
+  assert.equal(step1.open, prevBar.open);
+  assert.ok(step1.close > prevBar.close && step1.close <= 1.0961);
+  assert.ok(step1.high >= Math.max(step1.open, step1.close));
+  assert.ok(step1.low <= Math.min(step1.open, step1.close));
+
+  // Cross timeframe boundary -> new candle opens at previous close
+  const nextBucketMs = (bucket0 + stepSec) * 1000 + 260;
+  const step2 = stepClientFallbackCandle({
+    engine,
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    prevBar: step1,
+    nowMs: nextBucketMs,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      controlMode: 'FORCE_UP',
+    },
+    anchorPrice: step1.close,
+  });
+  assert.equal(step2.time, bucket0 + stepSec);
+  assert.equal(step2.open, step1.close);
+  assert.ok(step2.high >= Math.max(step2.open, step2.close));
+  assert.ok(step2.low <= Math.min(step2.open, step2.close));
+});
+

@@ -4,11 +4,13 @@ import {
   TIMEFRAME_OPTIONS,
   isOtcSymbol,
   type AssetSymbol,
+  type OtcMarketControl,
   type Timeframe,
 } from '../shared/trading.ts';
 import {
   SmoothOTCEngine,
   clampCandleWicks,
+  roundToDecimals,
   type OtcExposureSummary,
 } from '../shared/otcEngine.ts';
 import type { Candle } from './candles.ts';
@@ -185,27 +187,57 @@ export function stepClientFallbackCandle(params: {
   timeframe: Timeframe;
   prevBar: Candle;
   nowMs?: number;
+  control?: OtcMarketControl;
+  exposure?: OtcExposureSummary;
+  anchorPrice?: number;
+  targetPrice?: number | null;
 }): Candle {
-  const { engine, symbol, timeframe, prevBar, nowMs = Date.now() } = params;
+  const {
+    engine,
+    symbol,
+    timeframe,
+    prevBar,
+    nowMs = Date.now(),
+    control: providedControl,
+    exposure: providedExposure,
+    anchorPrice: providedAnchorPrice,
+    targetPrice,
+  } = params;
   const asset = ASSET_MAP[symbol];
   const stepSec = getTimeframeSeconds(timeframe);
   const tickSize = Math.pow(10, -asset.decimals);
   const vol = tickSize * 12;
-  const { control, exposure } = buildFallbackControlAndExposure(symbol);
+  const fallback = buildFallbackControlAndExposure(symbol);
+  const control = providedControl ?? fallback.control;
+  const exposure = providedExposure ?? fallback.exposure;
+  const anchorPrice =
+    typeof providedAnchorPrice === 'number' && Number.isFinite(providedAnchorPrice) && providedAnchorPrice > 0
+      ? providedAnchorPrice
+      : asset.basePrice;
 
   const bucket = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
   const isSameBucket = prevBar.time === bucket;
   const open = isSameBucket ? prevBar.open : prevBar.close;
 
-  const close = engine.nextTick({
-    symbol,
-    currentPrice: prevBar.close,
-    anchorPrice: asset.basePrice,
-    candleOpen: open,
-    control,
-    exposure,
-    nowMs,
-  });
+  let close: number;
+  if (typeof targetPrice === 'number' && Number.isFinite(targetPrice) && targetPrice > 0) {
+    const diff = targetPrice - prevBar.close;
+    if (Math.abs(diff) <= tickSize * 0.5) {
+      close = roundToDecimals(targetPrice, asset.decimals);
+    } else {
+      close = roundToDecimals(prevBar.close + diff * 0.45, asset.decimals);
+    }
+  } else {
+    close = engine.nextTick({
+      symbol,
+      currentPrice: prevBar.close,
+      anchorPrice,
+      candleOpen: open,
+      control,
+      exposure,
+      nowMs,
+    });
+  }
 
   const rawHigh = isSameBucket ? Math.max(prevBar.high, close) : Math.max(open, close);
   const rawLow = isSameBucket ? Math.min(prevBar.low, close) : Math.min(open, close);
@@ -221,8 +253,8 @@ export function stepClientFallbackCandle(params: {
   return {
     time: bucket,
     open,
-    high: clamped.high,
-    low: clamped.low,
+    high: Math.max(open, close, roundToDecimals(clamped.high, asset.decimals)),
+    low: Math.min(open, close, roundToDecimals(clamped.low, asset.decimals)),
     close,
   };
 }

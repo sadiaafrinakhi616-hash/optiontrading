@@ -246,6 +246,8 @@ export default function App() {
   );
   const trackedClickKeyRef = useRef<string | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('trade');
+  const activeTabRef = useRef<NavTab>('trade');
+  activeTabRef.current = activeTab;
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -298,6 +300,11 @@ export default function App() {
   const [selectedSymbol, setSelectedSymbol] = useState<AssetSymbol>(
     initialPrefsRef.current.selectedSymbol
   );
+  const selectedSymbolRef = useRef<AssetSymbol>(selectedSymbol);
+  selectedSymbolRef.current = selectedSymbol;
+  const chartMountedRef = useRef<boolean>(false);
+  chartMountedRef.current = Boolean((user || demoAccessGranted) && activeTab === 'trade' && !isAdminRoute && !isAffiliateRoute);
+  const serverStreamSupportedRef = useRef<boolean>(true);
   const [timeframe, setTimeframe] = useState<Timeframe>(
     initialPrefsRef.current.timeframe
   );
@@ -874,6 +881,9 @@ export default function App() {
       if (staticHostDetectedRef.current && !hasExternalApiBase()) {
         return;
       }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       try {
         const res = await fetch(resolveApiUrl('/api/market/tickers'));
         const parsed = await parseApiResponse<{
@@ -882,6 +892,8 @@ export default function App() {
           otcFeedMode?: 'EXTERNAL_API_LIVE' | 'SMOOTH_INTERNAL_ENGINE';
           forexMarketStatus?: { open: boolean; reason: string };
           notifications?: AdminBroadcastNotification[];
+          streamSupported?: boolean;
+          serverTime?: number;
         }>(res, 'Failed to load tickers.');
         if (parsed.isBackendUnavailable && !hasExternalApiBase()) {
           staticHostDetectedRef.current = true;
@@ -889,11 +901,30 @@ export default function App() {
         }
         if (!parsed.ok || !parsed.data) return;
         const data = parsed.data;
+        if (typeof data.streamSupported === 'boolean') {
+          serverStreamSupportedRef.current = data.streamSupported;
+        }
+        if (typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
+          setClockOffsetMs(data.serverTime - Date.now());
+        }
         if (data.tickers) {
-          setQuotes((prev) => ({
-            ...prev,
-            ...data.tickers,
-          }));
+          const incomingTickers = data.tickers;
+          setQuotes((prev) => {
+            if (!serverStreamSupportedRef.current && chartMountedRef.current) {
+              const activeSym = selectedSymbolRef.current;
+              const next: Record<AssetSymbol, TickerQuote> = { ...prev };
+              for (const symKey of Object.keys(incomingTickers) as AssetSymbol[]) {
+                if (symKey === activeSym) continue;
+                const quote = incomingTickers[symKey];
+                if (quote) next[symKey] = quote;
+              }
+              return next;
+            }
+            return {
+              ...prev,
+              ...incomingTickers,
+            };
+          });
         }
         if (data.otcControls) {
           setOtcControls(data.otcControls);

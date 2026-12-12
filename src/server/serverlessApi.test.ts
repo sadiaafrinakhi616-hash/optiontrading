@@ -503,9 +503,32 @@ test('Vercel adapter handles __vercel_path rewrites, pre-parsed req.body, query 
       const klinesJson = (await klinesRes.json()) as {
         symbol: string;
         candles: Array<{ close: number }>;
+        streamSupported?: boolean;
+        serverTime?: number;
       };
       assert.equal(klinesJson.symbol, 'EURUSD_OTC');
+      assert.equal(klinesJson.streamSupported, false);
+      assert.equal(typeof klinesJson.serverTime, 'number');
       assert.ok(Array.isArray(klinesJson.candles) && klinesJson.candles.length > 0);
+
+      const tickersRes = await fetch(
+        `${base}/api/index?__vercel_path=market%2Ftickers&symbol=EURUSD_OTC&interval=1m`
+      );
+      assert.equal(tickersRes.status, 200);
+      const tickersJson = (await tickersRes.json()) as {
+        symbol?: string;
+        interval?: string;
+        streamSupported?: boolean;
+        serverTime?: number;
+        bar?: { time: number; open: number; high: number; low: number; close: number } | null;
+        tickers: Record<string, { price: number }>;
+      };
+      assert.equal(tickersJson.symbol, 'EURUSD_OTC');
+      assert.equal(tickersJson.interval, '1m');
+      assert.equal(tickersJson.streamSupported, false);
+      assert.equal(typeof tickersJson.serverTime, 'number');
+      assert.ok(tickersJson.bar && tickersJson.bar.close > 0);
+      const currentServerPrice = tickersJson.tickers.EURUSD_OTC?.price ?? tickersJson.bar.close;
 
       const uniqueEmail = `vercel.test.${Date.now()}@gmail.com`;
       const signupRes = await fetch(`${base}/api/index?__vercel_path=auth%2Fsignup`, {
@@ -522,6 +545,51 @@ test('Vercel adapter handles __vercel_path rewrites, pre-parsed req.body, query 
       assert.equal(signupRes.status, 201);
       const signupJson = (await signupRes.json()) as { token: string; user: { email: string } };
       assert.equal(signupJson.user.email, uniqueEmail);
+
+      // Tightly bounded chart hint (<= 0.4%) should lock entryPrice 1:1 with the visible chart candle
+      const validHint = Number((currentServerPrice + 0.00018).toFixed(5));
+      const syncedTradeRes = await fetch(`${base}/api/index?__vercel_path=trades`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${signupJson.token}`,
+        },
+        body: JSON.stringify({
+          symbol: 'EURUSD_OTC',
+          direction: 'UP',
+          amount: 25,
+          durationSeconds: 30,
+          entryPrice: validHint,
+        }),
+      });
+      assert.equal(syncedTradeRes.status, 201);
+      const syncedTradeJson = (await syncedTradeRes.json()) as {
+        trade: { entryPrice: number };
+      };
+      assert.equal(syncedTradeJson.trade.entryPrice, validHint);
+
+      // Out-of-range tampered entry hint (> 0.4%) must fall back to authoritative server price
+      const tamperedHint = Number((currentServerPrice * 1.15).toFixed(5));
+      const guardedTradeRes = await fetch(`${base}/api/index?__vercel_path=trades`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${signupJson.token}`,
+        },
+        body: JSON.stringify({
+          symbol: 'EURUSD_OTC',
+          direction: 'DOWN',
+          amount: 25,
+          durationSeconds: 30,
+          entryPrice: tamperedHint,
+        }),
+      });
+      assert.equal(guardedTradeRes.status, 201);
+      const guardedTradeJson = (await guardedTradeRes.json()) as {
+        trade: { entryPrice: number };
+      };
+      assert.notEqual(guardedTradeJson.trade.entryPrice, tamperedHint);
+      assert.ok(Math.abs(guardedTradeJson.trade.entryPrice - validHint) < 0.002);
 
       const streamRes = await fetch(
         `${base}/api/index?__vercel_path=market%2Fstream&symbol=EURUSD_OTC&interval=1m`
