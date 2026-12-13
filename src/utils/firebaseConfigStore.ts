@@ -12,6 +12,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -1315,6 +1316,8 @@ export async function saveUserAccountToCloud(
         activeMode: initialPayload.activeMode,
         ledgerUpdatedAt: initialPayload.ledgerUpdatedAt,
         depositedMethodIds: initialPayload.depositedMethodIds ?? [],
+        pendingLiveTradesJson: initialPayload.pendingLiveTradesJson,
+        pendingDemoTradesJson: initialPayload.pendingDemoTradesJson,
       };
     }
 
@@ -1345,6 +1348,9 @@ export async function saveUserAccountToCloud(
       existingItem.demoBalance === payload.demoBalance &&
       existingItem.activeMode === payload.activeMode &&
       existingItem.fullName === payload.fullName &&
+      existingItem.ledgerUpdatedAt === payload.ledgerUpdatedAt &&
+      (existingItem.pendingLiveTradesJson ?? '') === (payload.pendingLiveTradesJson ?? '') &&
+      (existingItem.pendingDemoTradesJson ?? '') === (payload.pendingDemoTradesJson ?? '') &&
       JSON.stringify(existingItem.depositedMethodIds) ===
         JSON.stringify(payload.depositedMethodIds ?? [])
     ) {
@@ -1365,6 +1371,8 @@ export async function saveUserAccountToCloud(
       activeMode: payload.activeMode,
       ledgerUpdatedAt: payload.ledgerUpdatedAt,
       depositedMethodIds: payload.depositedMethodIds ?? [],
+      pendingLiveTradesJson: payload.pendingLiveTradesJson,
+      pendingDemoTradesJson: payload.pendingDemoTradesJson,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);
@@ -1412,10 +1420,10 @@ export async function loadUserSubcollectionsFromCloud(
   const basePath = `userAccounts/${targetUid}`;
   try {
     const [depSnap, wdSnap, txSnap, tradeSnap] = await Promise.all([
-      getDocs(query(collection(db, basePath, 'deposits'), where('uid', '==', targetUid), limit(200))),
-      getDocs(query(collection(db, basePath, 'withdrawals'), where('uid', '==', targetUid), limit(200))),
-      getDocs(query(collection(db, basePath, 'transactions'), where('uid', '==', targetUid), limit(200))),
-      getDocs(query(collection(db, basePath, 'closedTrades'), where('uid', '==', targetUid), limit(200))),
+      getDocs(query(collection(db, basePath, 'deposits'), orderBy('requestCreatedAt', 'desc'), limit(200))),
+      getDocs(query(collection(db, basePath, 'withdrawals'), orderBy('requestCreatedAt', 'desc'), limit(200))),
+      getDocs(query(collection(db, basePath, 'transactions'), orderBy('txCreatedAt', 'desc'), limit(200))),
+      getDocs(query(collection(db, basePath, 'closedTrades'), orderBy('settledAt', 'desc'), limit(400))),
     ]);
 
     const deposits: CryptoDepositRequest[] = [];
@@ -1482,7 +1490,7 @@ export async function syncUserDepositsBatchToCloud(
   const existing = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(200))
     );
     for (const d of snap.docs) {
       existing.set(d.id, d.data() as Record<string, unknown>);
@@ -1556,7 +1564,7 @@ export async function syncUserWithdrawalsBatchToCloud(
   const existing = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(200))
     );
     for (const d of snap.docs) {
       existing.set(d.id, d.data() as Record<string, unknown>);
@@ -1623,7 +1631,7 @@ export async function syncUserTransactionsBatchToCloud(
   const existing = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+      query(collection(db, colPath), orderBy('txCreatedAt', 'desc'), limit(200))
     );
     for (const d of snap.docs) {
       existing.set(d.id, d.data() as Record<string, unknown>);
@@ -1683,14 +1691,15 @@ export async function syncUserClosedTradesBatchToCloud(
     return { syncedCount: 0 };
   }
   const known = syncedClosedTradeCache.get(uid) ?? new Set<string>();
-  const unseen = closedTrades.slice(0, 120).filter((t) => t.id && !known.has(t.id));
+  const newestFirst = [...closedTrades].sort((a, b) => b.settledAt - a.settledAt).slice(0, 200);
+  const unseen = newestFirst.filter((t) => t.id && !known.has(t.id));
   if (unseen.length === 0) return { syncedCount: 0 };
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
 
   const colPath = `userAccounts/${uid}/closedTrades`;
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+      query(collection(db, colPath), orderBy('settledAt', 'desc'), limit(400))
     );
     for (const d of snap.docs) {
       known.add(d.id);

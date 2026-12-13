@@ -1251,6 +1251,8 @@ service cloud.firestore {
           'activeMode',
           'ledgerUpdatedAt',
           'depositedMethodIds',
+          'pendingLiveTradesJson',
+          'pendingDemoTradesJson',
           'isUserAccount',
           'updatedByUid',
           'createdAt',
@@ -1280,6 +1282,12 @@ service cloud.firestore {
           data.depositedMethodIds is list
           && data.depositedMethodIds.size() <= 20
           && (data.depositedMethodIds.size() == 0 || (data.depositedMethodIds[0] is string && data.depositedMethodIds[0].size() >= 2 && data.depositedMethodIds[0].size() <= 40))
+        ))
+        && (!('pendingLiveTradesJson' in data) || (
+          data.pendingLiveTradesJson is string && data.pendingLiveTradesJson.size() <= 16000
+        ))
+        && (!('pendingDemoTradesJson' in data) || (
+          data.pendingDemoTradesJson is string && data.pendingDemoTradesJson.size() <= 16000
         ))
         && data.isUserAccount == true
         && data.updatedByUid is string
@@ -1666,6 +1674,8 @@ service cloud.firestore {
               'activeMode',
               'ledgerUpdatedAt',
               'depositedMethodIds',
+              'pendingLiveTradesJson',
+              'pendingDemoTradesJson',
               'isUserAccount',
               'updatedByUid',
               'updatedAt'

@@ -18,13 +18,19 @@ import {
   cloudUserTransactionDocToItem,
   cloudUserWithdrawalDocToItem,
   cloudWalletRequestDocToItem,
+  encodePendingTradesJson,
   getUtcDayKey,
+  sanitizeLeaderboardDailyForCloud,
+  sanitizeUserAccountForCloud,
+  sanitizeUserClosedTradeForCloud,
   type CloudRestoredLeaderboardDailyEntry,
   type CloudRestoredUserAccount,
   type CloudRestoredWalletRequest,
 } from '../shared/firestorePayload.ts';
 import type { CloudTraderImportItem } from './authStore.ts';
 import type {
+  AccountMode,
+  ActiveTrade,
   AdminBroadcastNotification,
   BonusPromoCode,
   ClosedTrade,
@@ -33,6 +39,7 @@ import type {
   PaymentMethodConfig,
   WalletTransaction,
 } from '../shared/trading.ts';
+import { getLeaderboardWindowBounds } from '../shared/leaderboard.ts';
 import type { AffiliateProgramSettings } from '../shared/affiliate.ts';
 import { resolveFirebaseConfigPath } from './dataDir.ts';
 
@@ -587,6 +594,40 @@ export interface CloudRestoredUserSubcollections {
   liveClosedTrades: ClosedTrade[];
 }
 
+async function fetchPaginatedSubcollectionDocsWithIdTokenRest(
+  collectionUrl: string,
+  apiKey: string,
+  headers: Record<string, string>,
+  maxPages = 6
+): Promise<{ status: number; docs: FirestoreRestDocument[] }> {
+  const docs: FirestoreRestDocument[] = [];
+  let pageToken = '';
+  let firstStatus = 200;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const url = `${collectionUrl}?pageSize=300${tokenParam}&key=${encodeURIComponent(apiKey)}`;
+    const res = await fetchJsonWithTimeout(url, headers);
+    if (page === 0) {
+      firstStatus = res?.status ?? 0;
+    }
+    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+      break;
+    }
+    const body = res.json as { documents?: FirestoreRestDocument[]; nextPageToken?: unknown };
+    if (Array.isArray(body.documents) && body.documents.length > 0) {
+      docs.push(...body.documents);
+    }
+    if (typeof body.nextPageToken === 'string' && body.nextPageToken.trim()) {
+      pageToken = body.nextPageToken.trim();
+    } else {
+      break;
+    }
+  }
+
+  return { status: firstStatus, docs };
+}
+
 export async function fetchCloudUserSubcollectionsWithIdTokenRest(
   firebaseUid: string,
   idToken: string,
@@ -599,31 +640,24 @@ export async function fetchCloudUserSubcollectionsWithIdTokenRest(
 
   const base = buildDocBaseUrl(cfg);
   const headers = { Authorization: `Bearer ${cleanToken}` };
-  const suffix = `?pageSize=200&key=${encodeURIComponent(cfg.apiKey)}`;
   const userPath = `${base}/userAccounts/${encodeURIComponent(cleanUid)}`;
 
   const [depRes, wdRes, txRes, tradeRes] = await Promise.all([
-    fetchJsonWithTimeout(`${userPath}/deposits${suffix}`, headers),
-    fetchJsonWithTimeout(`${userPath}/withdrawals${suffix}`, headers),
-    fetchJsonWithTimeout(`${userPath}/transactions${suffix}`, headers),
-    fetchJsonWithTimeout(`${userPath}/closedTrades${suffix}`, headers),
+    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/deposits`, cfg.apiKey, headers, 3),
+    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/withdrawals`, cfg.apiKey, headers, 3),
+    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/transactions`, cfg.apiKey, headers, 6),
+    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/closedTrades`, cfg.apiKey, headers, 6),
   ]);
 
-  const extractDocs = (res: { status: number; json: unknown } | null): FirestoreRestDocument[] => {
-    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') return [];
-    const body = res.json as { documents?: FirestoreRestDocument[] };
-    return Array.isArray(body.documents) ? body.documents : [];
-  };
-
   if (
-    (!depRes || depRes.status === 401 || depRes.status === 403) &&
-    (!wdRes || wdRes.status === 401 || wdRes.status === 403)
+    (depRes.status === 0 || depRes.status === 401 || depRes.status === 403) &&
+    (wdRes.status === 0 || wdRes.status === 401 || wdRes.status === 403)
   ) {
     return null;
   }
 
   const deposits: CryptoDepositRequest[] = [];
-  for (const d of extractDocs(depRes)) {
+  for (const d of depRes.docs) {
     if (!d.fields) continue;
     const item = cloudUserDepositDocToItem(decodeFirestoreFields(d.fields), fallbackUser);
     if (item) deposits.push(item);
@@ -631,7 +665,7 @@ export async function fetchCloudUserSubcollectionsWithIdTokenRest(
   deposits.sort((a, b) => b.createdAt - a.createdAt);
 
   const withdrawals: CryptoWithdrawalRequest[] = [];
-  for (const d of extractDocs(wdRes)) {
+  for (const d of wdRes.docs) {
     if (!d.fields) continue;
     const item = cloudUserWithdrawalDocToItem(decodeFirestoreFields(d.fields), fallbackUser);
     if (item) withdrawals.push(item);
@@ -639,7 +673,7 @@ export async function fetchCloudUserSubcollectionsWithIdTokenRest(
   withdrawals.sort((a, b) => b.createdAt - a.createdAt);
 
   const transactions: WalletTransaction[] = [];
-  for (const d of extractDocs(txRes)) {
+  for (const d of txRes.docs) {
     if (!d.fields) continue;
     const item = cloudUserTransactionDocToItem(decodeFirestoreFields(d.fields));
     if (item) transactions.push(item);
@@ -648,7 +682,7 @@ export async function fetchCloudUserSubcollectionsWithIdTokenRest(
 
   const demoClosedTrades: ClosedTrade[] = [];
   const liveClosedTrades: ClosedTrade[] = [];
-  for (const d of extractDocs(tradeRes)) {
+  for (const d of tradeRes.docs) {
     if (!d.fields) continue;
     const parsed = cloudUserClosedTradeDocToItem(decodeFirestoreFields(d.fields));
     if (!parsed) continue;
@@ -717,5 +751,329 @@ export async function fetchCloudDailyLeaderboardRest(
     }
   }
   return out;
+}
+
+function encodeFirestoreValue(val: unknown): FirestoreRestValue | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return undefined;
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (Array.isArray(val)) {
+    const values = val
+      .map((item) => encodeFirestoreValue(item))
+      .filter((item): item is FirestoreRestValue => item !== undefined);
+    return { arrayValue: { values } };
+  }
+  if (typeof val === 'object') {
+    return { mapValue: { fields: encodeFirestoreFields(val as Record<string, unknown>) } };
+  }
+  return undefined;
+}
+
+function encodeFirestoreFields(obj: Record<string, unknown>): Record<string, FirestoreRestValue> {
+  const fields: Record<string, FirestoreRestValue> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const encoded = encodeFirestoreValue(v);
+    if (encoded !== undefined) {
+      fields[k] = encoded;
+    }
+  }
+  return fields;
+}
+
+function buildResourceDocName(cfg: FirebaseClientConfig, relativeDocPath: string): string {
+  return `projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents/${relativeDocPath}`;
+}
+
+async function fetchDocStatusWithIdTokenRest(
+  cfg: FirebaseClientConfig,
+  relativeDocPath: string,
+  idToken: string
+): Promise<{ exists: boolean; raw?: Record<string, unknown> } | null> {
+  const base = buildDocBaseUrl(cfg);
+  const url = `${base}/${relativeDocPath}?key=${encodeURIComponent(cfg.apiKey)}`;
+  const res = await fetchJsonWithTimeout(url, { Authorization: `Bearer ${idToken}` });
+  if (!res) return null;
+  if (res.status === 404) return { exists: false };
+  if (res.status !== 200 || !res.json || typeof res.json !== 'object') return null;
+  const doc = res.json as FirestoreRestDocument;
+  return {
+    exists: true,
+    raw: doc.fields ? decodeFirestoreFields(doc.fields) : {},
+  };
+}
+
+async function commitWritesWithIdTokenRest(
+  cfg: FirebaseClientConfig,
+  writes: unknown[],
+  idToken: string
+): Promise<boolean> {
+  if (writes.length === 0) return true;
+  const base = buildDocBaseUrl(cfg);
+  const url = `${base}:commit?key=${encodeURIComponent(cfg.apiKey)}`;
+  const res = await postJsonWithTimeout(
+    url,
+    { writes },
+    { Authorization: `Bearer ${idToken}` }
+  );
+  return Boolean(res && res.status === 200);
+}
+
+export async function syncUserTradeStateWithIdTokenRest(params: {
+  firebaseUid: string;
+  idToken: string;
+  email: string;
+  fullName: string;
+  country?: string;
+  demoBalance: number;
+  liveBalance: number;
+  activeMode: AccountMode;
+  ledgerUpdatedAt: number;
+  pendingLiveTrades?: readonly ActiveTrade[];
+  pendingDemoTrades?: readonly ActiveTrade[];
+  newlyClosedDemo?: readonly ClosedTrade[];
+  newlyClosedLive?: readonly ClosedTrade[];
+  allLiveClosedTrades?: readonly ClosedTrade[];
+  nowMs?: number;
+}): Promise<boolean> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    const cleanUid = params.firebaseUid.trim();
+    const cleanToken = params.idToken.trim();
+    if (!cfg || !cleanUid || !cleanToken) return false;
+
+    const pendingLiveTradesJson = encodePendingTradesJson(params.pendingLiveTrades ?? []);
+    const pendingDemoTradesJson = encodePendingTradesJson(params.pendingDemoTrades ?? []);
+
+    const accountPayload = sanitizeUserAccountForCloud(
+      {
+        uid: cleanUid,
+        email: params.email,
+        fullName: params.fullName,
+        demoBalance: params.demoBalance,
+        liveBalance: params.liveBalance,
+        activeMode: params.activeMode,
+        ledgerUpdatedAt: params.ledgerUpdatedAt,
+        pendingLiveTradesJson,
+        pendingDemoTradesJson,
+      },
+      cleanUid
+    );
+    if (!accountPayload) return false;
+
+    const accountRelPath = `userAccounts/${encodeURIComponent(cleanUid)}`;
+    const accountDocName = buildResourceDocName(cfg, `userAccounts/${cleanUid}`);
+    const existingParent = await fetchDocStatusWithIdTokenRest(cfg, accountRelPath, cleanToken);
+    if (!existingParent) return false;
+
+    let parentReady = existingParent.exists;
+    if (!existingParent.exists) {
+      parentReady = await commitWritesWithIdTokenRest(
+        cfg,
+        [
+          {
+            update: {
+              name: accountDocName,
+              fields: encodeFirestoreFields(accountPayload as unknown as Record<string, unknown>),
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+            currentDocument: { exists: false },
+          },
+        ],
+        cleanToken
+      );
+    } else {
+      const existingLedgerAt =
+        typeof existingParent.raw?.ledgerUpdatedAt === 'number' &&
+        Number.isFinite(existingParent.raw.ledgerUpdatedAt)
+          ? existingParent.raw.ledgerUpdatedAt
+          : 0;
+      if (accountPayload.ledgerUpdatedAt >= existingLedgerAt) {
+        const updatePayload: Record<string, unknown> = {
+          fullName: accountPayload.fullName,
+          demoBalance: accountPayload.demoBalance,
+          liveBalance: accountPayload.liveBalance,
+          activeMode: accountPayload.activeMode,
+          ledgerUpdatedAt: accountPayload.ledgerUpdatedAt,
+          pendingLiveTradesJson: accountPayload.pendingLiveTradesJson ?? '[]',
+          pendingDemoTradesJson: accountPayload.pendingDemoTradesJson ?? '[]',
+          isUserAccount: true,
+          updatedByUid: cleanUid,
+        };
+        await commitWritesWithIdTokenRest(
+          cfg,
+          [
+            {
+              update: {
+                name: accountDocName,
+                fields: encodeFirestoreFields(updatePayload),
+              },
+              updateMask: {
+                fieldPaths: [
+                  'fullName',
+                  'demoBalance',
+                  'liveBalance',
+                  'activeMode',
+                  'ledgerUpdatedAt',
+                  'pendingLiveTradesJson',
+                  'pendingDemoTradesJson',
+                  'isUserAccount',
+                  'updatedByUid',
+                ],
+              },
+              updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+              currentDocument: { exists: true },
+            },
+          ],
+          cleanToken
+        );
+      }
+    }
+
+    if (!parentReady) return false;
+
+    const tradesToWrite: Array<{ accountType: AccountMode; trade: ClosedTrade }> = [
+      ...(params.newlyClosedLive ?? []).map((trade) => ({ accountType: 'LIVE' as const, trade })),
+      ...(params.newlyClosedDemo ?? []).map((trade) => ({ accountType: 'DEMO' as const, trade })),
+    ];
+
+    if (tradesToWrite.length > 0) {
+      await Promise.all(
+        tradesToWrite.map(async ({ accountType, trade }) => {
+          const payload = sanitizeUserClosedTradeForCloud(trade, accountType, cleanUid, cleanUid);
+          if (!payload) return;
+          const docName = buildResourceDocName(
+            cfg,
+            `userAccounts/${cleanUid}/closedTrades/${payload.id}`
+          );
+          await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(payload as unknown as Record<string, unknown>),
+                },
+                updateTransforms: [
+                  { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+                currentDocument: { exists: false },
+              },
+            ],
+            cleanToken
+          );
+        })
+      );
+    }
+
+    const allLive = params.allLiveClosedTrades ?? [];
+    if ((params.newlyClosedLive?.length ?? 0) > 0 || allLive.length > 0) {
+      const nowMs = params.nowMs ?? Date.now();
+      const bounds = getLeaderboardWindowBounds(nowMs);
+      const dayKey = getUtcDayKey(bounds.periodStartMs);
+      const todayLive = allLive.filter(
+        (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
+      );
+      if (todayLive.length > 0) {
+        let netProfitUsd = 0;
+        let winCount = 0;
+        let turnoverUsd = 0;
+        for (const t of todayLive) {
+          netProfitUsd += t.profitLoss;
+          if (t.outcome === 'WON') winCount += 1;
+          turnoverUsd += t.amount;
+        }
+        const lbEntry = sanitizeLeaderboardDailyForCloud(
+          {
+            uid: cleanUid,
+            dayKey,
+            displayName: params.fullName,
+            country: params.country || 'BD',
+            netProfitUsd: Math.round(netProfitUsd * 100) / 100,
+            tradesCount: todayLive.length,
+            winCount,
+            turnoverUsd: Math.round(turnoverUsd * 100) / 100,
+          },
+          cleanUid
+        );
+        if (lbEntry) {
+          const lbRelPath = `leaderboardDaily/${encodeURIComponent(lbEntry.entryId)}`;
+          const lbDocName = buildResourceDocName(cfg, `leaderboardDaily/${lbEntry.entryId}`);
+          const existingLb = await fetchDocStatusWithIdTokenRest(cfg, lbRelPath, cleanToken);
+          if (existingLb && !existingLb.exists) {
+            await commitWritesWithIdTokenRest(
+              cfg,
+              [
+                {
+                  update: {
+                    name: lbDocName,
+                    fields: encodeFirestoreFields(
+                      lbEntry.payload as unknown as Record<string, unknown>
+                    ),
+                  },
+                  updateTransforms: [
+                    { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                    { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                  ],
+                  currentDocument: { exists: false },
+                },
+              ],
+              cleanToken
+            );
+          } else if (existingLb?.exists) {
+            const updateFields: Record<string, unknown> = {
+              displayName: lbEntry.payload.displayName,
+              netProfitUsd: lbEntry.payload.netProfitUsd,
+              tradesCount: lbEntry.payload.tradesCount,
+              winCount: lbEntry.payload.winCount,
+              turnoverUsd: lbEntry.payload.turnoverUsd,
+              isPublicLeaderboard: true,
+              updatedByUid: cleanUid,
+            };
+            const fieldPaths = [
+              'displayName',
+              'netProfitUsd',
+              'tradesCount',
+              'winCount',
+              'turnoverUsd',
+              'isPublicLeaderboard',
+              'updatedByUid',
+            ];
+            if (lbEntry.payload.country) {
+              updateFields.country = lbEntry.payload.country;
+              fieldPaths.push('country');
+            }
+            await commitWritesWithIdTokenRest(
+              cfg,
+              [
+                {
+                  update: {
+                    name: lbDocName,
+                    fields: encodeFirestoreFields(updateFields),
+                  },
+                  updateMask: { fieldPaths },
+                  updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                  currentDocument: { exists: true },
+                },
+              ],
+              cleanToken
+            );
+          }
+        }
+      }
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
 }
 

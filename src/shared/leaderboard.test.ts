@@ -7,6 +7,8 @@ import {
   formatLeaderboardResetCountdown,
   generateDailyBaseLeaderboard,
   getLeaderboardWindowBounds,
+  normalizeLeaderboardCountryCode,
+  reconcileCurrentUserLeaderboardEntries,
 } from './leaderboard';
 import type { ClosedTrade } from './trading';
 
@@ -247,4 +249,142 @@ test('buildLiveDailyLeaderboard merges current UTC dayKey cloud entries and drop
   assert.equal(day2Board.entries[0].traderName, 'Current Trader');
   assert.equal(day2Board.entries[0].netProfit, 0);
 });
+
+test('buildLiveDailyLeaderboard deduplicates country aliases and tallies 5x$1000 live losses accurately', () => {
+  const now = Date.UTC(2026, 11, 13, 10, 0, 0);
+  assert.equal(normalizeLeaderboardCountryCode('Bangladesh'), 'BD');
+  assert.equal(normalizeLeaderboardCountryCode('United States'), 'US');
+  assert.equal(normalizeLeaderboardCountryCode('Global'), 'GLOBAL');
+
+  const fiveLosses = Array.from({ length: 5 }, (_, idx) =>
+    makeClosedTrade({
+      id: `loss-1k-${idx}`,
+      amount: 1000,
+      outcome: 'LOST',
+      profitLoss: -1000,
+      totalReturn: 0,
+      settledAt: now - (5 - idx) * 1000,
+    })
+  );
+
+  const board = buildLiveDailyLeaderboard(
+    [
+      {
+        id: 'usr-local-1',
+        cloudUid: 'fb-uid-1',
+        traderName: 'Shifat Trader',
+        country: 'Bangladesh',
+        liveClosedTrades: fiveLosses,
+        isCurrentUser: true,
+      },
+      {
+        id: 'usr-other-1',
+        traderName: 'Other Trader',
+        country: 'United States',
+        liveClosedTrades: [
+          makeClosedTrade({
+            id: 'other-win-1',
+            amount: 500,
+            outcome: 'WON',
+            profitLoss: 460,
+            totalReturn: 960,
+            settledAt: now - 2000,
+          }),
+        ],
+      },
+    ],
+    now,
+    [
+      // Stale cloud row for current user under different country alias / uid -> must be deduplicated
+      {
+        uid: 'fb-uid-1',
+        dayKey: '2026-12-13',
+        displayName: 'Shifat Trader',
+        country: 'BD',
+        netProfitUsd: -1000,
+        tradesCount: 1,
+        winCount: 0,
+        turnoverUsd: 1000,
+      },
+      // Stale cloud row for other trader under alias 'US' vs 'United States' -> must be deduplicated
+      {
+        uid: 'fb-uid-other-stale',
+        dayKey: '2026-12-13',
+        displayName: 'Other Trader',
+        country: 'US',
+        netProfitUsd: -1000,
+        tradesCount: 1,
+        winCount: 0,
+        turnoverUsd: 1000,
+      },
+    ]
+  );
+
+  assert.equal(board.entries.length, 2);
+  const current = board.entries.find((e) => e.isCurrentUser);
+  assert.ok(current);
+  assert.equal(current.netProfit, -5000);
+  assert.equal(current.grossLoss24h, 5000);
+  assert.equal(current.grossProfit24h, 0);
+  assert.equal(current.tradesCount, 5);
+  assert.equal(current.rank, 2);
+});
+
+test('reconcileCurrentUserLeaderboardEntries eliminates stale -1000 poll flickers after 5 wins', () => {
+  const now = Date.UTC(2026, 11, 13, 11, 0, 0);
+  const fiveWins = Array.from({ length: 5 }, (_, idx) =>
+    makeClosedTrade({
+      id: `win-1k-${idx}`,
+      amount: 1000,
+      outcome: 'WON',
+      profitLoss: 920,
+      totalReturn: 1920,
+      settledAt: now - (5 - idx) * 1000,
+    })
+  );
+
+  const stalePollEntries = [
+    {
+      rank: 1,
+      traderName: 'Shifat Trader',
+      country: 'BD',
+      winRate: 0,
+      tradesCount: 1,
+      netProfit: -1000,
+      grossProfit24h: 0,
+      grossLoss24h: 1000,
+      isCurrentUser: false,
+    },
+    {
+      rank: 2,
+      traderName: 'Rival Trader',
+      country: 'IN',
+      winRate: 100,
+      tradesCount: 2,
+      netProfit: 1200,
+      grossProfit24h: 1200,
+      grossLoss24h: 0,
+      isCurrentUser: false,
+    },
+  ];
+
+  const reconciled = reconcileCurrentUserLeaderboardEntries({
+    entries: stalePollEntries,
+    userId: 'usr-local-1',
+    traderName: 'Shifat Trader',
+    country: 'Bangladesh',
+    liveClosedTrades: fiveWins,
+    nowMs: now,
+  });
+
+  assert.equal(reconciled.length, 2);
+  assert.equal(reconciled[0].traderName, 'Shifat Trader');
+  assert.equal(reconciled[0].isCurrentUser, true);
+  assert.equal(reconciled[0].netProfit, 4600);
+  assert.equal(reconciled[0].tradesCount, 5);
+  assert.equal(reconciled[0].rank, 1);
+  assert.equal(reconciled[1].traderName, 'Rival Trader');
+  assert.equal(reconciled[1].rank, 2);
+});
+
 

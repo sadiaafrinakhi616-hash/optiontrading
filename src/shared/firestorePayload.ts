@@ -6,6 +6,7 @@ import {
   OTC_SYMBOLS,
   inferPaymentMethodCategory,
   isValidAccountMode,
+  isValidExpiration,
   isValidNotificationCategory,
   isValidOtcCandleSizeMode,
   isValidOtcControlMode,
@@ -15,6 +16,7 @@ import {
   isValidPromoCodeFormat,
   normalizePromoCode,
   type AccountMode,
+  type ActiveTrade,
   type AdminBroadcastNotification,
   type AssetPayoutMap,
   type AssetSymbol,
@@ -1483,6 +1485,119 @@ export function cloudAdminAffiliateAttributionDocToItem(
   };
 }
 
+export function encodePendingTradesJson(trades: readonly ActiveTrade[]): string {
+  if (!Array.isArray(trades) || trades.length === 0) return '[]';
+  const compact: ActiveTrade[] = [];
+  for (const tr of trades) {
+    const symbol =
+      tr && typeof tr.symbol === 'string' && tr.symbol in ASSET_MAP
+        ? (tr.symbol as AssetSymbol)
+        : null;
+    if (
+      !tr ||
+      typeof tr.id !== 'string' ||
+      !REQUEST_ID_PATTERN.test(tr.id) ||
+      !symbol ||
+      (tr.direction !== 'UP' && tr.direction !== 'DOWN')
+    ) {
+      continue;
+    }
+    const amount = Math.round(Number(tr.amount) * 100) / 100;
+    const payoutPercent = Math.round(Number(tr.payoutPercent) * 100) / 100;
+    const entryPrice = Number(tr.entryPrice);
+    const openedAt = Math.floor(Number(tr.openedAt));
+    const expiresAt = Math.floor(Number(tr.expiresAt));
+    if (
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      amount > 100000 ||
+      !Number.isFinite(payoutPercent) ||
+      payoutPercent < 1 ||
+      payoutPercent > 200 ||
+      !Number.isFinite(entryPrice) ||
+      entryPrice <= 0 ||
+      !Number.isFinite(openedAt) ||
+      openedAt < 0 ||
+      !Number.isFinite(expiresAt) ||
+      expiresAt < openedAt
+    ) {
+      continue;
+    }
+    compact.push({
+      id: tr.id,
+      symbol,
+      pair: ASSET_MAP[symbol].pair,
+      direction: tr.direction,
+      amount,
+      payoutPercent,
+      entryPrice,
+      openedAt,
+      expiresAt,
+      durationSeconds: isValidExpiration(tr.durationSeconds) ? tr.durationSeconds : 60,
+    });
+    if (compact.length >= 30) break;
+  }
+  const encoded = JSON.stringify(compact);
+  return encoded.length <= 15500 ? encoded : JSON.stringify(compact.slice(0, 15));
+}
+
+export function decodePendingTradesJson(raw: unknown): ActiveTrade[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const result: ActiveTrade[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const tr = item as Record<string, unknown>;
+      const id = typeof tr.id === 'string' && REQUEST_ID_PATTERN.test(tr.id) ? tr.id : '';
+      const symbol =
+        typeof tr.symbol === 'string' && tr.symbol in ASSET_MAP ? (tr.symbol as AssetSymbol) : null;
+      const direction = tr.direction === 'UP' || tr.direction === 'DOWN' ? tr.direction : null;
+      if (!id || seen.has(id) || !symbol || !direction) continue;
+      const amount = Math.round(Number(tr.amount) * 100) / 100;
+      const payoutPercent = Math.round(Number(tr.payoutPercent) * 100) / 100;
+      const entryPrice = Number(tr.entryPrice);
+      const openedAt = Math.floor(Number(tr.openedAt));
+      const expiresAt = Math.floor(Number(tr.expiresAt));
+      if (
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        amount > 100000 ||
+        !Number.isFinite(payoutPercent) ||
+        payoutPercent < 1 ||
+        payoutPercent > 200 ||
+        !Number.isFinite(entryPrice) ||
+        entryPrice <= 0 ||
+        !Number.isFinite(openedAt) ||
+        openedAt < 0 ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt < openedAt
+      ) {
+        continue;
+      }
+      seen.add(id);
+      result.push({
+        id,
+        symbol,
+        pair: ASSET_MAP[symbol].pair,
+        direction,
+        amount,
+        payoutPercent,
+        entryPrice,
+        openedAt,
+        expiresAt,
+        durationSeconds: isValidExpiration(tr.durationSeconds) ? tr.durationSeconds : 60,
+      });
+      if (result.length >= 30) break;
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
 export interface UserAccountCloudInput {
   uid: string;
   email: string;
@@ -1492,6 +1607,8 @@ export interface UserAccountCloudInput {
   activeMode: AccountMode;
   ledgerUpdatedAt?: number;
   depositedMethodIds?: string[];
+  pendingLiveTradesJson?: string;
+  pendingDemoTradesJson?: string;
   /** Client/cloud-sync guard only; never written to Firestore document fields. */
   allowZeroLiveOverwrite?: boolean;
 }
@@ -1505,6 +1622,8 @@ export interface CloudUserAccountPayload {
   activeMode: AccountMode;
   ledgerUpdatedAt: number;
   depositedMethodIds?: string[];
+  pendingLiveTradesJson?: string;
+  pendingDemoTradesJson?: string;
   isUserAccount: true;
   updatedByUid: string;
 }
@@ -1518,6 +1637,8 @@ export interface CloudRestoredUserAccount {
   activeMode: AccountMode;
   ledgerUpdatedAt: number;
   depositedMethodIds: string[];
+  pendingLiveTradesJson?: string;
+  pendingDemoTradesJson?: string;
 }
 
 export function sanitizeUserAccountForCloud(
@@ -1575,6 +1696,15 @@ export function sanitizeUserAccountForCloud(
     }
   }
 
+  if (typeof input.pendingLiveTradesJson === 'string') {
+    const normalized = encodePendingTradesJson(decodePendingTradesJson(input.pendingLiveTradesJson));
+    payload.pendingLiveTradesJson = normalized.slice(0, 15500);
+  }
+  if (typeof input.pendingDemoTradesJson === 'string') {
+    const normalized = encodePendingTradesJson(decodePendingTradesJson(input.pendingDemoTradesJson));
+    payload.pendingDemoTradesJson = normalized.slice(0, 15500);
+  }
+
   return payload;
 }
 
@@ -1613,6 +1743,14 @@ export function cloudUserAccountDocToItem(
     depositedMethodIds: Array.isArray(raw.depositedMethodIds)
       ? raw.depositedMethodIds.filter((m): m is string => typeof m === 'string')
       : [],
+    pendingLiveTradesJson:
+      typeof raw.pendingLiveTradesJson === 'string' && raw.pendingLiveTradesJson.length <= 16000
+        ? raw.pendingLiveTradesJson
+        : undefined,
+    pendingDemoTradesJson:
+      typeof raw.pendingDemoTradesJson === 'string' && raw.pendingDemoTradesJson.length <= 16000
+        ? raw.pendingDemoTradesJson
+        : undefined,
   };
 }
 

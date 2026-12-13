@@ -1,9 +1,40 @@
 {
   "activeMode": "DEMO",
-  "ledgerUpdatedAt": 1797064852099,
+  "ledgerUpdatedAt": 1797156478064,
   "demo": {
-    "balance": 16096.26,
+    "balance": 16088.26,
     "activeTrades": [
+      {
+        "id": "tr-bdedc012-aedf-4099-9c9e-578b10b3510b",
+        "symbol": "EURUSD_OTC",
+        "pair": "EUR/USD (OTC)",
+        "direction": "UP",
+        "amount": 100,
+        "payoutPercent": 92,
+        "entryPrice": 1.09111,
+        "openedAt": 1797156469168,
+        "expiresAt": 1797156529168,
+        "durationSeconds": 60
+      }
+    ],
+    "closedTrades": [
+      {
+        "id": "tr-764e0149-4199-473a-b669-888c7216a767",
+        "symbol": "EURUSD_OTC",
+        "pair": "EUR/USD (OTC)",
+        "direction": "UP",
+        "amount": 100,
+        "payoutPercent": 92,
+        "entryPrice": 1.09106,
+        "openedAt": 1797156417713,
+        "expiresAt": 1797156477713,
+        "durationSeconds": 60,
+        "closePrice": 1.09111,
+        "settledAt": 1797156478064,
+        "outcome": "WON",
+        "profitLoss": 92,
+        "totalReturn": 192
+      },
       {
         "id": "tr-ff0b5c94-8ce3-416d-bdf5-a53013fda26c",
         "symbol": "EURUSD_OTC",
@@ -14,10 +45,13 @@
         "entryPrice": 1.0911,
         "openedAt": 1797064852099,
         "expiresAt": 1797064912099,
-        "durationSeconds": 60
-      }
-    ],
-    "closedTrades": [
+        "durationSeconds": 60,
+        "closePrice": 1.09103,
+        "settledAt": 1797155449569,
+        "outcome": "LOST",
+        "profitLoss": -100,
+        "totalReturn": 0
+      },
       {
         "id": "tr-aebfea4c-47b7-48b4-895c-7b818da5cafa",
         "symbol": "EURUSD_OTC",
@@ -2553,6 +2587,26 @@
       }
     ],
     "transactions": [
+      {
+        "id": "tx-b15b7850-2b06-43a1-addf-6af73fa57cb6",
+        "type": "TRADE_WIN",
+        "amount": 192,
+        "balanceAfter": 16088.26,
+        "methodOrAsset": "EUR/USD (OTC) (UP)",
+        "status": "COMPLETED",
+        "timestamp": 1797156478064,
+        "note": "Won +$92.00 payout"
+      },
+      {
+        "id": "tx-fea4d07b-7a7c-496d-81c6-0c265d0b72c0",
+        "type": "TRADE_LOSS",
+        "amount": -100,
+        "balanceAfter": 16096.26,
+        "methodOrAsset": "EUR/USD (OTC) (UP)",
+        "status": "COMPLETED",
+        "timestamp": 1797155449569,
+        "note": "Expired out of the money (-$100.00)"
+      },
       {
         "id": "tx-c47b0569-7d25-4f4d-8181-3197da08617d",
         "type": "TRADE_LOSS",

@@ -34,11 +34,51 @@ export interface LeaderboardWindowBounds {
 
 export interface LiveTraderParticipant {
   id: string;
+  cloudUid?: string;
   traderName: string;
   country: string;
   /** Strictly live real-account settled trades. Demo trades must never be passed here. */
   liveClosedTrades: readonly ClosedTrade[];
   isCurrentUser?: boolean;
+}
+
+const LEADERBOARD_COUNTRY_ALIASES: Record<string, string> = {
+  bangladesh: 'BD',
+  bd: 'BD',
+  'united arab emirates': 'AE',
+  uae: 'AE',
+  ae: 'AE',
+  india: 'IN',
+  in: 'IN',
+  syria: 'SY',
+  sy: 'SY',
+  pakistan: 'PK',
+  pk: 'PK',
+  colombia: 'CO',
+  co: 'CO',
+  venezuela: 'VE',
+  ve: 'VE',
+  'united states': 'US',
+  usa: 'US',
+  us: 'US',
+  'united kingdom': 'GB',
+  uk: 'GB',
+  gb: 'GB',
+  brazil: 'BR',
+  br: 'BR',
+  indonesia: 'ID',
+  id: 'ID',
+  global: 'GLOBAL',
+};
+
+export function normalizeLeaderboardCountryCode(country?: string | null): string {
+  if (!country) return 'BD';
+  const trimmed = country.trim();
+  if (!trimmed) return 'BD';
+  const mapped = LEADERBOARD_COUNTRY_ALIASES[trimmed.toLowerCase()];
+  if (mapped) return mapped;
+  const upper = trimmed.toUpperCase();
+  return upper.length === 2 ? upper : upper.slice(0, 16);
 }
 
 export function getLeaderboardWindowBounds(nowMs: number = Date.now()): LeaderboardWindowBounds {
@@ -138,49 +178,9 @@ export function getLeaderboardUtcDayKey(nowMs: number = Date.now()): string {
   return new Date(safe).toISOString().slice(0, 10);
 }
 
-/**
- * Builds the 24-hour UTC Daily Leaderboard exclusively from LIVE Real Account closed trades.
- * - Starts every 24h cycle from $0.00.
- * - Demo account wins/losses are strictly excluded.
- * - Real live accounts with highest positive net daily profit rank #1, #2, #3, ... descending.
- * - Real live accounts with net losses remain recorded with negative netProfit below profitable ranks.
- */
-export function buildLiveDailyLeaderboard(
-  participants: readonly LiveTraderParticipant[],
-  nowMs: number = Date.now(),
-  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = []
-): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number; dayKey: string } {
-  const bounds = getLeaderboardWindowBounds(nowMs);
-  const currentDayKey = getLeaderboardUtcDayKey(bounds.periodStartMs);
-  const realSummaries = participants.map((p) => summarizeLiveParticipant(p, bounds));
-
-  const seenNames = new Set(
-    realSummaries.map((s) => `${s.traderName.trim().toLowerCase()}::${(s.country || 'BD').trim().toUpperCase()}`)
-  );
-
-  for (const cloudRow of cloudDailyEntries) {
-    if (cloudRow.dayKey !== currentDayKey) continue;
-    if (cloudRow.tradesCount <= 0) continue;
-    const dedupeKey = `${cloudRow.displayName.trim().toLowerCase()}::${(cloudRow.country || 'BD').trim().toUpperCase()}`;
-    if (seenNames.has(dedupeKey)) continue;
-    seenNames.add(dedupeKey);
-    const winRate =
-      cloudRow.tradesCount > 0
-        ? Math.round((cloudRow.winCount / cloudRow.tradesCount) * 1000) / 10
-        : 0;
-    const netProfit = Math.round(cloudRow.netProfitUsd * 100) / 100;
-    realSummaries.push({
-      traderName: cloudRow.displayName,
-      country: cloudRow.country || 'BD',
-      winRate,
-      tradesCount: cloudRow.tradesCount,
-      netProfit,
-      grossProfit24h: netProfit > 0 ? netProfit : 0,
-      grossLoss24h: netProfit < 0 ? Math.abs(netProfit) : 0,
-      isCurrentUser: false,
-    });
-  }
-
+function sortAndRankLeaderboardSummaries(
+  realSummaries: Omit<LeaderboardEntry, 'rank'>[]
+): LeaderboardEntry[] {
   // Include active live traders (those who closed >=1 live trade today) + keep current user card summary
   const activeRealWinners = realSummaries.filter((s) => s.tradesCount > 0 && s.netProfit > 0);
   const activeRealLosers = realSummaries.filter((s) => s.tradesCount > 0 && s.netProfit <= 0);
@@ -201,17 +201,123 @@ export function buildLiveDailyLeaderboard(
     ...(currentUserNoTrades ? [currentUserNoTrades] : []),
   ];
 
-  const entries: LeaderboardEntry[] = combined.map((entry, idx) => ({
+  return combined.map((entry, idx) => ({
     ...entry,
     rank: idx + 1,
   }));
+}
+
+/**
+ * Builds the 24-hour UTC Daily Leaderboard exclusively from LIVE Real Account closed trades.
+ * - Starts every 24h cycle from $0.00.
+ * - Demo account wins/losses are strictly excluded.
+ * - Real live accounts with highest positive net daily profit rank #1, #2, #3, ... descending.
+ * - Real live accounts with net losses remain recorded with negative netProfit below profitable ranks.
+ */
+export function buildLiveDailyLeaderboard(
+  participants: readonly LiveTraderParticipant[],
+  nowMs: number = Date.now(),
+  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = []
+): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number; dayKey: string } {
+  const bounds = getLeaderboardWindowBounds(nowMs);
+  const currentDayKey = getLeaderboardUtcDayKey(bounds.periodStartMs);
+  const realSummaries = participants.map((p) => summarizeLiveParticipant(p, bounds));
+
+  const seenUids = new Set<string>();
+  const currentUserNames = new Set<string>();
+  const seenNames = new Set<string>();
+
+  for (let idx = 0; idx < participants.length; idx += 1) {
+    const p = participants[idx];
+    const summary = realSummaries[idx];
+    if (p.id) seenUids.add(p.id);
+    if (p.cloudUid) seenUids.add(p.cloudUid);
+    const normName = summary.traderName.trim().toLowerCase();
+    const normCountry = normalizeLeaderboardCountryCode(summary.country);
+    seenNames.add(`${normName}::${normCountry}`);
+    if (p.isCurrentUser && normName) {
+      currentUserNames.add(normName);
+    }
+  }
+
+  for (const cloudRow of cloudDailyEntries) {
+    if (cloudRow.dayKey !== currentDayKey) continue;
+    if (cloudRow.tradesCount <= 0) continue;
+    if (cloudRow.uid && seenUids.has(cloudRow.uid)) continue;
+    const normName = cloudRow.displayName.trim().toLowerCase();
+    const normCountry = normalizeLeaderboardCountryCode(cloudRow.country);
+    if (currentUserNames.has(normName)) continue;
+    const dedupeKey = `${normName}::${normCountry}`;
+    if (seenNames.has(dedupeKey)) continue;
+    if (cloudRow.uid) seenUids.add(cloudRow.uid);
+    seenNames.add(dedupeKey);
+    const winRate =
+      cloudRow.tradesCount > 0
+        ? Math.round((cloudRow.winCount / cloudRow.tradesCount) * 1000) / 10
+        : 0;
+    const netProfit = Math.round(cloudRow.netProfitUsd * 100) / 100;
+    realSummaries.push({
+      traderName: cloudRow.displayName,
+      country: cloudRow.country || 'BD',
+      winRate,
+      tradesCount: cloudRow.tradesCount,
+      netProfit,
+      grossProfit24h: netProfit > 0 ? netProfit : 0,
+      grossLoss24h: netProfit < 0 ? Math.abs(netProfit) : 0,
+      isCurrentUser: false,
+    });
+  }
 
   return {
-    entries,
+    entries: sortAndRankLeaderboardSummaries(realSummaries),
     resetAtMs: bounds.nextResetAtMs,
     periodStartMs: bounds.periodStartMs,
     dayKey: currentDayKey,
   };
+}
+
+/**
+ * Keeps the current authenticated user's LIVE daily leaderboard entry strictly in sync with
+ * their locally settled LIVE closed trades, eliminating stale/duplicate poll flickers.
+ */
+export function reconcileCurrentUserLeaderboardEntries(params: {
+  entries: readonly LeaderboardEntry[];
+  userId?: string;
+  traderName?: string;
+  country?: string;
+  liveClosedTrades: readonly ClosedTrade[];
+  nowMs?: number;
+}): LeaderboardEntry[] {
+  const nowMs = params.nowMs ?? Date.now();
+  const bounds = getLeaderboardWindowBounds(nowMs);
+  const label = params.traderName?.trim() || 'You (Active Trader)';
+  const normLabel = label.toLowerCase();
+
+  const currentSummary = summarizeLiveParticipant(
+    {
+      id: params.userId || 'current-user',
+      traderName: label,
+      country: params.country || 'BD',
+      liveClosedTrades: params.liveClosedTrades,
+      isCurrentUser: true,
+    },
+    bounds
+  );
+
+  const otherEntries: Omit<LeaderboardEntry, 'rank'>[] = [];
+  const seenOtherKeys = new Set<string>();
+  for (const entry of params.entries) {
+    if (entry.isCurrentUser) continue;
+    const entryNormName = entry.traderName.trim().toLowerCase();
+    if (entryNormName === normLabel) continue;
+    const dedupeKey = `${entryNormName}::${normalizeLeaderboardCountryCode(entry.country)}`;
+    if (seenOtherKeys.has(dedupeKey)) continue;
+    seenOtherKeys.add(dedupeKey);
+    const { rank: _rank, ...rest } = entry;
+    otherEntries.push(rest);
+  }
+
+  return sortAndRankLeaderboardSummaries([currentSummary, ...otherEntries]);
 }
 
 /** Convenience single-user live leaderboard wrapper preserving existing test ergonomics. */

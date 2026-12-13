@@ -130,6 +130,136 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
     assert.ok(reloaded);
     assert.equal(reloaded.account.live.transactions.length, 2);
     assert.equal(reloaded.account.live.closedTrades.length, 1);
+
+    // 4. touchUserLedger advances strictly monotonically even within the same millisecond
+    const beforeTouch = reloaded.account.ledgerUpdatedAt ?? 0;
+    authStore.touchUserLedger(reloaded.account, beforeTouch);
+    assert.equal(reloaded.account.ledgerUpdatedAt, beforeTouch + 1);
+    authStore.touchUserLedger(reloaded.account, beforeTouch);
+    assert.equal(reloaded.account.ledgerUpdatedAt, beforeTouch + 2);
+
+    // 5. Subcollections-first hydration allows $0 live balance after real settled live losses,
+    //    and pendingLiveTradesJson restores active trades while excluding already-settled IDs.
+    const lossUser = authStore.createUser({
+      fullName: 'Loss Reset Trader',
+      email: 'lossreset@example.com',
+      password: 'Password123!',
+      country: 'Bangladesh',
+    });
+    lossUser.account.live.balance = 5000;
+    lossUser.account.ledgerUpdatedAt = 10_000;
+
+    const nowMs = 1_700_000_000_000;
+    const fiveLosses = Array.from({ length: 5 }, (_, idx) => ({
+      id: `tr-loss-${idx}`,
+      symbol: 'EURUSD_OTC' as const,
+      pair: 'EUR/USD (OTC)',
+      direction: 'UP' as const,
+      amount: 1000,
+      payoutPercent: 92,
+      entryPrice: 1.09,
+      closePrice: 1.089,
+      openedAt: nowMs + idx * 1000,
+      expiresAt: nowMs + idx * 1000 + 30_000,
+      settledAt: nowMs + idx * 1000 + 30_000,
+      durationSeconds: 30 as const,
+      outcome: 'LOST' as const,
+      profitLoss: -1000,
+      totalReturn: 0,
+    }));
+
+    authStore.mergeCloudUserSubcollectionsIntoLocal(
+      lossUser,
+      {
+        transactions: [],
+        demoClosedTrades: [],
+        liveClosedTrades: fiveLosses,
+      },
+      { save: false }
+    );
+
+    const pendingPayload = JSON.stringify([
+      // Already settled -> must be filtered out
+      {
+        id: 'tr-loss-0',
+        symbol: 'EURUSD_OTC',
+        pair: 'EUR/USD (OTC)',
+        direction: 'UP',
+        amount: 1000,
+        payoutPercent: 92,
+        entryPrice: 1.09,
+        openedAt: nowMs,
+        expiresAt: nowMs + 30_000,
+        durationSeconds: 30,
+      },
+      // Still open -> must restore
+      {
+        id: 'tr-open-next',
+        symbol: 'GBPUSD_OTC',
+        pair: 'GBP/USD (OTC)',
+        direction: 'DOWN',
+        amount: 250,
+        payoutPercent: 92,
+        entryPrice: 1.27,
+        openedAt: nowMs + 90_000,
+        expiresAt: nowMs + 150_000,
+        durationSeconds: 60,
+      },
+    ]);
+
+    const acceptedZeroAfterLoss = authStore.mergeCloudUserAccountIntoLocal(
+      lossUser,
+      {
+        demoBalance: 10000,
+        liveBalance: 0,
+        activeMode: 'LIVE',
+        ledgerUpdatedAt: 20_000,
+        pendingLiveTradesJson: pendingPayload,
+      },
+      { save: false }
+    );
+    assert.equal(acceptedZeroAfterLoss, true);
+    assert.equal(lossUser.account.live.balance, 0);
+    assert.equal(lossUser.account.live.activeTrades.length, 1);
+    assert.equal(lossUser.account.live.activeTrades[0].id, 'tr-open-next');
+
+    // 6. >200 closedTrades sort newest-first and retain newest 200 items
+    const sortedUser = authStore.createUser({
+      fullName: 'Cap Sort Trader',
+      email: 'capsort@example.com',
+      password: 'Password123!',
+      country: 'Bangladesh',
+    });
+    const trades220 = Array.from({ length: 220 }, (_, idx) => ({
+      id: `tr-seq-${idx}`,
+      symbol: 'EURUSD_OTC' as const,
+      pair: 'EUR/USD (OTC)',
+      direction: 'UP' as const,
+      amount: 10,
+      payoutPercent: 92,
+      entryPrice: 1.09,
+      closePrice: 1.091,
+      openedAt: nowMs + idx * 1000,
+      expiresAt: nowMs + idx * 1000 + 30_000,
+      settledAt: nowMs + idx * 1000 + 30_000,
+      durationSeconds: 30 as const,
+      outcome: 'WON' as const,
+      profitLoss: 9.2,
+      totalReturn: 19.2,
+    }));
+    // Pass oldest-first to verify descending sort before slicing top 200
+    authStore.mergeCloudUserSubcollectionsIntoLocal(
+      sortedUser,
+      {
+        transactions: [],
+        demoClosedTrades: [],
+        liveClosedTrades: trades220,
+      },
+      { save: false }
+    );
+    assert.equal(sortedUser.account.live.closedTrades.length, 200);
+    assert.equal(sortedUser.account.live.closedTrades[0].id, 'tr-seq-219');
+    assert.equal(sortedUser.account.live.closedTrades[199].id, 'tr-seq-20');
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;

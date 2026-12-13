@@ -25,6 +25,7 @@ import {
 } from './diskStorage.ts';
 import { resolveServerDataDir } from './dataDir.ts';
 import type { CloudKycLookupResult } from './firestoreRestHydrate.ts';
+import { decodePendingTradesJson } from '../shared/firestorePayload.ts';
 
 export interface WalletLedger {
   balance: number;
@@ -215,7 +216,11 @@ export function verifyRememberToken(token: string): string | null {
 }
 
 export function touchUserLedger(account: UserAccountData, ts = Date.now()): void {
-  account.ledgerUpdatedAt = ts;
+  const prev =
+    typeof account.ledgerUpdatedAt === 'number' && Number.isFinite(account.ledgerUpdatedAt)
+      ? account.ledgerUpdatedAt
+      : 0;
+  account.ledgerUpdatedAt = Math.max(prev + 1, ts);
 }
 
 export function hasRealLiveDebitOrTradeActivity(account: UserAccountData): boolean {
@@ -791,6 +796,8 @@ export function mergeCloudUserAccountIntoLocal(
     liveBalance: number;
     activeMode: AccountMode;
     ledgerUpdatedAt: number;
+    pendingLiveTradesJson?: string;
+    pendingDemoTradesJson?: string;
   },
   options: { save?: boolean } = { save: true }
 ): boolean {
@@ -833,6 +840,34 @@ export function mergeCloudUserAccountIntoLocal(
     changed = true;
   }
 
+  const mergePendingTrades = (
+    ledger: WalletLedger,
+    rawPendingJson: unknown,
+    allowAdoptWhenLocalEmpty: boolean
+  ) => {
+    if (typeof rawPendingJson !== 'string') return;
+    if (cloudUpdatedAt <= localUpdatedAt && !allowAdoptWhenLocalEmpty) return;
+    const closedIds = new Set(ledger.closedTrades.map((t) => t.id));
+    const decoded = decodePendingTradesJson(rawPendingJson).filter((t) => !closedIds.has(t.id));
+    const curIds = ledger.activeTrades.map((t) => t.id).join('|');
+    const nextIds = decoded.map((t) => t.id).join('|');
+    if (curIds !== nextIds) {
+      ledger.activeTrades = decoded;
+      changed = true;
+    }
+  };
+
+  mergePendingTrades(
+    user.account.live,
+    cloudAccount.pendingLiveTradesJson,
+    localUpdatedAt === 0 && user.account.live.activeTrades.length === 0
+  );
+  mergePendingTrades(
+    user.account.demo,
+    cloudAccount.pendingDemoTradesJson,
+    localUpdatedAt === 0 && user.account.demo.activeTrades.length === 0
+  );
+
   if (cloudUpdatedAt > localUpdatedAt) {
     if (user.account.demo.balance !== cloudDemo) {
       user.account.demo.balance = cloudDemo;
@@ -870,13 +905,22 @@ export function mergeCloudUserSubcollectionsIntoLocal(
     targetList: ClosedTrade[],
     incoming: readonly ClosedTrade[]
   ): ClosedTrade[] | null => {
-    if (!incoming || incoming.length === 0) return null;
     const byId = new Map(targetList.map((t) => [t.id, t]));
     let listChanged = false;
-    for (const tr of incoming) {
-      if (!byId.has(tr.id)) {
-        byId.set(tr.id, tr);
-        listChanged = true;
+    if (incoming && incoming.length > 0) {
+      for (const tr of incoming) {
+        if (!byId.has(tr.id)) {
+          byId.set(tr.id, tr);
+          listChanged = true;
+        }
+      }
+    }
+    if (!listChanged) {
+      for (let i = 1; i < targetList.length; i += 1) {
+        if (targetList[i].settledAt > targetList[i - 1].settledAt) {
+          listChanged = true;
+          break;
+        }
       }
     }
     if (!listChanged) return null;

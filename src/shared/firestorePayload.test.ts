@@ -417,4 +417,74 @@ test('getUtcDayKey and user subcollection sanitizers round-trip safely', async (
   assert.equal(restoredLb?.winCount, 3);
 });
 
+test('encodePendingTradesJson, decodePendingTradesJson, and userAccount preserve pending trades within Firestore limits', async () => {
+  const {
+    cloudUserAccountDocToItem,
+    decodePendingTradesJson,
+    encodePendingTradesJson,
+    sanitizeUserAccountForCloud,
+  } = await import('./firestorePayload');
+
+  const now = 1_700_000_000_000;
+  const manyTrades = Array.from({ length: 35 }, (_, idx) => ({
+    id: `tr-pending-${idx}`,
+    symbol: 'EURUSD_OTC' as const,
+    pair: 'EUR/USD (OTC)',
+    direction: idx % 2 === 0 ? ('UP' as const) : ('DOWN' as const),
+    amount: 100 + idx,
+    payoutPercent: 92,
+    entryPrice: 1.0915 + idx * 0.0001,
+    openedAt: now + idx * 1000,
+    expiresAt: now + idx * 1000 + 30_000,
+    durationSeconds: 30 as const,
+  }));
+
+  const encoded = encodePendingTradesJson(manyTrades);
+  assert.ok(encoded.length <= 15500);
+  const decoded = decodePendingTradesJson(encoded);
+  assert.equal(decoded.length, 30);
+  assert.equal(decoded[0].id, 'tr-pending-0');
+  assert.equal(decoded[29].id, 'tr-pending-29');
+
+  // Filters invalid IDs, negative amounts, and duplicate IDs cleanly
+  const dirtyDecoded = decodePendingTradesJson(
+    JSON.stringify([
+      { ...manyTrades[0] },
+      { ...manyTrades[0] }, // duplicate id
+      { ...manyTrades[1], id: '../bad-id' },
+      { ...manyTrades[2], amount: -50 },
+      { ...manyTrades[3], entryPrice: 0 },
+    ])
+  );
+  assert.equal(dirtyDecoded.length, 1);
+  assert.equal(dirtyDecoded[0].id, 'tr-pending-0');
+
+  // Round-trip through sanitizeUserAccountForCloud -> cloudUserAccountDocToItem
+  const liveJson = encodePendingTradesJson(manyTrades.slice(0, 2));
+  const demoJson = encodePendingTradesJson(manyTrades.slice(2, 4));
+  const sanitized = sanitizeUserAccountForCloud(
+    {
+      uid: 'uid-pending-1',
+      email: 'pending@example.com',
+      fullName: 'Pending Trader',
+      demoBalance: 9700,
+      liveBalance: 4500,
+      activeMode: 'LIVE',
+      ledgerUpdatedAt: now + 5000,
+      pendingLiveTradesJson: liveJson,
+      pendingDemoTradesJson: demoJson,
+    },
+    'uid-pending-1'
+  );
+  assert.ok(sanitized);
+  assert.equal(decodePendingTradesJson(sanitized.pendingLiveTradesJson).length, 2);
+  assert.equal(decodePendingTradesJson(sanitized.pendingDemoTradesJson).length, 2);
+
+  const restored = cloudUserAccountDocToItem({ ...sanitized });
+  assert.ok(restored);
+  assert.equal(decodePendingTradesJson(restored.pendingLiveTradesJson).length, 2);
+  assert.equal(decodePendingTradesJson(restored.pendingDemoTradesJson)[0].id, 'tr-pending-2');
+});
+
+
 

@@ -31,6 +31,7 @@ import {
 import {
   buildLiveDailyLeaderboard,
   getLeaderboardUtcDayKey,
+  getLeaderboardWindowBounds,
   type CloudDailyLeaderboardRow,
   type LiveTraderParticipant,
 } from '../shared/leaderboard.ts';
@@ -99,6 +100,7 @@ import {
   fetchCloudUserSubcollectionsWithIdTokenRest,
   fetchCloudWalletRequestsWithMetadataRest,
   lookupCloudKycRegistryRest,
+  syncUserTradeStateWithIdTokenRest,
   verifyFirebaseIdTokenRest,
 } from './firestoreRestHydrate.ts';
 import {
@@ -521,6 +523,50 @@ export async function createBrokerApp(
     await cloudDailyLeaderboardInFlight;
   }
 
+  function updateCloudDailyLeaderboardCacheForUser(
+    user: StoredUser,
+    firebaseUid?: string,
+    nowMs = Date.now()
+  ): void {
+    const uid = firebaseUid || userFirebaseUidByEmail.get(canonicalizeEmail(user.email));
+    if (!uid) return;
+    const bounds = getLeaderboardWindowBounds(nowMs);
+    const currentDayKey = getLeaderboardUtcDayKey(bounds.periodStartMs);
+    if (cloudDailyLeaderboardCache.dayKey !== currentDayKey) return;
+    const todayLive = user.account.live.closedTrades.filter(
+      (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
+    );
+    const normName = user.fullName.trim().toLowerCase();
+    const filtered = cloudDailyLeaderboardCache.entries.filter(
+      (row) => row.uid !== uid && row.displayName.trim().toLowerCase() !== normName
+    );
+    if (todayLive.length > 0) {
+      let netProfitUsd = 0;
+      let winCount = 0;
+      let turnoverUsd = 0;
+      for (const t of todayLive) {
+        netProfitUsd += t.profitLoss;
+        if (t.outcome === 'WON') winCount += 1;
+        turnoverUsd += t.amount;
+      }
+      filtered.push({
+        uid,
+        dayKey: currentDayKey,
+        displayName: user.fullName,
+        country: user.country || 'BD',
+        netProfitUsd: Math.round(netProfitUsd * 100) / 100,
+        tradesCount: todayLive.length,
+        winCount,
+        turnoverUsd: Math.round(turnoverUsd * 100) / 100,
+      });
+    }
+    cloudDailyLeaderboardCache = {
+      dayKey: currentDayKey,
+      entries: filtered,
+      fetchedAt: cloudDailyLeaderboardCache.fetchedAt,
+    };
+  }
+
   function computePlatformLiveLeaderboard(
     target: UserAccountData,
     userLabel: string,
@@ -529,12 +575,44 @@ export async function createBrokerApp(
     const registeredUsers = getAllUsers();
     const matchedUser = registeredUsers.find((u) => u.account === target) ?? null;
 
-    const participants: LiveTraderParticipant[] = registeredUsers.map((u) => ({
-      id: u.id,
-      traderName: u.fullName,
-      country: u.country || 'BD',
-      liveClosedTrades: u.account.live.closedTrades,
-      isCurrentUser: matchedUser ? u.id === matchedUser.id : false,
+    const dedupedUsers = new Map<
+      string,
+      {
+        user: StoredUser;
+        liveClosedTrades: ClosedTrade[];
+        isCurrentUser: boolean;
+      }
+    >();
+    for (const u of registeredUsers) {
+      const emailKey = canonicalizeEmail(u.email) || u.id;
+      const isCurrent = matchedUser ? u.id === matchedUser.id : false;
+      const existing = dedupedUsers.get(emailKey);
+      if (!existing) {
+        dedupedUsers.set(emailKey, {
+          user: u,
+          liveClosedTrades: [...u.account.live.closedTrades],
+          isCurrentUser: isCurrent,
+        });
+      } else {
+        const mergedById = new Map(existing.liveClosedTrades.map((t) => [t.id, t]));
+        for (const t of u.account.live.closedTrades) {
+          if (!mergedById.has(t.id)) mergedById.set(t.id, t);
+        }
+        existing.liveClosedTrades = Array.from(mergedById.values());
+        if (isCurrent) {
+          existing.user = u;
+          existing.isCurrentUser = true;
+        }
+      }
+    }
+
+    const participants: LiveTraderParticipant[] = Array.from(dedupedUsers.values()).map((entry) => ({
+      id: entry.user.id,
+      cloudUid: userFirebaseUidByEmail.get(canonicalizeEmail(entry.user.email)),
+      traderName: entry.user.fullName,
+      country: entry.user.country || 'BD',
+      liveClosedTrades: entry.liveClosedTrades,
+      isCurrentUser: entry.isCurrentUser,
     }));
 
     if (!matchedUser) {
@@ -640,10 +718,10 @@ export async function createBrokerApp(
     accountMode: AccountMode,
     clientPrices?: Partial<Record<AssetSymbol, number>>,
     userId?: string
-  ): Promise<boolean> {
+  ): Promise<ClosedTrade[]> {
     const now = Date.now();
     const expired = ledger.activeTrades.filter((t) => t.expiresAt <= now);
-    if (expired.length === 0) return false;
+    if (expired.length === 0) return [];
 
     const platformLiveSnapshot = accountMode === 'LIVE' ? getAllPlatformLiveActiveTrades() : [];
     const symbolsToFetch = Array.from(new Set(expired.map((t) => t.symbol)));
@@ -753,7 +831,7 @@ export async function createBrokerApp(
     ledger.activeTrades = remainingActive;
     ledger.closedTrades = [...newlyClosed.reverse(), ...ledger.closedTrades].slice(0, 200);
     ledger.transactions = [...newTransactions.reverse(), ...ledger.transactions].slice(0, 200);
-    return true;
+    return newlyClosed;
   }
 
   async function settleExpiredTradesForAccount(
@@ -761,24 +839,38 @@ export async function createBrokerApp(
     persist: () => void,
     clientPrices?: Partial<Record<AssetSymbol, number>>,
     userId?: string
-  ): Promise<boolean> {
-    const demoChanged = await settleExpiredTradesForLedger(target.demo, 'DEMO', clientPrices);
-    const liveChanged = await settleExpiredTradesForLedger(target.live, 'LIVE', clientPrices, userId);
-    if (demoChanged || liveChanged) {
-      if (liveChanged || target.live.balance > 0 || hasRealLiveDebitOrTradeActivity(target)) {
+  ): Promise<{
+    changed: boolean;
+    newlyClosedDemo: ClosedTrade[];
+    newlyClosedLive: ClosedTrade[];
+  }> {
+    const newlyClosedDemo = await settleExpiredTradesForLedger(target.demo, 'DEMO', clientPrices);
+    const newlyClosedLive = await settleExpiredTradesForLedger(target.live, 'LIVE', clientPrices, userId);
+    if (newlyClosedDemo.length > 0 || newlyClosedLive.length > 0) {
+      if (
+        newlyClosedLive.length > 0 ||
+        target.live.balance > 0 ||
+        hasRealLiveDebitOrTradeActivity(target)
+      ) {
         touchUserLedger(target);
       }
+      if (newlyClosedLive.length > 0 && userId) {
+        const matched = findUserById(userId);
+        if (matched) {
+          updateCloudDailyLeaderboardCacheForUser(matched);
+        }
+      }
       persist();
-      return true;
+      return { changed: true, newlyClosedDemo, newlyClosedLive };
     }
-    return false;
+    return { changed: false, newlyClosedDemo: [], newlyClosedLive: [] };
   }
 
   async function settleExpiredTrades(clientPrices?: Partial<Record<AssetSymbol, number>>): Promise<void> {
     await settleExpiredTradesForAccount(store, () => saveState(store), clientPrices);
     let usersDirty = false;
     for (const user of getAllUsers()) {
-      const changed = await settleExpiredTradesForAccount(
+      const settlement = await settleExpiredTradesForAccount(
         user.account,
         () => {
           usersDirty = true;
@@ -786,7 +878,7 @@ export async function createBrokerApp(
         clientPrices,
         user.id
       );
-      if (changed) usersDirty = true;
+      if (settlement.changed) usersDirty = true;
     }
     if (usersDirty) saveUsersToDisk();
   }
@@ -986,7 +1078,48 @@ export async function createBrokerApp(
   }
 
   const verifiedFirebaseRequestUser = new WeakMap<express.Request, StoredUser>();
+  const verifiedFirebaseRequestAuth = new WeakMap<
+    express.Request,
+    { uid: string; idToken: string }
+  >();
+  const userFirebaseUidByEmail = new Map<string, string>();
   const userCloudHydrationCache = new Map<string, number>();
+
+  async function persistTradeMutationToCloudIfVerified(
+    req: express.Request,
+    user: StoredUser | null,
+    newlyClosedDemo: readonly ClosedTrade[] = [],
+    newlyClosedLive: readonly ClosedTrade[] = [],
+    awaitInForeground = isServerless
+  ): Promise<void> {
+    if (!user) return;
+    const auth = verifiedFirebaseRequestAuth.get(req);
+    if (!auth) return;
+    if (newlyClosedLive.length > 0) {
+      updateCloudDailyLeaderboardCacheForUser(user, auth.uid);
+    }
+    const syncPromise = syncUserTradeStateWithIdTokenRest({
+      firebaseUid: auth.uid,
+      idToken: auth.idToken,
+      email: user.email,
+      fullName: user.fullName,
+      country: user.country,
+      demoBalance: user.account.demo.balance,
+      liveBalance: user.account.live.balance,
+      activeMode: user.account.activeMode,
+      ledgerUpdatedAt: user.account.ledgerUpdatedAt ?? Date.now(),
+      pendingLiveTrades: user.account.live.activeTrades,
+      pendingDemoTrades: user.account.demo.activeTrades,
+      newlyClosedDemo,
+      newlyClosedLive,
+      allLiveClosedTrades: user.account.live.closedTrades,
+    });
+    if (awaitInForeground) {
+      await syncPromise.catch(() => false);
+    } else {
+      void syncPromise.catch(() => false);
+    }
+  }
 
   async function hydrateAuthenticatedUserFromHeaders(
     req: express.Request,
@@ -1004,6 +1137,8 @@ export async function createBrokerApp(
       fullName: verified.displayName,
     });
     verifiedFirebaseRequestUser.set(req, user);
+    verifiedFirebaseRequestAuth.set(req, { uid: verified.uid, idToken });
+    userFirebaseUidByEmail.set(canonicalizeEmail(user.email), verified.uid);
 
     const now = Date.now();
     const lastHydratedAt = userCloudHydrationCache.get(verified.uid) ?? 0;
@@ -1023,9 +1158,7 @@ export async function createBrokerApp(
         syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
       ]);
 
-      if (cloudUserAccount) {
-        mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
-      }
+      // Merge subcollections BEFORE userAccount so hasRealLiveDebitOrTradeActivity detects real live losses/trades!
       if (cloudSubcollections) {
         mergeCloudUserWalletRequestsIntoPlatform(
           user,
@@ -1037,6 +1170,9 @@ export async function createBrokerApp(
           demoClosedTrades: cloudSubcollections.demoClosedTrades,
           liveClosedTrades: cloudSubcollections.liveClosedTrades,
         });
+      }
+      if (cloudUserAccount) {
+        mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
       }
       reconcileMissingApprovedDepositBalances(store, () => saveState(store));
       userCloudHydrationCache.set(verified.uid, Date.now());
@@ -1538,6 +1674,8 @@ export async function createBrokerApp(
 
       if (verifiedUser.localId) {
         const cleanIdToken = idToken.trim();
+        verifiedFirebaseRequestAuth.set(req, { uid: verifiedUser.localId, idToken: cleanIdToken });
+        userFirebaseUidByEmail.set(canonicalizeEmail(user.email), verifiedUser.localId);
         const [cloudUserAccount, cloudSubcollections] = await Promise.all([
           fetchCloudUserAccountWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => null),
           fetchCloudUserSubcollectionsWithIdTokenRest(verifiedUser.localId, cleanIdToken, {
@@ -1546,9 +1684,7 @@ export async function createBrokerApp(
             userEmail: user.email,
           }).catch(() => null),
         ]);
-        if (cloudUserAccount) {
-          mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
-        }
+        // Merge subcollections BEFORE userAccount so live trade/debit activity is detected accurately
         if (cloudSubcollections) {
           mergeCloudUserWalletRequestsIntoPlatform(
             user,
@@ -1560,6 +1696,9 @@ export async function createBrokerApp(
             demoClosedTrades: cloudSubcollections.demoClosedTrades,
             liveClosedTrades: cloudSubcollections.liveClosedTrades,
           });
+        }
+        if (cloudUserAccount) {
+          mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
         }
         userCloudHydrationCache.set(verifiedUser.localId, Date.now());
       }
@@ -1707,7 +1846,20 @@ export async function createBrokerApp(
       }
       saveState(store);
     }
-    await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      undefined,
+      ctx.user?.id
+    );
+    if (settled.changed) {
+      await persistTradeMutationToCloudIfVerified(
+        req,
+        ctx.user,
+        settled.newlyClosedDemo,
+        settled.newlyClosedLive
+      );
+    }
     res.json(toAccountState(ctx.account, ctx.label));
   });
 
@@ -1718,7 +1870,20 @@ export async function createBrokerApp(
       hydrateDailyLeaderboardFromCloud(getUtcDayKey(nowMs)),
     ]);
     const ctx = getActiveAccountContext(req);
-    await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      undefined,
+      ctx.user?.id
+    );
+    if (settled.changed) {
+      await persistTradeMutationToCloudIfVerified(
+        req,
+        ctx.user,
+        settled.newlyClosedDemo,
+        settled.newlyClosedLive
+      );
+    }
     const resolvedNow = Date.now();
     const dailyBoard = computePlatformLiveLeaderboard(ctx.account, ctx.label, resolvedNow);
     res.json({
@@ -1743,7 +1908,18 @@ export async function createBrokerApp(
       touchUserLedger(ctx.account);
     }
     ctx.persist();
-    await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      undefined,
+      ctx.user?.id
+    );
+    await persistTradeMutationToCloudIfVerified(
+      req,
+      ctx.user,
+      settled.newlyClosedDemo,
+      settled.newlyClosedLive
+    );
     res.json({
       accountMode: mode,
       state: toAccountState(ctx.account, ctx.label),
@@ -1973,7 +2149,12 @@ export async function createBrokerApp(
     maybeLazyStepMarkets();
     await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
-    await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      undefined,
+      ctx.user?.id
+    );
 
     const { symbol, direction, amount, durationSeconds, entryPrice } = req.body ?? {};
     const parsedAmount = typeof amount === 'number' ? Math.round(amount * 100) / 100 : Number.NaN;
@@ -1998,6 +2179,14 @@ export async function createBrokerApp(
       (direction !== 'UP' && direction !== 'DOWN') ||
       !isValidExpiration(durationSeconds)
     ) {
+      if (settled.changed) {
+        await persistTradeMutationToCloudIfVerified(
+          req,
+          ctx.user,
+          settled.newlyClosedDemo,
+          settled.newlyClosedLive
+        );
+      }
       res.status(400).json({ error: validation.valid ? 'Invalid order parameters.' : validation.error });
       return;
     }
@@ -2029,6 +2218,12 @@ export async function createBrokerApp(
       touchUserLedger(ctx.account);
     }
     ctx.persist();
+    await persistTradeMutationToCloudIfVerified(
+      req,
+      ctx.user,
+      settled.newlyClosedDemo,
+      settled.newlyClosedLive
+    );
 
     const payout = calculatePayout(parsedAmount, payoutPercent);
     res.status(201).json({
@@ -2043,7 +2238,20 @@ export async function createBrokerApp(
     await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     const clientPrices = req.body?.prices as Partial<Record<AssetSymbol, number>> | undefined;
-    await settleExpiredTradesForAccount(ctx.account, ctx.persist, clientPrices, ctx.user?.id);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      clientPrices,
+      ctx.user?.id
+    );
+    if (settled.changed) {
+      await persistTradeMutationToCloudIfVerified(
+        req,
+        ctx.user,
+        settled.newlyClosedDemo,
+        settled.newlyClosedLive
+      );
+    }
     res.json(toAccountState(ctx.account, ctx.label));
   });
 

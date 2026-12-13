@@ -1035,6 +1035,16 @@
           "type": "array",
           "items": { "type": "string" }
         },
+        "pendingLiveTradesJson": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "Bounded JSON array of open live trades so multi-instance serverless backends settle pending positions deterministically."
+        },
+        "pendingDemoTradesJson": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "Bounded JSON array of open demo trades for cross-instance continuity."
+        },
         "isUserAccount": { "type": "boolean" },
         "updatedByUid": {
           "type": "string",
