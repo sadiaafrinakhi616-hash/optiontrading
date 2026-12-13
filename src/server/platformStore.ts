@@ -1328,6 +1328,7 @@ export function reviewWithdrawalRequest(params: {
     ].slice(0, 200);
   }
 
+  touchUserLedger(target.account);
   target.persist();
   savePlatformData();
   return { ok: true, request: req };
@@ -2166,3 +2167,63 @@ export function reconcileMissingApprovedDepositBalances(
 
   return repaired;
 }
+
+export function mergeCloudUserWalletRequestsIntoPlatform(
+  user: StoredUser,
+  deposits: readonly CryptoDepositRequest[],
+  withdrawals: readonly CryptoWithdrawalRequest[]
+): boolean {
+  let changed = false;
+  const depMap = new Map(platformCache.depositRequests.map((d) => [d.id, d]));
+  const wdMap = new Map(platformCache.withdrawalRequests.map((w) => [w.id, w]));
+
+  for (const dep of deposits) {
+    const normalized: CryptoDepositRequest = {
+      ...dep,
+      userId: user.id,
+      userName: user.fullName,
+      userEmail: user.email,
+    };
+    const prev = depMap.get(dep.id);
+    if (!prev) {
+      platformCache.depositRequests.push(normalized);
+      depMap.set(normalized.id, normalized);
+      changed = true;
+    } else if (prev.status === 'PENDING' && normalized.status !== 'PENDING') {
+      prev.status = normalized.status;
+      prev.reviewedAt = normalized.reviewedAt ?? prev.reviewedAt ?? Date.now();
+      if (normalized.reviewNote) prev.reviewNote = normalized.reviewNote;
+      changed = true;
+    }
+  }
+
+  for (const wd of withdrawals) {
+    const normalized: CryptoWithdrawalRequest = {
+      ...wd,
+      userId: user.id,
+      userName: user.fullName,
+      userEmail: user.email,
+    };
+    const prev = wdMap.get(wd.id);
+    if (!prev) {
+      platformCache.withdrawalRequests.push(normalized);
+      wdMap.set(normalized.id, normalized);
+      changed = true;
+    } else if (prev.status === 'PENDING' && normalized.status !== 'PENDING') {
+      prev.status = normalized.status;
+      prev.reviewedAt = normalized.reviewedAt ?? prev.reviewedAt ?? Date.now();
+      if (normalized.reviewNote) prev.reviewNote = normalized.reviewNote;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    platformCache.depositRequests.sort((a, b) => b.createdAt - a.createdAt);
+    platformCache.depositRequests = platformCache.depositRequests.slice(0, 500);
+    platformCache.withdrawalRequests.sort((a, b) => b.createdAt - a.createdAt);
+    platformCache.withdrawalRequests = platformCache.withdrawalRequests.slice(0, 500);
+    savePlatformData();
+  }
+  return changed;
+}
+

@@ -30,6 +30,8 @@ import {
 } from '../shared/trading.ts';
 import {
   buildLiveDailyLeaderboard,
+  getLeaderboardUtcDayKey,
+  type CloudDailyLeaderboardRow,
   type LiveTraderParticipant,
 } from '../shared/leaderboard.ts';
 import { resolveLedgerSettlementPrice, roundToDecimals } from '../shared/otcEngine.ts';
@@ -52,6 +54,7 @@ import {
   getAllUsers,
   hasRealLiveDebitOrTradeActivity,
   mergeCloudUserAccountIntoLocal,
+  mergeCloudUserSubcollectionsIntoLocal,
   readKycFileForUser,
   restoreOrMergeCloudTraders,
   saveKycDocumentsForUser,
@@ -68,6 +71,7 @@ import {
   type WalletLedger,
 } from './authStore.ts';
 import {
+  getUtcDayKey,
   toWalletRequestBackupInputs,
   type CloudRestoredUserAccount,
   type CloudRestoredWalletRequest,
@@ -87,12 +91,15 @@ import {
 import {
   fetchCloudAdminUsersWithMetadataRest,
   fetchCloudBonusCodesRest,
+  fetchCloudDailyLeaderboardRest,
   fetchCloudNotificationsRest,
   fetchCloudPaymentMethodsRest,
   fetchCloudPlatformSettingsRest,
   fetchCloudUserAccountWithIdTokenRest,
+  fetchCloudUserSubcollectionsWithIdTokenRest,
   fetchCloudWalletRequestsWithMetadataRest,
   lookupCloudKycRegistryRest,
+  verifyFirebaseIdTokenRest,
 } from './firestoreRestHydrate.ts';
 import {
   atomicWriteJsonFile,
@@ -143,6 +150,7 @@ import {
   markCloudSynced,
   mergeCloudBonusCodes,
   mergeCloudNotifications,
+  mergeCloudUserWalletRequestsIntoPlatform,
   readPaymentScannerFile,
   reconcileMissingApprovedDepositBalances,
   resolvePaymentMethod,
@@ -468,6 +476,51 @@ export async function createBrokerApp(
     return mode === 'LIVE' ? target.live : target.demo;
   }
 
+  let cloudDailyLeaderboardCache: {
+    dayKey: string;
+    entries: CloudDailyLeaderboardRow[];
+    fetchedAt: number;
+  } = { dayKey: '', entries: [], fetchedAt: 0 };
+  let cloudDailyLeaderboardInFlight: Promise<void> | null = null;
+
+  async function hydrateDailyLeaderboardFromCloud(
+    dayKey: string = getUtcDayKey(),
+    force = false
+  ): Promise<void> {
+    const now = Date.now();
+    if (
+      !force &&
+      cloudDailyLeaderboardCache.dayKey === dayKey &&
+      now - cloudDailyLeaderboardCache.fetchedAt < 4_000
+    ) {
+      return;
+    }
+    if (cloudDailyLeaderboardCache.dayKey !== dayKey) {
+      cloudDailyLeaderboardCache = { dayKey, entries: [], fetchedAt: 0 };
+    }
+    if (cloudDailyLeaderboardInFlight) {
+      await cloudDailyLeaderboardInFlight;
+      return;
+    }
+    cloudDailyLeaderboardInFlight = (async () => {
+      try {
+        const fetched = await fetchCloudDailyLeaderboardRest(dayKey);
+        if (fetched !== null) {
+          cloudDailyLeaderboardCache = {
+            dayKey,
+            entries: fetched.filter((row) => row.dayKey === dayKey),
+            fetchedAt: Date.now(),
+          };
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        cloudDailyLeaderboardInFlight = null;
+      }
+    })();
+    await cloudDailyLeaderboardInFlight;
+  }
+
   function computePlatformLiveLeaderboard(
     target: UserAccountData,
     userLabel: string,
@@ -502,7 +555,19 @@ export async function createBrokerApp(
       });
     }
 
-    return buildLiveDailyLeaderboard(participants, nowMs);
+    const currentDayKey = getLeaderboardUtcDayKey(nowMs);
+    const cloudEntries =
+      cloudDailyLeaderboardCache.dayKey === currentDayKey
+        ? cloudDailyLeaderboardCache.entries
+        : [];
+    if (
+      cloudDailyLeaderboardCache.dayKey !== currentDayKey ||
+      Date.now() - cloudDailyLeaderboardCache.fetchedAt >= 10_000
+    ) {
+      void hydrateDailyLeaderboardFromCloud(currentDayKey);
+    }
+
+    return buildLiveDailyLeaderboard(participants, nowMs, cloudEntries);
   }
 
   function toAccountState(target: UserAccountData = store, userLabel = 'You (Active Trader)'): AccountState {
@@ -799,6 +864,11 @@ export async function createBrokerApp(
       }
     }
 
+    const fbRestoredUser = verifiedFirebaseRequestUser.get(req) ?? null;
+    if (fbRestoredUser) {
+      return { user: fbRestoredUser, viaRememberCookie: false, hasValidSessionCookie: true };
+    }
+
     return { user: null, viaRememberCookie: false, hasValidSessionCookie: false };
   }
 
@@ -913,6 +983,71 @@ export async function createBrokerApp(
       label: 'You (Guest Trader)',
       viaRememberCookie: false,
     };
+  }
+
+  const verifiedFirebaseRequestUser = new WeakMap<express.Request, StoredUser>();
+  const userCloudHydrationCache = new Map<string, number>();
+
+  async function hydrateAuthenticatedUserFromHeaders(
+    req: express.Request,
+    force = false
+  ): Promise<StoredUser | null> {
+    const rawToken = req.headers['x-firebase-id-token'];
+    const idToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (idToken.length < 20) return null;
+
+    const verified = await verifyFirebaseIdTokenRest(idToken).catch(() => null);
+    if (!verified) return null;
+
+    const user = findOrCreateGoogleUser({
+      email: verified.email,
+      fullName: verified.displayName,
+    });
+    verifiedFirebaseRequestUser.set(req, user);
+
+    const now = Date.now();
+    const lastHydratedAt = userCloudHydrationCache.get(verified.uid) ?? 0;
+    const isFreshUserRecord = user.account.ledgerUpdatedAt === undefined;
+    if (!force && !isFreshUserRecord && now - lastHydratedAt < 4_000) {
+      return user;
+    }
+
+    try {
+      const [cloudUserAccount, cloudSubcollections] = await Promise.all([
+        fetchCloudUserAccountWithIdTokenRest(verified.uid, idToken).catch(() => null),
+        fetchCloudUserSubcollectionsWithIdTokenRest(verified.uid, idToken, {
+          userId: user.id,
+          userName: user.fullName,
+          userEmail: user.email,
+        }).catch(() => null),
+        syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
+      ]);
+
+      if (cloudUserAccount) {
+        mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
+      }
+      if (cloudSubcollections) {
+        mergeCloudUserWalletRequestsIntoPlatform(
+          user,
+          cloudSubcollections.deposits,
+          cloudSubcollections.withdrawals
+        );
+        mergeCloudUserSubcollectionsIntoLocal(user, {
+          transactions: cloudSubcollections.transactions,
+          demoClosedTrades: cloudSubcollections.demoClosedTrades,
+          liveClosedTrades: cloudSubcollections.liveClosedTrades,
+        });
+      }
+      reconcileMissingApprovedDepositBalances(store, () => saveState(store));
+      userCloudHydrationCache.set(verified.uid, Date.now());
+      if (userCloudHydrationCache.size > 400) {
+        const oldest = userCloudHydrationCache.keys().next().value;
+        if (oldest) userCloudHydrationCache.delete(oldest);
+      }
+    } catch {
+      // Non-fatal: continue with verified local user
+    }
+    return user;
   }
 
   let cloudHydrationPromise: Promise<void> | null = null;
@@ -1049,7 +1184,7 @@ export async function createBrokerApp(
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-User-Authorization, X-Requested-With, X-Admin-Tab-Unlocked'
+          'Content-Type, Authorization, X-User-Authorization, X-Firebase-Id-Token, X-Firebase-Uid, X-Requested-With, X-Admin-Tab-Unlocked'
         );
       }
       if (req.method === 'OPTIONS') {
@@ -1134,7 +1269,11 @@ export async function createBrokerApp(
   // Auth & Profile Routes
   app.get('/api/auth/me', async (req, res) => {
     maybeLazyStepMarkets();
-    await hydratePlatformFromCloud();
+    await Promise.all([
+      hydratePlatformFromCloud(),
+      hydrateAuthenticatedUserFromHeaders(req),
+      hydrateDailyLeaderboardFromCloud(getUtcDayKey()),
+    ]);
     const ctx = getActiveAccountContext(req);
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
     if (ctx.user) {
@@ -1398,18 +1537,37 @@ export async function createBrokerApp(
       }
 
       if (verifiedUser.localId) {
-        const cloudUserAccount = await fetchCloudUserAccountWithIdTokenRest(
-          verifiedUser.localId,
-          idToken.trim()
-        ).catch(() => null);
+        const cleanIdToken = idToken.trim();
+        const [cloudUserAccount, cloudSubcollections] = await Promise.all([
+          fetchCloudUserAccountWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => null),
+          fetchCloudUserSubcollectionsWithIdTokenRest(verifiedUser.localId, cleanIdToken, {
+            userId: user.id,
+            userName: user.fullName,
+            userEmail: user.email,
+          }).catch(() => null),
+        ]);
         if (cloudUserAccount) {
           mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
         }
+        if (cloudSubcollections) {
+          mergeCloudUserWalletRequestsIntoPlatform(
+            user,
+            cloudSubcollections.deposits,
+            cloudSubcollections.withdrawals
+          );
+          mergeCloudUserSubcollectionsIntoLocal(user, {
+            transactions: cloudSubcollections.transactions,
+            demoClosedTrades: cloudSubcollections.demoClosedTrades,
+            liveClosedTrades: cloudSubcollections.liveClosedTrades,
+          });
+        }
+        userCloudHydrationCache.set(verifiedUser.localId, Date.now());
       }
 
       await Promise.all([
         settleExpiredTradesForAccount(user.account, () => saveUsersToDisk(), undefined, user.id),
         syncUserKycFromCloudIfNeeded(user, true),
+        hydrateDailyLeaderboardFromCloud(getUtcDayKey()),
       ]);
       reconcileMissingApprovedDepositBalances(store, () => saveState(store));
       const token = createSessionToken(user.id);
@@ -1433,7 +1591,8 @@ export async function createBrokerApp(
     });
   });
 
-  app.patch('/api/profile', (req, res) => {
+  app.patch('/api/profile', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const { user } = resolveSessionUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to update your profile.' });
@@ -1459,7 +1618,8 @@ export async function createBrokerApp(
     res.json({ user: toPublicUserProfile(user) });
   });
 
-  app.post('/api/profile/verify', (req, res) => {
+  app.post('/api/profile/verify', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const { user } = resolveSessionUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to submit verification documents.' });
@@ -1491,7 +1651,8 @@ export async function createBrokerApp(
     }
   });
 
-  app.get('/api/profile/kyc-file/:slot', (req, res) => {
+  app.get('/api/profile/kyc-file/:slot', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const { user } = resolveSessionUser(req);
     if (!user) {
       res.status(401).json({ error: 'Unauthorized' });
@@ -1515,6 +1676,11 @@ export async function createBrokerApp(
 
   app.get('/api/state', async (req, res) => {
     maybeLazyStepMarkets();
+    await Promise.all([
+      hydratePlatformFromCloud(),
+      hydrateAuthenticatedUserFromHeaders(req),
+      hydrateDailyLeaderboardFromCloud(getUtcDayKey()),
+    ]);
     const ctx = getActiveAccountContext(req);
     if (!ctx.user && store.pendingDemoTrade) {
       store.pendingDemoTrade = false;
@@ -1546,19 +1712,26 @@ export async function createBrokerApp(
   });
 
   app.get('/api/leaderboard', async (req, res) => {
+    const nowMs = Date.now();
+    await Promise.all([
+      hydrateAuthenticatedUserFromHeaders(req),
+      hydrateDailyLeaderboardFromCloud(getUtcDayKey(nowMs)),
+    ]);
     const ctx = getActiveAccountContext(req);
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
-    const nowMs = Date.now();
-    const dailyBoard = computePlatformLiveLeaderboard(ctx.account, ctx.label, nowMs);
+    const resolvedNow = Date.now();
+    const dailyBoard = computePlatformLiveLeaderboard(ctx.account, ctx.label, resolvedNow);
     res.json({
       leaderboard: dailyBoard.entries,
       resetAtMs: dailyBoard.resetAtMs,
       periodStartMs: dailyBoard.periodStartMs,
-      serverTime: nowMs,
+      dayKey: dailyBoard.dayKey,
+      serverTime: resolvedNow,
     });
   });
 
   app.post('/api/account/mode', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     const { mode } = req.body ?? {};
     if (!isValidAccountMode(mode)) {
@@ -1578,6 +1751,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/account/demo-refill', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
     const refillAmount = calculateDemoRefillAmount(ctx.account.demo.balance);
@@ -1797,6 +1971,7 @@ export async function createBrokerApp(
 
   app.post('/api/trades', async (req, res) => {
     maybeLazyStepMarkets();
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
 
@@ -1865,6 +2040,7 @@ export async function createBrokerApp(
 
   app.post('/api/trades/settle', async (req, res) => {
     maybeLazyStepMarkets();
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     const clientPrices = req.body?.prices as Partial<Record<AssetSymbol, number>> | undefined;
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, clientPrices, ctx.user?.id);
@@ -1898,10 +2074,11 @@ export async function createBrokerApp(
     res.send(file.buffer);
   });
 
-  app.get('/api/wallet/requests', (req, res) => {
+  app.get('/api/wallet/requests', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     const userId = ctx.user?.id ?? 'guest';
-    res.json(getRequestsForUser(userId));
+    res.json(getRequestsForUser(userId, ctx.user?.email));
   });
 
   app.get('/api/bonus-codes/validate', async (req, res) => {
@@ -1933,6 +2110,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/wallet/deposit', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     const { amount, methodId, network, txHash, promoCode } = req.body ?? {};
     const parsedAmount = typeof amount === 'number' ? amount : Number(amount);
@@ -2028,6 +2206,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/wallet/withdraw/request-otp', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     if (!ctx.user) {
       res.status(401).json({
@@ -2091,6 +2270,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/wallet/withdraw', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     if (!ctx.user) {
       res.status(401).json({
@@ -2232,23 +2412,27 @@ export async function createBrokerApp(
   };
 
   const requireAdmin: express.RequestHandler = (req, res, next) => {
-    if (!resolveAdminOwnerSession(req)) {
-      clearAdminSessionCookie(req, res);
-      res.status(403).json({
-        error: 'Admin panel access is restricted to shifatfx86@gmail.com.',
-        code: 'OWNER_ADMIN_REQUIRED',
-      });
-      return;
-    }
-    if (!resolveAdminAuth(req, { touch: true })) {
-      clearAdminSessionCookie(req, res);
-      res.status(401).json({ error: 'Admin authentication required.' });
-      return;
-    }
-    next();
+    void (async () => {
+      await hydrateAuthenticatedUserFromHeaders(req);
+      if (!resolveAdminOwnerSession(req)) {
+        clearAdminSessionCookie(req, res);
+        res.status(403).json({
+          error: 'Admin panel access is restricted to shifatfx86@gmail.com.',
+          code: 'OWNER_ADMIN_REQUIRED',
+        });
+        return;
+      }
+      if (!resolveAdminAuth(req, { touch: true })) {
+        clearAdminSessionCookie(req, res);
+        res.status(401).json({ error: 'Admin authentication required.' });
+        return;
+      }
+      next();
+    })().catch(next);
   };
 
-  app.get('/api/admin/status', (req, res) => {
+  app.get('/api/admin/status', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
     if (!resolveAdminOwnerSession(req)) {
       clearAdminSessionCookie(req, res);
       res.status(403).json({
@@ -2287,11 +2471,12 @@ export async function createBrokerApp(
     });
   });
 
-  app.post('/api/admin/bootstrap', (req, res) => {
+  app.post('/api/admin/bootstrap', async (req, res) => {
     if (!checkRequestSameOriginMutation(req)) {
       res.status(403).json({ error: 'Cross-origin request blocked.' });
       return;
     }
+    await hydrateAuthenticatedUserFromHeaders(req);
     if (!resolveAdminOwnerSession(req)) {
       clearAdminSessionCookie(req, res);
       res.status(403).json({
@@ -2329,11 +2514,12 @@ export async function createBrokerApp(
     });
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  app.post('/api/admin/login', async (req, res) => {
     if (!checkRequestSameOriginMutation(req)) {
       res.status(403).json({ error: 'Cross-origin request blocked.' });
       return;
     }
+    await hydrateAuthenticatedUserFromHeaders(req);
     if (!resolveAdminOwnerSession(req)) {
       clearAdminSessionCookie(req, res);
       res.status(403).json({
@@ -2435,13 +2621,16 @@ export async function createBrokerApp(
   });
 
   const requireAuth: express.RequestHandler = (req, res, next) => {
-    const resolved = resolveSessionUser(req);
-    if (!resolved.user) {
-      res.status(401).json({ error: 'Please sign in to access your partner account.' });
-      return;
-    }
-    (req as express.Request & { authUser: StoredUser }).authUser = resolved.user;
-    next();
+    void (async () => {
+      await hydrateAuthenticatedUserFromHeaders(req);
+      const resolved = resolveSessionUser(req);
+      if (!resolved.user) {
+        res.status(401).json({ error: 'Please sign in to access your partner account.' });
+        return;
+      }
+      (req as express.Request & { authUser: StoredUser }).authUser = resolved.user;
+      next();
+    })().catch(next);
   };
 
   app.get('/api/affiliate/me', requireAuth, async (req, res) => {
@@ -2979,6 +3168,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/deposits/:id/approve', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = reviewDepositRequest({
       requestId: req.params.id,
       decision: 'APPROVED',
@@ -3034,7 +3224,8 @@ export async function createBrokerApp(
     });
   });
 
-  app.post('/api/admin/deposits/:id/reject', requireAdmin, (req, res) => {
+  app.post('/api/admin/deposits/:id/reject', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = reviewDepositRequest({
       requestId: req.params.id,
       decision: 'REJECTED',
@@ -3067,6 +3258,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/withdrawals/:id/approve', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = reviewWithdrawalRequest({
       requestId: req.params.id,
       decision: 'APPROVED',
@@ -3111,7 +3303,8 @@ export async function createBrokerApp(
     });
   });
 
-  app.post('/api/admin/withdrawals/:id/reject', requireAdmin, (req, res) => {
+  app.post('/api/admin/withdrawals/:id/reject', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud();
     const result = reviewWithdrawalRequest({
       requestId: req.params.id,
       decision: 'REJECTED',

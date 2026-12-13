@@ -19,8 +19,10 @@ import {
   type AssetPayoutMap,
   type AssetSymbol,
   type BonusPromoCode,
+  type ClosedTrade,
   type CryptoDepositRequest,
   type CryptoWithdrawalRequest,
+  type ExpirationSeconds,
   type NotificationCategory,
   type OtcControlMap,
   type OtcSymbol,
@@ -28,6 +30,9 @@ import {
   type PaymentMethodConfig,
   type PaymentMethodKind,
   type RequestStatus,
+  type TradeDirection,
+  type TradeOutcome,
+  type WalletTransaction,
 } from './trading.ts';
 import {
   isValidIdDocumentType,
@@ -1610,5 +1615,694 @@ export function cloudUserAccountDocToItem(
       : [],
   };
 }
+
+export function getUtcDayKey(nowMs: number = Date.now()): string {
+  const safe = Number.isFinite(nowMs) ? Math.max(0, nowMs) : Date.now();
+  return new Date(safe).toISOString().slice(0, 10);
+}
+
+const UTC_DAY_KEY_PATTERN = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}$/;
+
+export interface CloudUserDepositPayload {
+  id: string;
+  uid: string;
+  methodId: string;
+  network: string;
+  address: string;
+  txHash?: string;
+  amount: number;
+  promoCode?: string;
+  bonusPercent?: number;
+  bonusAmount?: number;
+  status: RequestStatus;
+  requestCreatedAt: number;
+  reviewedAt?: number;
+  reviewNote?: string;
+  isOwnerRecord: true;
+  updatedByUid: string;
+}
+
+export function sanitizeUserDepositForCloud(
+  req: CryptoDepositRequest,
+  ownerUid: string,
+  actorUid: string = ownerUid
+): CloudUserDepositPayload | null {
+  const cleanUid = clampString(ownerUid, 128);
+  const cleanActorUid = clampString(actorUid, 128);
+  const id = clampString(req.id, 80);
+  if (
+    !FIREBASE_UID_PATTERN.test(cleanUid) ||
+    !FIREBASE_UID_PATTERN.test(cleanActorUid) ||
+    !REQUEST_ID_PATTERN.test(id)
+  ) {
+    return null;
+  }
+
+  const amount = Math.round(Number(req.amount) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 1 || amount > 100000) return null;
+
+  const methodId = clampString(req.methodId, 40, 'custom') || 'custom';
+  const network = clampString(req.network, 80, 'USDT') || 'USDT';
+  const address = clampString(req.walletAddress, 180, '');
+  const status: RequestStatus =
+    req.status === 'APPROVED' || req.status === 'REJECTED' ? req.status : 'PENDING';
+  const requestCreatedAt =
+    typeof req.createdAt === 'number' && Number.isFinite(req.createdAt) && req.createdAt >= 0
+      ? Math.floor(req.createdAt)
+      : Date.now();
+
+  const payload: CloudUserDepositPayload = {
+    id,
+    uid: cleanUid,
+    methodId,
+    network,
+    address,
+    amount,
+    status,
+    requestCreatedAt,
+    isOwnerRecord: true,
+    updatedByUid: cleanActorUid,
+  };
+
+  if (typeof req.txHash === 'string' && req.txHash.trim().length > 0) {
+    payload.txHash = req.txHash.trim().slice(0, 160);
+  }
+  if (typeof req.promoCode === 'string') {
+    const code = normalizePromoCode(req.promoCode);
+    if (isValidPromoCodeFormat(code)) {
+      payload.promoCode = code;
+    }
+  }
+  if (
+    typeof req.bonusPercent === 'number' &&
+    Number.isFinite(req.bonusPercent) &&
+    req.bonusPercent >= 0 &&
+    req.bonusPercent <= 500
+  ) {
+    payload.bonusPercent = Math.round(req.bonusPercent * 100) / 100;
+  }
+  if (
+    typeof req.bonusAmount === 'number' &&
+    Number.isFinite(req.bonusAmount) &&
+    req.bonusAmount >= 0 &&
+    req.bonusAmount <= 500000
+  ) {
+    payload.bonusAmount = Math.round(req.bonusAmount * 100) / 100;
+  }
+  if (typeof req.reviewedAt === 'number' && Number.isFinite(req.reviewedAt) && req.reviewedAt >= 0) {
+    payload.reviewedAt = Math.floor(req.reviewedAt);
+  }
+  if (typeof req.reviewNote === 'string' && req.reviewNote.trim().length > 0) {
+    payload.reviewNote = req.reviewNote.trim().slice(0, 200);
+  }
+
+  return payload;
+}
+
+export function cloudUserDepositDocToItem(
+  raw: Record<string, unknown>,
+  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {}
+): CryptoDepositRequest | null {
+  const id = typeof raw.id === 'string' && REQUEST_ID_PATTERN.test(raw.id) ? raw.id : '';
+  const uid = typeof raw.uid === 'string' && FIREBASE_UID_PATTERN.test(raw.uid) ? raw.uid : '';
+  if (!id || !uid) return null;
+
+  const amount = Math.round(Number(raw.amount) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 1 || amount > 100000) return null;
+
+  const status: RequestStatus =
+    raw.status === 'APPROVED' || raw.status === 'REJECTED' ? raw.status : 'PENDING';
+  const createdAt =
+    typeof raw.requestCreatedAt === 'number' &&
+    Number.isFinite(raw.requestCreatedAt) &&
+    raw.requestCreatedAt >= 0
+      ? Math.floor(raw.requestCreatedAt)
+      : Date.now();
+
+  return {
+    id,
+    userId: clampString(fallbackUser.userId || uid, 64, uid),
+    userName: clampString(fallbackUser.userName, 80, 'Trader'),
+    userEmail: clampString(fallbackUser.userEmail, 160, `${uid}@user.local`),
+    methodId:
+      typeof raw.methodId === 'string' && raw.methodId.trim().length > 0
+        ? raw.methodId.trim().slice(0, 40)
+        : undefined,
+    network: clampString(raw.network, 80, 'USDT'),
+    walletAddress: clampString(raw.address, 180, ''),
+    txHash: typeof raw.txHash === 'string' ? raw.txHash.trim().slice(0, 160) : '',
+    amount,
+    promoCode:
+      typeof raw.promoCode === 'string' && isValidPromoCodeFormat(raw.promoCode)
+        ? normalizePromoCode(raw.promoCode)
+        : undefined,
+    bonusPercent:
+      typeof raw.bonusPercent === 'number' && Number.isFinite(raw.bonusPercent)
+        ? Math.round(raw.bonusPercent * 100) / 100
+        : undefined,
+    bonusAmount:
+      typeof raw.bonusAmount === 'number' && Number.isFinite(raw.bonusAmount)
+        ? Math.round(raw.bonusAmount * 100) / 100
+        : undefined,
+    status,
+    createdAt,
+    reviewedAt:
+      typeof raw.reviewedAt === 'number' && Number.isFinite(raw.reviewedAt) && raw.reviewedAt >= 0
+        ? Math.floor(raw.reviewedAt)
+        : undefined,
+    reviewNote:
+      typeof raw.reviewNote === 'string' && raw.reviewNote.trim().length > 0
+        ? raw.reviewNote.trim().slice(0, 200)
+        : undefined,
+  };
+}
+
+export interface CloudUserWithdrawalPayload {
+  id: string;
+  uid: string;
+  methodId: string;
+  network: string;
+  destinationAddress: string;
+  amount: number;
+  status: RequestStatus;
+  requestCreatedAt: number;
+  reviewedAt?: number;
+  reviewNote?: string;
+  isOwnerRecord: true;
+  updatedByUid: string;
+}
+
+export function sanitizeUserWithdrawalForCloud(
+  req: CryptoWithdrawalRequest,
+  ownerUid: string,
+  actorUid: string = ownerUid
+): CloudUserWithdrawalPayload | null {
+  const cleanUid = clampString(ownerUid, 128);
+  const cleanActorUid = clampString(actorUid, 128);
+  const id = clampString(req.id, 80);
+  if (
+    !FIREBASE_UID_PATTERN.test(cleanUid) ||
+    !FIREBASE_UID_PATTERN.test(cleanActorUid) ||
+    !REQUEST_ID_PATTERN.test(id)
+  ) {
+    return null;
+  }
+
+  const amount = Math.round(Number(req.amount) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 1 || amount > 100000) return null;
+
+  const destinationAddress = clampString(req.destinationAddress, 180);
+  if (destinationAddress.length < 3) return null;
+
+  const methodId = clampString(req.methodId, 40, 'custom') || 'custom';
+  const network = clampString(req.network, 80, 'USDT') || 'USDT';
+  const status: RequestStatus =
+    req.status === 'APPROVED' || req.status === 'REJECTED' ? req.status : 'PENDING';
+  const requestCreatedAt =
+    typeof req.createdAt === 'number' && Number.isFinite(req.createdAt) && req.createdAt >= 0
+      ? Math.floor(req.createdAt)
+      : Date.now();
+
+  const payload: CloudUserWithdrawalPayload = {
+    id,
+    uid: cleanUid,
+    methodId,
+    network,
+    destinationAddress,
+    amount,
+    status,
+    requestCreatedAt,
+    isOwnerRecord: true,
+    updatedByUid: cleanActorUid,
+  };
+
+  if (typeof req.reviewedAt === 'number' && Number.isFinite(req.reviewedAt) && req.reviewedAt >= 0) {
+    payload.reviewedAt = Math.floor(req.reviewedAt);
+  }
+  if (typeof req.reviewNote === 'string' && req.reviewNote.trim().length > 0) {
+    payload.reviewNote = req.reviewNote.trim().slice(0, 200);
+  }
+
+  return payload;
+}
+
+export function cloudUserWithdrawalDocToItem(
+  raw: Record<string, unknown>,
+  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {}
+): CryptoWithdrawalRequest | null {
+  const id = typeof raw.id === 'string' && REQUEST_ID_PATTERN.test(raw.id) ? raw.id : '';
+  const uid = typeof raw.uid === 'string' && FIREBASE_UID_PATTERN.test(raw.uid) ? raw.uid : '';
+  if (!id || !uid) return null;
+
+  const amount = Math.round(Number(raw.amount) * 100) / 100;
+  const destinationAddress = clampString(raw.destinationAddress, 180);
+  if (!Number.isFinite(amount) || amount < 1 || amount > 100000 || destinationAddress.length < 3) {
+    return null;
+  }
+
+  const status: RequestStatus =
+    raw.status === 'APPROVED' || raw.status === 'REJECTED' ? raw.status : 'PENDING';
+  const createdAt =
+    typeof raw.requestCreatedAt === 'number' &&
+    Number.isFinite(raw.requestCreatedAt) &&
+    raw.requestCreatedAt >= 0
+      ? Math.floor(raw.requestCreatedAt)
+      : Date.now();
+
+  return {
+    id,
+    userId: clampString(fallbackUser.userId || uid, 64, uid),
+    userName: clampString(fallbackUser.userName, 80, 'Trader'),
+    userEmail: clampString(fallbackUser.userEmail, 160, `${uid}@user.local`),
+    methodId:
+      typeof raw.methodId === 'string' && raw.methodId.trim().length > 0
+        ? raw.methodId.trim().slice(0, 40)
+        : undefined,
+    network: clampString(raw.network, 80, 'USDT'),
+    destinationAddress,
+    amount,
+    status,
+    createdAt,
+    reviewedAt:
+      typeof raw.reviewedAt === 'number' && Number.isFinite(raw.reviewedAt) && raw.reviewedAt >= 0
+        ? Math.floor(raw.reviewedAt)
+        : undefined,
+    reviewNote:
+      typeof raw.reviewNote === 'string' && raw.reviewNote.trim().length > 0
+        ? raw.reviewNote.trim().slice(0, 200)
+        : undefined,
+  };
+}
+
+export type CloudFinancialTxType =
+  | 'DEPOSIT'
+  | 'WITHDRAWAL'
+  | 'WITHDRAWAL_REFUND'
+  | 'ADMIN_ADJUSTMENT'
+  | 'AFFILIATE_TRANSFER';
+
+export interface CloudUserTransactionPayload {
+  id: string;
+  uid: string;
+  txType: CloudFinancialTxType;
+  amount: number;
+  status: 'PENDING' | 'COMPLETED' | 'REJECTED';
+  note: string;
+  txCreatedAt: number;
+  relatedRequestId?: string;
+  isOwnerRecord: true;
+  updatedByUid: string;
+}
+
+export function isFinancialWalletTx(tx: WalletTransaction): boolean {
+  return tx.type === 'DEPOSIT' || tx.type === 'WITHDRAWAL';
+}
+
+export function sanitizeUserTransactionForCloud(
+  tx: WalletTransaction,
+  ownerUid: string,
+  actorUid: string = ownerUid
+): CloudUserTransactionPayload | null {
+  if (!isFinancialWalletTx(tx)) return null;
+  const cleanUid = clampString(ownerUid, 128);
+  const cleanActorUid = clampString(actorUid, 128);
+  const id = clampString(tx.id, 80);
+  if (
+    !FIREBASE_UID_PATTERN.test(cleanUid) ||
+    !FIREBASE_UID_PATTERN.test(cleanActorUid) ||
+    !REQUEST_ID_PATTERN.test(id)
+  ) {
+    return null;
+  }
+
+  const amount = Math.round(Number(tx.amount) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < -1000000 || amount > 1000000) return null;
+
+  let txType: CloudFinancialTxType = tx.type === 'WITHDRAWAL' ? 'WITHDRAWAL' : 'DEPOSIT';
+  const noteLower = (tx.note || '').toLowerCase();
+  const assetLower = (tx.methodOrAsset || '').toLowerCase();
+  if (txType === 'DEPOSIT' && (noteLower.includes('refund') || assetLower.includes('refund'))) {
+    txType = 'WITHDRAWAL_REFUND';
+  }
+
+  const status: 'PENDING' | 'COMPLETED' | 'REJECTED' =
+    tx.status === 'PENDING' || tx.status === 'REJECTED' ? tx.status : 'COMPLETED';
+  const txCreatedAt =
+    typeof tx.timestamp === 'number' && Number.isFinite(tx.timestamp) && tx.timestamp >= 0
+      ? Math.floor(tx.timestamp)
+      : Date.now();
+  const rawNote =
+    typeof tx.note === 'string' && tx.note.trim().length > 0
+      ? tx.note.trim()
+      : tx.methodOrAsset || txType;
+
+  const payload: CloudUserTransactionPayload = {
+    id,
+    uid: cleanUid,
+    txType,
+    amount,
+    status,
+    note: clampString(rawNote, 240, txType),
+    txCreatedAt,
+    isOwnerRecord: true,
+    updatedByUid: cleanActorUid,
+  };
+
+  if (typeof tx.requestId === 'string' && tx.requestId.trim().length > 0) {
+    payload.relatedRequestId = tx.requestId.trim().slice(0, 80);
+  }
+
+  return payload;
+}
+
+export function cloudUserTransactionDocToItem(
+  raw: Record<string, unknown>
+): WalletTransaction | null {
+  const id = typeof raw.id === 'string' && REQUEST_ID_PATTERN.test(raw.id) ? raw.id : '';
+  const uid = typeof raw.uid === 'string' && FIREBASE_UID_PATTERN.test(raw.uid) ? raw.uid : '';
+  if (!id || !uid) return null;
+
+  const txType = raw.txType;
+  if (
+    txType !== 'DEPOSIT' &&
+    txType !== 'WITHDRAWAL' &&
+    txType !== 'WITHDRAWAL_REFUND' &&
+    txType !== 'ADMIN_ADJUSTMENT' &&
+    txType !== 'AFFILIATE_TRANSFER'
+  ) {
+    return null;
+  }
+
+  const amount = Math.round(Number(raw.amount) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < -1000000 || amount > 1000000) return null;
+
+  const status: 'PENDING' | 'COMPLETED' | 'REJECTED' =
+    raw.status === 'PENDING' || raw.status === 'REJECTED' ? raw.status : 'COMPLETED';
+  const timestamp =
+    typeof raw.txCreatedAt === 'number' && Number.isFinite(raw.txCreatedAt) && raw.txCreatedAt >= 0
+      ? Math.floor(raw.txCreatedAt)
+      : Date.now();
+
+  const methodOrAsset =
+    txType === 'WITHDRAWAL'
+      ? 'Live Withdrawal'
+      : txType === 'WITHDRAWAL_REFUND'
+        ? 'Withdrawal Refund'
+        : txType === 'AFFILIATE_TRANSFER'
+          ? 'Affiliate Transfer'
+          : txType === 'ADMIN_ADJUSTMENT'
+            ? 'Balance Adjustment'
+            : 'Live Deposit';
+
+  return {
+    id,
+    type: txType === 'WITHDRAWAL' || amount < 0 ? 'WITHDRAWAL' : 'DEPOSIT',
+    amount,
+    balanceAfter: 0,
+    methodOrAsset,
+    status,
+    timestamp,
+    note: clampString(raw.note, 240, methodOrAsset),
+    requestId:
+      typeof raw.relatedRequestId === 'string' && raw.relatedRequestId.trim().length > 0
+        ? raw.relatedRequestId.trim().slice(0, 80)
+        : undefined,
+  };
+}
+
+export interface CloudUserClosedTradePayload {
+  id: string;
+  uid: string;
+  symbol: AssetSymbol;
+  accountType: AccountMode;
+  side: 'BUY' | 'SELL';
+  amount: number;
+  payoutPercent: number;
+  entryPrice: number;
+  exitPrice: number;
+  openedAt: number;
+  expiresAt: number;
+  settledAt: number;
+  status: 'WON' | 'LOST' | 'TIED';
+  profitLoss: number;
+  isOwnerRecord: true;
+  updatedByUid: string;
+}
+
+export function sanitizeUserClosedTradeForCloud(
+  trade: ClosedTrade,
+  accountType: AccountMode,
+  ownerUid: string,
+  actorUid: string = ownerUid
+): CloudUserClosedTradePayload | null {
+  const cleanUid = clampString(ownerUid, 128);
+  const cleanActorUid = clampString(actorUid, 128);
+  const id = clampString(trade.id, 80);
+  if (
+    !FIREBASE_UID_PATTERN.test(cleanUid) ||
+    !FIREBASE_UID_PATTERN.test(cleanActorUid) ||
+    !REQUEST_ID_PATTERN.test(id)
+  ) {
+    return null;
+  }
+
+  const symbol = trade.symbol;
+  if (!(symbol in ASSET_MAP)) return null;
+
+  const amount = Math.round(Number(trade.amount) * 100) / 100;
+  const payoutPercent = Math.round(Number(trade.payoutPercent) * 100) / 100;
+  const entryPrice = Number(trade.entryPrice);
+  const exitPrice = Number(trade.closePrice);
+  const profitLoss = Math.round(Number(trade.profitLoss) * 100) / 100;
+  if (
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    amount > 100000 ||
+    !Number.isFinite(payoutPercent) ||
+    payoutPercent < 1 ||
+    payoutPercent > 200 ||
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(exitPrice) ||
+    exitPrice <= 0 ||
+    !Number.isFinite(profitLoss)
+  ) {
+    return null;
+  }
+
+  const openedAt =
+    typeof trade.openedAt === 'number' && Number.isFinite(trade.openedAt) && trade.openedAt >= 0
+      ? Math.floor(trade.openedAt)
+      : Date.now();
+  const expiresAt =
+    typeof trade.expiresAt === 'number' && Number.isFinite(trade.expiresAt) && trade.expiresAt >= 0
+      ? Math.floor(trade.expiresAt)
+      : openedAt + 30_000;
+  const settledAt =
+    typeof trade.settledAt === 'number' && Number.isFinite(trade.settledAt) && trade.settledAt >= 0
+      ? Math.floor(trade.settledAt)
+      : expiresAt;
+
+  return {
+    id,
+    uid: cleanUid,
+    symbol,
+    accountType: isValidAccountMode(accountType) ? accountType : 'DEMO',
+    side: trade.direction === 'DOWN' ? 'SELL' : 'BUY',
+    amount,
+    payoutPercent,
+    entryPrice,
+    exitPrice,
+    openedAt,
+    expiresAt,
+    settledAt,
+    status: trade.outcome === 'WON' ? 'WON' : trade.outcome === 'TIE' ? 'TIED' : 'LOST',
+    profitLoss,
+    isOwnerRecord: true,
+    updatedByUid: cleanActorUid,
+  };
+}
+
+export function cloudUserClosedTradeDocToItem(
+  raw: Record<string, unknown>
+): { accountType: AccountMode; trade: ClosedTrade } | null {
+  const id = typeof raw.id === 'string' && REQUEST_ID_PATTERN.test(raw.id) ? raw.id : '';
+  const symbol = typeof raw.symbol === 'string' && raw.symbol in ASSET_MAP ? (raw.symbol as AssetSymbol) : null;
+  if (!id || !symbol) return null;
+
+  const amount = Math.round(Number(raw.amount) * 100) / 100;
+  const payoutPercent = Math.round(Number(raw.payoutPercent) * 100) / 100;
+  const entryPrice = Number(raw.entryPrice);
+  const exitPrice = Number(raw.exitPrice);
+  const profitLoss = Math.round(Number(raw.profitLoss) * 100) / 100;
+  if (
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    !Number.isFinite(payoutPercent) ||
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(exitPrice) ||
+    exitPrice <= 0 ||
+    !Number.isFinite(profitLoss)
+  ) {
+    return null;
+  }
+
+  const openedAt =
+    typeof raw.openedAt === 'number' && Number.isFinite(raw.openedAt) && raw.openedAt >= 0
+      ? Math.floor(raw.openedAt)
+      : Date.now();
+  const expiresAt =
+    typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) && raw.expiresAt >= 0
+      ? Math.floor(raw.expiresAt)
+      : openedAt + 60_000;
+  const settledAt =
+    typeof raw.settledAt === 'number' && Number.isFinite(raw.settledAt) && raw.settledAt >= 0
+      ? Math.floor(raw.settledAt)
+      : expiresAt;
+
+  const direction: TradeDirection = raw.side === 'SELL' ? 'DOWN' : 'UP';
+  const outcome: TradeOutcome =
+    raw.status === 'WON' ? 'WON' : raw.status === 'TIED' ? 'TIE' : 'LOST';
+  const totalReturn =
+    outcome === 'WON'
+      ? Math.round((amount + profitLoss) * 100) / 100
+      : outcome === 'TIE'
+        ? amount
+        : 0;
+  const rawDur = Math.max(30, Math.round((expiresAt - openedAt) / 1000));
+  const durationSeconds = (rawDur <= 30 ? 30 : rawDur <= 60 ? 60 : rawDur) as ExpirationSeconds;
+  const accountType: AccountMode = isValidAccountMode(raw.accountType) ? raw.accountType : 'DEMO';
+
+  return {
+    accountType,
+    trade: {
+      id,
+      symbol,
+      pair: ASSET_MAP[symbol].pair,
+      direction,
+      amount,
+      payoutPercent,
+      entryPrice,
+      closePrice: exitPrice,
+      openedAt,
+      expiresAt,
+      settledAt,
+      durationSeconds,
+      outcome,
+      profitLoss,
+      totalReturn,
+    },
+  };
+}
+
+export interface LeaderboardDailyCloudInput {
+  uid: string;
+  dayKey: string;
+  displayName: string;
+  country?: string;
+  netProfitUsd: number;
+  tradesCount: number;
+  winCount: number;
+  turnoverUsd: number;
+}
+
+export interface CloudLeaderboardDailyPayload {
+  uid: string;
+  dayKey: string;
+  displayName: string;
+  country?: string;
+  netProfitUsd: number;
+  tradesCount: number;
+  winCount: number;
+  turnoverUsd: number;
+  isPublicLeaderboard: true;
+  updatedByUid: string;
+}
+
+export interface CloudRestoredLeaderboardDailyEntry {
+  uid: string;
+  dayKey: string;
+  displayName: string;
+  country: string;
+  netProfitUsd: number;
+  tradesCount: number;
+  winCount: number;
+  turnoverUsd: number;
+}
+
+export function sanitizeLeaderboardDailyForCloud(
+  input: LeaderboardDailyCloudInput,
+  actorUid: string = input.uid
+): { entryId: string; payload: CloudLeaderboardDailyPayload } | null {
+  const cleanUid = clampString(input.uid, 128);
+  const cleanActorUid = clampString(actorUid, 128);
+  const dayKey = typeof input.dayKey === 'string' ? input.dayKey.trim() : '';
+  if (
+    !FIREBASE_UID_PATTERN.test(cleanUid) ||
+    !FIREBASE_UID_PATTERN.test(cleanActorUid) ||
+    !UTC_DAY_KEY_PATTERN.test(dayKey)
+  ) {
+    return null;
+  }
+
+  const displayName = clampString(input.displayName, 60, 'Trader');
+  if (displayName.length < 1) return null;
+
+  const netProfitUsd = Math.round(Number(input.netProfitUsd) * 100) / 100;
+  const tradesCount = Math.max(0, Math.floor(Number(input.tradesCount) || 0));
+  const winCount = Math.max(0, Math.min(tradesCount, Math.floor(Number(input.winCount) || 0)));
+  const turnoverUsd = Math.max(0, Math.round((Number(input.turnoverUsd) || 0) * 100) / 100);
+  if (!Number.isFinite(netProfitUsd)) return null;
+
+  const payload: CloudLeaderboardDailyPayload = {
+    uid: cleanUid,
+    dayKey,
+    displayName,
+    netProfitUsd,
+    tradesCount,
+    winCount,
+    turnoverUsd,
+    isPublicLeaderboard: true,
+    updatedByUid: cleanActorUid,
+  };
+
+  if (typeof input.country === 'string' && input.country.trim().length > 0) {
+    payload.country = input.country.trim().slice(0, 60);
+  }
+
+  return {
+    entryId: `${dayKey}_${cleanUid}`,
+    payload,
+  };
+}
+
+export function cloudLeaderboardDailyDocToItem(
+  raw: Record<string, unknown>
+): CloudRestoredLeaderboardDailyEntry | null {
+  if (!raw || raw.isPublicLeaderboard !== true) return null;
+  const uid = typeof raw.uid === 'string' && FIREBASE_UID_PATTERN.test(raw.uid) ? raw.uid : '';
+  const dayKey =
+    typeof raw.dayKey === 'string' && UTC_DAY_KEY_PATTERN.test(raw.dayKey) ? raw.dayKey : '';
+  if (!uid || !dayKey) return null;
+
+  const netProfitUsd = Math.round(Number(raw.netProfitUsd) * 100) / 100;
+  const tradesCount = Math.max(0, Math.floor(Number(raw.tradesCount) || 0));
+  const winCount = Math.max(0, Math.min(tradesCount, Math.floor(Number(raw.winCount) || 0)));
+  const turnoverUsd = Math.max(0, Math.round((Number(raw.turnoverUsd) || 0) * 100) / 100);
+  if (!Number.isFinite(netProfitUsd)) return null;
+
+  return {
+    uid,
+    dayKey,
+    displayName: clampString(raw.displayName, 60, 'Trader'),
+    country: clampString(raw.country, 60, 'BD') || 'BD',
+    netProfitUsd,
+    tradesCount,
+    winCount,
+    turnoverUsd,
+  };
+}
+
 
 

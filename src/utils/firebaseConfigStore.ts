@@ -33,10 +33,16 @@ import {
   cloudAdminAffiliatePayoutDocToItem,
   cloudAffiliateProgramConfigDocToItem,
   cloudBonusCodeDocToItem,
+  cloudLeaderboardDailyDocToItem,
   cloudMethodDocToConfig,
   cloudNotificationDocToItem,
   cloudUserAccountDocToItem,
+  cloudUserClosedTradeDocToItem,
+  cloudUserDepositDocToItem,
+  cloudUserTransactionDocToItem,
+  cloudUserWithdrawalDocToItem,
   cloudWalletRequestDocToItem,
+  getUtcDayKey,
   isSamePaymentMethodCatalogData,
   sanitizeAdminAffiliateAttributionForCloud,
   sanitizeAdminAffiliateForCloud,
@@ -45,10 +51,15 @@ import {
   sanitizeAffiliateProgramConfigForCloud,
   sanitizeBonusCodeForCloud,
   sanitizeKycRegistryForCloud,
+  sanitizeLeaderboardDailyForCloud,
   sanitizeNotificationForCloud,
   sanitizePaymentMethodForCloud,
   sanitizePlatformSettingsForCloud,
   sanitizeUserAccountForCloud,
+  sanitizeUserClosedTradeForCloud,
+  sanitizeUserDepositForCloud,
+  sanitizeUserTransactionForCloud,
+  sanitizeUserWithdrawalForCloud,
   sanitizeWalletRequestBackupForCloud,
   type AdminUserBackupInput,
   type AdminWalletRequestBackupInput,
@@ -57,6 +68,7 @@ import {
   type CloudAdminAffiliatePayoutBackupPayload,
   type CloudAdminUserBackupPayload,
   type CloudBonusCodePayload,
+  type CloudRestoredLeaderboardDailyEntry,
   type CloudRestoredUserAccount,
   type CloudRestoredWalletRequest,
   type CloudWalletRequestBackupPayload,
@@ -68,12 +80,18 @@ import {
   type IdDocumentType,
   type KycStatus,
 } from '../shared/auth';
+import { getLeaderboardWindowBounds } from '../shared/leaderboard';
 import type {
+  AccountMode,
   AdminBroadcastNotification,
   AssetPayoutMap,
   BonusPromoCode,
+  ClosedTrade,
+  CryptoDepositRequest,
+  CryptoWithdrawalRequest,
   OtcControlMap,
   PaymentMethodConfig,
+  WalletTransaction,
 } from '../shared/trading';
 import type {
   AffiliatePartner,
@@ -1350,5 +1368,577 @@ export async function saveUserAccountToCloud(
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+const syncedClosedTradeCache = new Map<string, Set<string>>();
+
+async function hasParentUserAccountDoc(uid: string): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'userAccounts', uid));
+    return snap.exists() && snap.data()?.isUserAccount === true;
+  } catch {
+    return false;
+  }
+}
+
+export interface LoadedUserSubcollections {
+  deposits: CryptoDepositRequest[];
+  withdrawals: CryptoWithdrawalRequest[];
+  transactions: WalletTransaction[];
+  demoClosedTrades: ClosedTrade[];
+  liveClosedTrades: ClosedTrade[];
+}
+
+export async function loadUserSubcollectionsFromCloud(
+  uid?: string,
+  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {}
+): Promise<LoadedUserSubcollections> {
+  const empty: LoadedUserSubcollections = {
+    deposits: [],
+    withdrawals: [],
+    transactions: [],
+    demoClosedTrades: [],
+    liveClosedTrades: [],
+  };
+  const currentUser = auth.currentUser;
+  const targetUid = uid?.trim() || currentUser?.uid;
+  if (!targetUid || !currentUser || currentUser.uid !== targetUid || !currentUser.emailVerified) {
+    return empty;
+  }
+  const hasParent = await hasParentUserAccountDoc(targetUid);
+  if (!hasParent) return empty;
+
+  const basePath = `userAccounts/${targetUid}`;
+  try {
+    const [depSnap, wdSnap, txSnap, tradeSnap] = await Promise.all([
+      getDocs(query(collection(db, basePath, 'deposits'), where('uid', '==', targetUid), limit(200))),
+      getDocs(query(collection(db, basePath, 'withdrawals'), where('uid', '==', targetUid), limit(200))),
+      getDocs(query(collection(db, basePath, 'transactions'), where('uid', '==', targetUid), limit(200))),
+      getDocs(query(collection(db, basePath, 'closedTrades'), where('uid', '==', targetUid), limit(200))),
+    ]);
+
+    const deposits: CryptoDepositRequest[] = [];
+    for (const d of depSnap.docs) {
+      const item = cloudUserDepositDocToItem(d.data() as Record<string, unknown>, fallbackUser);
+      if (item) deposits.push(item);
+    }
+    deposits.sort((a, b) => b.createdAt - a.createdAt);
+
+    const withdrawals: CryptoWithdrawalRequest[] = [];
+    for (const d of wdSnap.docs) {
+      const item = cloudUserWithdrawalDocToItem(d.data() as Record<string, unknown>, fallbackUser);
+      if (item) withdrawals.push(item);
+    }
+    withdrawals.sort((a, b) => b.createdAt - a.createdAt);
+
+    const transactions: WalletTransaction[] = [];
+    for (const d of txSnap.docs) {
+      const item = cloudUserTransactionDocToItem(d.data() as Record<string, unknown>);
+      if (item) transactions.push(item);
+    }
+    transactions.sort((a, b) => b.timestamp - a.timestamp);
+
+    const demoClosedTrades: ClosedTrade[] = [];
+    const liveClosedTrades: ClosedTrade[] = [];
+    const cachedSet = syncedClosedTradeCache.get(targetUid) ?? new Set<string>();
+    for (const d of tradeSnap.docs) {
+      cachedSet.add(d.id);
+      const parsed = cloudUserClosedTradeDocToItem(d.data() as Record<string, unknown>);
+      if (!parsed) continue;
+      if (parsed.accountType === 'LIVE') {
+        liveClosedTrades.push(parsed.trade);
+      } else {
+        demoClosedTrades.push(parsed.trade);
+      }
+    }
+    syncedClosedTradeCache.set(targetUid, cachedSet);
+    demoClosedTrades.sort((a, b) => b.settledAt - a.settledAt);
+    liveClosedTrades.sort((a, b) => b.settledAt - a.settledAt);
+
+    return {
+      deposits,
+      withdrawals,
+      transactions,
+      demoClosedTrades,
+      liveClosedTrades,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, basePath);
+  }
+}
+
+export async function syncUserDepositsBatchToCloud(
+  uid: string,
+  deposits: readonly CryptoDepositRequest[]
+): Promise<{ syncedCount: number }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || deposits.length === 0) {
+    return { syncedCount: 0 };
+  }
+  if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
+
+  const colPath = `userAccounts/${uid}/deposits`;
+  const existing = new Map<string, Record<string, unknown>>();
+  try {
+    const snap = await getDocs(
+      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+    );
+    for (const d of snap.docs) {
+      existing.set(d.id, d.data() as Record<string, unknown>);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+
+  const isAdminActor = isOwnerAdminEmail(currentUser.email);
+  const batch = writeBatch(db);
+  let syncedCount = 0;
+
+  for (const dep of deposits.slice(0, 120)) {
+    const payload = sanitizeUserDepositForCloud(dep, uid, currentUser.uid);
+    if (!payload) continue;
+    const prev = existing.get(payload.id);
+    const ref = doc(db, colPath, payload.id);
+    if (!prev) {
+      if (payload.status !== 'PENDING' && !isAdminActor) continue;
+      batch.set(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    } else if (
+      prev.status === 'PENDING' &&
+      payload.status === 'PENDING' &&
+      payload.txHash &&
+      payload.txHash !== prev.txHash
+    ) {
+      batch.update(ref, {
+        txHash: payload.txHash,
+        updatedByUid: currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    } else if (isAdminActor && prev.status !== payload.status) {
+      batch.update(ref, {
+        status: payload.status,
+        ...(payload.reviewedAt !== undefined ? { reviewedAt: payload.reviewedAt } : {}),
+        ...(payload.reviewNote !== undefined ? { reviewNote: payload.reviewNote } : {}),
+        updatedByUid: currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    }
+  }
+
+  if (syncedCount > 0) {
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, colPath);
+    }
+  }
+  return { syncedCount };
+}
+
+export async function syncUserWithdrawalsBatchToCloud(
+  uid: string,
+  withdrawals: readonly CryptoWithdrawalRequest[]
+): Promise<{ syncedCount: number }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || withdrawals.length === 0) {
+    return { syncedCount: 0 };
+  }
+  if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
+
+  const colPath = `userAccounts/${uid}/withdrawals`;
+  const existing = new Map<string, Record<string, unknown>>();
+  try {
+    const snap = await getDocs(
+      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+    );
+    for (const d of snap.docs) {
+      existing.set(d.id, d.data() as Record<string, unknown>);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+
+  const isAdminActor = isOwnerAdminEmail(currentUser.email);
+  const batch = writeBatch(db);
+  let syncedCount = 0;
+
+  for (const wd of withdrawals.slice(0, 120)) {
+    const payload = sanitizeUserWithdrawalForCloud(wd, uid, currentUser.uid);
+    if (!payload) continue;
+    const prev = existing.get(payload.id);
+    const ref = doc(db, colPath, payload.id);
+    if (!prev) {
+      if (payload.status !== 'PENDING' && !isAdminActor) continue;
+      batch.set(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    } else if (isAdminActor && prev.status !== payload.status) {
+      batch.update(ref, {
+        status: payload.status,
+        ...(payload.reviewedAt !== undefined ? { reviewedAt: payload.reviewedAt } : {}),
+        ...(payload.reviewNote !== undefined ? { reviewNote: payload.reviewNote } : {}),
+        updatedByUid: currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    }
+  }
+
+  if (syncedCount > 0) {
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, colPath);
+    }
+  }
+  return { syncedCount };
+}
+
+export async function syncUserTransactionsBatchToCloud(
+  uid: string,
+  transactions: readonly WalletTransaction[]
+): Promise<{ syncedCount: number }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || transactions.length === 0) {
+    return { syncedCount: 0 };
+  }
+  const financialPayloads = transactions
+    .slice(0, 120)
+    .map((tx) => sanitizeUserTransactionForCloud(tx, uid, currentUser.uid))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+  if (financialPayloads.length === 0) return { syncedCount: 0 };
+  if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
+
+  const colPath = `userAccounts/${uid}/transactions`;
+  const existing = new Map<string, Record<string, unknown>>();
+  try {
+    const snap = await getDocs(
+      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+    );
+    for (const d of snap.docs) {
+      existing.set(d.id, d.data() as Record<string, unknown>);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+
+  const isAdminActor = isOwnerAdminEmail(currentUser.email);
+  const batch = writeBatch(db);
+  let syncedCount = 0;
+
+  for (const payload of financialPayloads) {
+    const prev = existing.get(payload.id);
+    const ref = doc(db, colPath, payload.id);
+    if (!prev) {
+      batch.set(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    } else if (
+      (prev.status === 'PENDING' || isAdminActor) &&
+      (prev.status !== payload.status || prev.note !== payload.note)
+    ) {
+      batch.update(ref, {
+        status: payload.status,
+        note: payload.note,
+        ...(payload.relatedRequestId !== undefined
+          ? { relatedRequestId: payload.relatedRequestId }
+          : {}),
+        updatedByUid: currentUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+      syncedCount += 1;
+    }
+  }
+
+  if (syncedCount > 0) {
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, colPath);
+    }
+  }
+  return { syncedCount };
+}
+
+export async function syncUserClosedTradesBatchToCloud(
+  uid: string,
+  closedTrades: readonly ClosedTrade[],
+  accountType: AccountMode
+): Promise<{ syncedCount: number }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || closedTrades.length === 0) {
+    return { syncedCount: 0 };
+  }
+  const known = syncedClosedTradeCache.get(uid) ?? new Set<string>();
+  const unseen = closedTrades.slice(0, 120).filter((t) => t.id && !known.has(t.id));
+  if (unseen.length === 0) return { syncedCount: 0 };
+  if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
+
+  const colPath = `userAccounts/${uid}/closedTrades`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, colPath), where('uid', '==', uid), limit(200))
+    );
+    for (const d of snap.docs) {
+      known.add(d.id);
+    }
+    syncedClosedTradeCache.set(uid, known);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+
+  const batch = writeBatch(db);
+  let syncedCount = 0;
+  const newlyQueued: string[] = [];
+
+  for (const tr of unseen) {
+    if (known.has(tr.id)) continue;
+    const payload = sanitizeUserClosedTradeForCloud(tr, accountType, uid, currentUser.uid);
+    if (!payload) continue;
+    const ref = doc(db, colPath, payload.id);
+    batch.set(ref, {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    newlyQueued.push(payload.id);
+    syncedCount += 1;
+  }
+
+  if (syncedCount > 0) {
+    try {
+      await batch.commit();
+      for (const id of newlyQueued) known.add(id);
+      syncedClosedTradeCache.set(uid, known);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, colPath);
+    }
+  }
+  return { syncedCount };
+}
+
+export async function syncUserLiveLeaderboardDailyToCloud(params: {
+  uid: string;
+  displayName: string;
+  country?: string;
+  liveClosedTrades: readonly ClosedTrade[];
+  nowMs?: number;
+}): Promise<CloudRestoredLeaderboardDailyEntry | null> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== params.uid) {
+    return null;
+  }
+
+  const nowMs = params.nowMs ?? Date.now();
+  const bounds = getLeaderboardWindowBounds(nowMs);
+  const dayKey = getUtcDayKey(bounds.periodStartMs);
+  const todaysTrades = params.liveClosedTrades.filter(
+    (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
+  );
+  if (todaysTrades.length === 0) {
+    return null;
+  }
+
+  let netProfitUsd = 0;
+  let winCount = 0;
+  let turnoverUsd = 0;
+  for (const t of todaysTrades) {
+    netProfitUsd += t.profitLoss;
+    turnoverUsd += t.amount;
+    if (t.outcome === 'WON') winCount += 1;
+  }
+
+  const sanitized = sanitizeLeaderboardDailyForCloud(
+    {
+      uid: params.uid,
+      dayKey,
+      displayName: params.displayName,
+      country: params.country,
+      netProfitUsd,
+      tradesCount: todaysTrades.length,
+      winCount,
+      turnoverUsd,
+    },
+    currentUser.uid
+  );
+  if (!sanitized) return null;
+
+  const docPath = `leaderboardDaily/${sanitized.entryId}`;
+  const ref = doc(db, 'leaderboardDaily', sanitized.entryId);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (!existingSnap.exists()) {
+      await setDoc(ref, {
+        ...sanitized.payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const prev = cloudLeaderboardDailyDocToItem(existingSnap.data() as Record<string, unknown>);
+      if (
+        prev &&
+        prev.displayName === sanitized.payload.displayName &&
+        prev.netProfitUsd === sanitized.payload.netProfitUsd &&
+        prev.tradesCount === sanitized.payload.tradesCount &&
+        prev.winCount === sanitized.payload.winCount &&
+        prev.turnoverUsd === sanitized.payload.turnoverUsd
+      ) {
+        return prev;
+      }
+      const { uid: _u, dayKey: _d, ...updatable } = sanitized.payload;
+      await updateDoc(ref, {
+        ...updatable,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    return {
+      uid: sanitized.payload.uid,
+      dayKey: sanitized.payload.dayKey,
+      displayName: sanitized.payload.displayName,
+      country: sanitized.payload.country ?? 'BD',
+      netProfitUsd: sanitized.payload.netProfitUsd,
+      tradesCount: sanitized.payload.tradesCount,
+      winCount: sanitized.payload.winCount,
+      turnoverUsd: sanitized.payload.turnoverUsd,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function loadDailyLeaderboardFromCloud(
+  dayKey: string = getUtcDayKey()
+): Promise<CloudRestoredLeaderboardDailyEntry[]> {
+  const path = 'leaderboardDaily';
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, path),
+        where('dayKey', '==', dayKey),
+        where('isPublicLeaderboard', '==', true),
+        limit(100)
+      )
+    );
+    const out: CloudRestoredLeaderboardDailyEntry[] = [];
+    for (const d of snap.docs) {
+      const item = cloudLeaderboardDailyDocToItem(d.data() as Record<string, unknown>);
+      if (item) out.push(item);
+    }
+    return out;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function syncAdminWalletReviewToUserAccountCloud(params: {
+  userEmail: string;
+  liveBalance: number;
+  ledgerUpdatedAt: number;
+  depositedMethodIds?: string[];
+  depositRequest?: CryptoDepositRequest;
+  withdrawalRequest?: CryptoWithdrawalRequest;
+}): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || !isOwnerAdminEmail(currentUser.email)) {
+    return;
+  }
+  const targetEmail = canonicalizeEmail(params.userEmail);
+  if (!targetEmail) return;
+
+  const accounts = await loadUserAccountsFromCloud();
+  const target = accounts.find((a) => canonicalizeEmail(a.email) === targetEmail);
+  if (!target) return;
+
+  const parentRef = doc(db, 'userAccounts', target.uid);
+  const nextDepositedMethods = Array.isArray(params.depositedMethodIds)
+    ? Array.from(new Set(params.depositedMethodIds)).slice(0, 20)
+    : target.depositedMethodIds;
+
+  try {
+    await updateDoc(parentRef, {
+      liveBalance: Math.max(0, Math.round(params.liveBalance * 100) / 100),
+      ledgerUpdatedAt: Math.max(target.ledgerUpdatedAt, Math.floor(params.ledgerUpdatedAt || Date.now())),
+      ...(nextDepositedMethods.length > 0 ? { depositedMethodIds: nextDepositedMethods } : {}),
+      updatedByUid: currentUser.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal: admin backup collections already received the authoritative review
+  }
+
+  if (params.depositRequest) {
+    const depPayload = sanitizeUserDepositForCloud(
+      params.depositRequest,
+      target.uid,
+      currentUser.uid
+    );
+    if (depPayload) {
+      const depRef = doc(db, `userAccounts/${target.uid}/deposits`, depPayload.id);
+      try {
+        const snap = await getDoc(depRef);
+        if (!snap.exists()) {
+          await setDoc(depRef, {
+            ...depPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(depRef, {
+            status: depPayload.status,
+            ...(depPayload.reviewedAt !== undefined ? { reviewedAt: depPayload.reviewedAt } : {}),
+            ...(depPayload.reviewNote !== undefined ? { reviewNote: depPayload.reviewNote } : {}),
+            updatedByUid: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  if (params.withdrawalRequest) {
+    const wdPayload = sanitizeUserWithdrawalForCloud(
+      params.withdrawalRequest,
+      target.uid,
+      currentUser.uid
+    );
+    if (wdPayload) {
+      const wdRef = doc(db, `userAccounts/${target.uid}/withdrawals`, wdPayload.id);
+      try {
+        const snap = await getDoc(wdRef);
+        if (!snap.exists()) {
+          await setDoc(wdRef, {
+            ...wdPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(wdRef, {
+            status: wdPayload.status,
+            ...(wdPayload.reviewedAt !== undefined ? { reviewedAt: wdPayload.reviewedAt } : {}),
+            ...(wdPayload.reviewNote !== undefined ? { reviewNote: wdPayload.reviewNote } : {}),
+            updatedByUid: currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 }

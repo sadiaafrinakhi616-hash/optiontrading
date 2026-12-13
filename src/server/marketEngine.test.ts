@@ -14,13 +14,18 @@ import {
   serializeOtcMarketsSnapshot,
 } from './marketEngine';
 
-test('OTC market persistence saves all 9 OTC pairs and restores identical candles on reload', () => {
-  initializeMarketBooks();
+import { buildDeterministicOtcCandles, computeDeterministicOtcPrice } from '../shared/otcEngine';
+import { DEFAULT_OTC_CONTROLS } from '../shared/trading';
 
+test('OTC market persistence saves all 9 OTC pairs and restores identical candles on reload', () => {
+  const prevApiKey = process.env.QUOTEX_OTC_API_KEY;
+  process.env.QUOTEX_OTC_API_KEY = 'test-stateful-persist-key';
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'otc-persist-test-'));
   const snapshotPath = path.join(tempDir, 'otc-markets.json');
 
   try {
+    initializeMarketBooks();
+
     const before: Record<string, Record<Timeframe, string>> = {};
     const beforePrices: Record<string, number> = {};
     const tickersBefore = getCombinedMarketTickers();
@@ -57,41 +62,79 @@ test('OTC market persistence saves all 9 OTC pairs and restores identical candle
       }
     }
   } finally {
+    if (prevApiKey === undefined) {
+      delete process.env.QUOTEX_OTC_API_KEY;
+    } else {
+      process.env.QUOTEX_OTC_API_KEY = prevApiKey;
+    }
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
 
 test('restoreOtcMarketsSnapshot preserves saved historical bars when bridging elapsed buckets', () => {
-  initializeMarketBooks();
-  const snapshot = serializeOtcMarketsSnapshot();
-  const savedEur = snapshot.symbols.EURUSD_OTC;
-  assert.ok(savedEur);
+  const prevApiKey = process.env.QUOTEX_OTC_API_KEY;
+  process.env.QUOTEX_OTC_API_KEY = 'test-stateful-persist-key';
+  try {
+    initializeMarketBooks();
+    const snapshot = serializeOtcMarketsSnapshot();
+    const savedEur = snapshot.symbols.EURUSD_OTC;
+    assert.ok(savedEur);
 
-  const savedTail1m = savedEur.candles['1m'][savedEur.candles['1m'].length - 1];
-  const savedCountBeforeBridge = savedEur.candles['1m'].length;
-  const futureNowMs = (savedTail1m.time + 180) * 1000; // 3 minutes later
+    const savedTail1m = savedEur.candles['1m'][savedEur.candles['1m'].length - 1];
+    const savedCountBeforeBridge = savedEur.candles['1m'].length;
+    const futureNowMs = (savedTail1m.time + 180) * 1000; // 3 minutes later
 
-  const restored = restoreOtcMarketsSnapshot(snapshot, futureNowMs);
-  assert.equal(restored, OTC_SYMBOLS.length);
+    const restored = restoreOtcMarketsSnapshot(snapshot, futureNowMs);
+    assert.equal(restored, OTC_SYMBOLS.length);
 
-  const after1m = getEngineCandles('EURUSD_OTC', '1m');
-  const idxOfOldTail = after1m.findIndex((c) => c.time === savedTail1m.time);
-  assert.ok(idxOfOldTail >= 0, 'Expected previously saved tail candle to still exist');
-  assert.deepEqual(
-    after1m[idxOfOldTail],
-    savedTail1m,
-    'Expected previously saved candle OHLC to remain untouched'
-  );
-  assert.ok(
-    after1m.length >= Math.min(240, savedCountBeforeBridge) &&
-      after1m[after1m.length - 1].time === Math.floor(futureNowMs / 1000 / 60) * 60,
-    'Expected missing buckets to bridge continuously to current time'
-  );
-  for (let i = idxOfOldTail + 1; i < after1m.length; i += 1) {
-    assert.equal(
-      after1m[i].open,
-      after1m[i - 1].close,
-      `Expected continuous open=prev.close across bridged bar ${i}`
+    const after1m = getEngineCandles('EURUSD_OTC', '1m');
+    const idxOfOldTail = after1m.findIndex((c) => c.time === savedTail1m.time);
+    assert.ok(idxOfOldTail >= 0, 'Expected previously saved tail candle to still exist');
+    assert.deepEqual(
+      after1m[idxOfOldTail],
+      savedTail1m,
+      'Expected previously saved candle OHLC to remain untouched'
     );
+    assert.ok(
+      after1m.length >= Math.min(240, savedCountBeforeBridge) &&
+        after1m[after1m.length - 1].time === Math.floor(futureNowMs / 1000 / 60) * 60,
+      'Expected missing buckets to bridge continuously to current time'
+    );
+    for (let i = idxOfOldTail + 1; i < after1m.length; i += 1) {
+      assert.equal(
+        after1m[i].open,
+        after1m[i - 1].close,
+        `Expected continuous open=prev.close across bridged bar ${i}`
+      );
+    }
+  } finally {
+    if (prevApiKey === undefined) {
+      delete process.env.QUOTEX_OTC_API_KEY;
+    } else {
+      process.env.QUOTEX_OTC_API_KEY = prevApiKey;
+    }
   }
 });
+
+test('deterministic OTC mode produces identical candles and spot price for any given timestamp', () => {
+  const fixedNowMs = Date.UTC(2026, 11, 12, 18, 30, 14);
+  const control = DEFAULT_OTC_CONTROLS.EURUSD_OTC;
+  const run1 = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 240,
+    nowMs: fixedNowMs,
+    control,
+  });
+  const run2 = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 240,
+    nowMs: fixedNowMs,
+    control,
+  });
+  assert.deepEqual(run1, run2);
+  const price1 = computeDeterministicOtcPrice({ symbol: 'EURUSD_OTC', nowMs: fixedNowMs, control });
+  assert.equal(run1[run1.length - 1].close, price1);
+});
+

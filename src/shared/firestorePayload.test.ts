@@ -267,3 +267,154 @@ test('sanitizeUserAccountForCloud and cloudUserAccountDocToItem round-trip live 
   assert.equal(restored.ledgerUpdatedAt, 1700001000000);
 });
 
+test('getUtcDayKey and user subcollection sanitizers round-trip safely', async () => {
+  const {
+    cloudLeaderboardDailyDocToItem,
+    cloudUserClosedTradeDocToItem,
+    cloudUserDepositDocToItem,
+    cloudUserTransactionDocToItem,
+    cloudUserWithdrawalDocToItem,
+    getUtcDayKey,
+    sanitizeLeaderboardDailyForCloud,
+    sanitizeUserClosedTradeForCloud,
+    sanitizeUserDepositForCloud,
+    sanitizeUserTransactionForCloud,
+    sanitizeUserWithdrawalForCloud,
+  } = await import('./firestorePayload');
+
+  const dayKey = getUtcDayKey(Date.UTC(2026, 11, 12, 23, 59, 59));
+  assert.equal(dayKey, '2026-12-12');
+
+  const depPayload = sanitizeUserDepositForCloud(
+    {
+      id: 'dep-sub-1',
+      userId: 'uid-owner-1',
+      userName: 'Trader',
+      userEmail: 'trader@example.com',
+      methodId: 'trc20',
+      network: 'TRON (TRC-20)',
+      walletAddress: 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE',
+      txHash: '0xdeadbeef1234',
+      amount: 250,
+      promoCode: 'WELCOME50',
+      bonusPercent: 50,
+      bonusAmount: 125,
+      status: 'APPROVED',
+      createdAt: 1700000000000,
+      reviewedAt: 1700000010000,
+    },
+    'uid-owner-1',
+    'uid-admin-1'
+  );
+  assert.ok(depPayload);
+  assert.equal(depPayload.updatedByUid, 'uid-admin-1');
+  const depItem = cloudUserDepositDocToItem({ ...depPayload });
+  assert.equal(depItem?.amount, 250);
+  assert.equal(depItem?.status, 'APPROVED');
+
+  const wdPayload = sanitizeUserWithdrawalForCloud(
+    {
+      id: 'wd-sub-1',
+      userId: 'uid-owner-1',
+      userName: 'Trader',
+      userEmail: 'trader@example.com',
+      methodId: 'trc20',
+      network: 'TRON (TRC-20)',
+      destinationAddress: 'TDestinationWallet123456',
+      amount: 120,
+      status: 'PENDING',
+      createdAt: 1700000020000,
+    },
+    'uid-owner-1'
+  );
+  assert.ok(wdPayload);
+  const wdItem = cloudUserWithdrawalDocToItem({ ...wdPayload });
+  assert.equal(wdItem?.destinationAddress, 'TDestinationWallet123456');
+  assert.equal(wdItem?.amount, 120);
+
+  // TRADE_* transactions must be filtered out of /transactions financial subcollection
+  assert.equal(
+    sanitizeUserTransactionForCloud(
+      {
+        id: 'tx-trade-win',
+        type: 'TRADE_WIN',
+        amount: 92,
+        balanceAfter: 1092,
+        methodOrAsset: 'EUR/USD (OTC)',
+        status: 'COMPLETED',
+        timestamp: 1700000030000,
+        note: 'Won trade payout',
+      },
+      'uid-owner-1'
+    ),
+    null
+  );
+
+  const refundTx = sanitizeUserTransactionForCloud(
+    {
+      id: 'tx-refund-1',
+      type: 'DEPOSIT',
+      amount: 120,
+      balanceAfter: 500,
+      methodOrAsset: 'Withdrawal Refund',
+      status: 'COMPLETED',
+      timestamp: 1700000040000,
+      note: 'Withdrawal rejected refund',
+      requestId: 'wd-sub-1',
+    },
+    'uid-owner-1'
+  );
+  assert.ok(refundTx);
+  assert.equal(refundTx.txType, 'WITHDRAWAL_REFUND');
+  const restoredTx = cloudUserTransactionDocToItem({ ...refundTx });
+  assert.equal(restoredTx?.type, 'DEPOSIT');
+  assert.equal(restoredTx?.requestId, 'wd-sub-1');
+
+  const closedPayload = sanitizeUserClosedTradeForCloud(
+    {
+      id: 'tr-closed-1',
+      symbol: 'EURUSD_OTC',
+      pair: 'EUR/USD (OTC)',
+      direction: 'DOWN',
+      amount: 50,
+      payoutPercent: 92,
+      entryPrice: 1.095,
+      closePrice: 1.095,
+      openedAt: 1700000050000,
+      expiresAt: 1700000110000,
+      settledAt: 1700000110000,
+      durationSeconds: 60,
+      outcome: 'TIE',
+      profitLoss: 0,
+      totalReturn: 50,
+    },
+    'LIVE',
+    'uid-owner-1'
+  );
+  assert.ok(closedPayload);
+  assert.equal(closedPayload.side, 'SELL');
+  assert.equal(closedPayload.status, 'TIED');
+  assert.equal(closedPayload.exitPrice, 1.095);
+  const restoredTrade = cloudUserClosedTradeDocToItem({ ...closedPayload });
+  assert.equal(restoredTrade?.accountType, 'LIVE');
+  assert.equal(restoredTrade?.trade.direction, 'DOWN');
+  assert.equal(restoredTrade?.trade.outcome, 'TIE');
+
+  const lbWrapped = sanitizeLeaderboardDailyForCloud({
+    uid: 'uid-owner-1',
+    dayKey,
+    displayName: 'Rahim',
+    country: 'BD',
+    netProfitUsd: 320.5,
+    tradesCount: 4,
+    winCount: 3,
+    turnoverUsd: 400,
+  });
+  assert.ok(lbWrapped);
+  assert.equal(lbWrapped.entryId, '2026-12-12_uid-owner-1');
+  const restoredLb = cloudLeaderboardDailyDocToItem({ ...lbWrapped.payload });
+  assert.equal(restoredLb?.netProfitUsd, 320.5);
+  assert.equal(restoredLb?.winCount, 3);
+});
+
+

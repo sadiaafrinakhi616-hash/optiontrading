@@ -9,10 +9,17 @@ import {
 import {
   cloudAffiliateProgramConfigDocToItem,
   cloudBonusCodeDocToItem,
+  cloudLeaderboardDailyDocToItem,
   cloudMethodDocToConfig,
   cloudNotificationDocToItem,
   cloudUserAccountDocToItem,
+  cloudUserClosedTradeDocToItem,
+  cloudUserDepositDocToItem,
+  cloudUserTransactionDocToItem,
+  cloudUserWithdrawalDocToItem,
   cloudWalletRequestDocToItem,
+  getUtcDayKey,
+  type CloudRestoredLeaderboardDailyEntry,
   type CloudRestoredUserAccount,
   type CloudRestoredWalletRequest,
 } from '../shared/firestorePayload.ts';
@@ -20,7 +27,11 @@ import type { CloudTraderImportItem } from './authStore.ts';
 import type {
   AdminBroadcastNotification,
   BonusPromoCode,
+  ClosedTrade,
+  CryptoDepositRequest,
+  CryptoWithdrawalRequest,
   PaymentMethodConfig,
+  WalletTransaction,
 } from '../shared/trading.ts';
 import type { AffiliateProgramSettings } from '../shared/affiliate.ts';
 import { resolveFirebaseConfigPath } from './dataDir.ts';
@@ -131,6 +142,37 @@ async function fetchJsonWithTimeout(
     if (res.status === 404) {
       return { status: 404, json: null };
     }
+    if (!res.ok) {
+      return { status: res.status, json: null };
+    }
+    const json = (await res.json()) as unknown;
+    return { status: res.status, json };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function postJsonWithTimeout(
+  url: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<{ status: number; json: unknown } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
     if (!res.ok) {
       return { status: res.status, json: null };
     }
@@ -472,3 +514,208 @@ export async function fetchCloudWalletRequestsWithMetadataRest(): Promise<
   items.sort((a, b) => b.createdAt - a.createdAt);
   return items;
 }
+
+export interface VerifiedFirebaseTokenUser {
+  uid: string;
+  email: string;
+  displayName?: string;
+}
+
+const verifiedIdTokenCache = new Map<
+  string,
+  { expiresAt: number; user: VerifiedFirebaseTokenUser | null }
+>();
+
+export async function verifyFirebaseIdTokenRest(
+  idToken: string
+): Promise<VerifiedFirebaseTokenUser | null> {
+  const cleanToken = idToken.trim();
+  if (cleanToken.length < 20) return null;
+  const cfg = readFirebaseClientConfig();
+  if (!cfg) return null;
+
+  const cacheKey = crypto.createHash('sha256').update(cleanToken).digest('hex');
+  const now = Date.now();
+  const cached = verifiedIdTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.user;
+  }
+
+  const res = await postJsonWithTimeout(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+    { idToken: cleanToken }
+  );
+  if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+    return null;
+  }
+
+  const payload = res.json as {
+    users?: Array<{
+      localId?: unknown;
+      email?: unknown;
+      emailVerified?: unknown;
+      displayName?: unknown;
+    }>;
+  };
+  const first = Array.isArray(payload.users) ? payload.users[0] : undefined;
+  const uid = typeof first?.localId === 'string' ? first.localId.trim() : '';
+  const email = typeof first?.email === 'string' ? first.email.trim() : '';
+  const verified = first?.emailVerified === true;
+  if (!uid || !email || !verified) {
+    verifiedIdTokenCache.set(cacheKey, { expiresAt: now + 10_000, user: null });
+    return null;
+  }
+
+  const user: VerifiedFirebaseTokenUser = {
+    uid,
+    email,
+    displayName: typeof first?.displayName === 'string' ? first.displayName : undefined,
+  };
+  verifiedIdTokenCache.set(cacheKey, { expiresAt: now + 45_000, user });
+  if (verifiedIdTokenCache.size > 400) {
+    const oldestKey = verifiedIdTokenCache.keys().next().value;
+    if (oldestKey) verifiedIdTokenCache.delete(oldestKey);
+  }
+  return user;
+}
+
+export interface CloudRestoredUserSubcollections {
+  deposits: CryptoDepositRequest[];
+  withdrawals: CryptoWithdrawalRequest[];
+  transactions: WalletTransaction[];
+  demoClosedTrades: ClosedTrade[];
+  liveClosedTrades: ClosedTrade[];
+}
+
+export async function fetchCloudUserSubcollectionsWithIdTokenRest(
+  firebaseUid: string,
+  idToken: string,
+  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {}
+): Promise<CloudRestoredUserSubcollections | null> {
+  const cfg = readFirebaseClientConfig();
+  const cleanUid = firebaseUid.trim();
+  const cleanToken = idToken.trim();
+  if (!cfg || !cleanUid || !cleanToken) return null;
+
+  const base = buildDocBaseUrl(cfg);
+  const headers = { Authorization: `Bearer ${cleanToken}` };
+  const suffix = `?pageSize=200&key=${encodeURIComponent(cfg.apiKey)}`;
+  const userPath = `${base}/userAccounts/${encodeURIComponent(cleanUid)}`;
+
+  const [depRes, wdRes, txRes, tradeRes] = await Promise.all([
+    fetchJsonWithTimeout(`${userPath}/deposits${suffix}`, headers),
+    fetchJsonWithTimeout(`${userPath}/withdrawals${suffix}`, headers),
+    fetchJsonWithTimeout(`${userPath}/transactions${suffix}`, headers),
+    fetchJsonWithTimeout(`${userPath}/closedTrades${suffix}`, headers),
+  ]);
+
+  const extractDocs = (res: { status: number; json: unknown } | null): FirestoreRestDocument[] => {
+    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') return [];
+    const body = res.json as { documents?: FirestoreRestDocument[] };
+    return Array.isArray(body.documents) ? body.documents : [];
+  };
+
+  if (
+    (!depRes || depRes.status === 401 || depRes.status === 403) &&
+    (!wdRes || wdRes.status === 401 || wdRes.status === 403)
+  ) {
+    return null;
+  }
+
+  const deposits: CryptoDepositRequest[] = [];
+  for (const d of extractDocs(depRes)) {
+    if (!d.fields) continue;
+    const item = cloudUserDepositDocToItem(decodeFirestoreFields(d.fields), fallbackUser);
+    if (item) deposits.push(item);
+  }
+  deposits.sort((a, b) => b.createdAt - a.createdAt);
+
+  const withdrawals: CryptoWithdrawalRequest[] = [];
+  for (const d of extractDocs(wdRes)) {
+    if (!d.fields) continue;
+    const item = cloudUserWithdrawalDocToItem(decodeFirestoreFields(d.fields), fallbackUser);
+    if (item) withdrawals.push(item);
+  }
+  withdrawals.sort((a, b) => b.createdAt - a.createdAt);
+
+  const transactions: WalletTransaction[] = [];
+  for (const d of extractDocs(txRes)) {
+    if (!d.fields) continue;
+    const item = cloudUserTransactionDocToItem(decodeFirestoreFields(d.fields));
+    if (item) transactions.push(item);
+  }
+  transactions.sort((a, b) => b.timestamp - a.timestamp);
+
+  const demoClosedTrades: ClosedTrade[] = [];
+  const liveClosedTrades: ClosedTrade[] = [];
+  for (const d of extractDocs(tradeRes)) {
+    if (!d.fields) continue;
+    const parsed = cloudUserClosedTradeDocToItem(decodeFirestoreFields(d.fields));
+    if (!parsed) continue;
+    if (parsed.accountType === 'LIVE') liveClosedTrades.push(parsed.trade);
+    else demoClosedTrades.push(parsed.trade);
+  }
+  demoClosedTrades.sort((a, b) => b.settledAt - a.settledAt);
+  liveClosedTrades.sort((a, b) => b.settledAt - a.settledAt);
+
+  return {
+    deposits,
+    withdrawals,
+    transactions,
+    demoClosedTrades,
+    liveClosedTrades,
+  };
+}
+
+export async function fetchCloudDailyLeaderboardRest(
+  dayKey: string = getUtcDayKey()
+): Promise<CloudRestoredLeaderboardDailyEntry[] | null> {
+  const cfg = readFirebaseClientConfig();
+  if (!cfg) return null;
+
+  const base = buildDocBaseUrl(cfg);
+  const url = `${base}:runQuery?key=${encodeURIComponent(cfg.apiKey)}`;
+  const res = await postJsonWithTimeout(url, {
+    structuredQuery: {
+      from: [{ collectionId: 'leaderboardDaily' }],
+      where: {
+        compositeFilter: {
+          op: 'AND',
+          filters: [
+            {
+              fieldFilter: {
+                field: { fieldPath: 'dayKey' },
+                op: 'EQUAL',
+                value: { stringValue: dayKey },
+              },
+            },
+            {
+              fieldFilter: {
+                field: { fieldPath: 'isPublicLeaderboard' },
+                op: 'EQUAL',
+                value: { booleanValue: true },
+              },
+            },
+          ],
+        },
+      },
+      limit: 100,
+    },
+  });
+
+  if (!res || res.status !== 200 || !Array.isArray(res.json)) {
+    return null;
+  }
+
+  const out: CloudRestoredLeaderboardDailyEntry[] = [];
+  for (const row of res.json as Array<{ document?: FirestoreRestDocument }>) {
+    const fields = row?.document?.fields;
+    if (!fields) continue;
+    const item = cloudLeaderboardDailyDocToItem(decodeFirestoreFields(fields));
+    if (item && item.dayKey === dayKey) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+

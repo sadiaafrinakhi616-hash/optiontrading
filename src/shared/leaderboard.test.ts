@@ -200,3 +200,51 @@ test('buildLiveDailyLeaderboard starts from $0 each 24h day and ranks profitable
   assert.equal(nextCycle.entries[0].netProfit, 0);
   assert.equal(nextCycle.entries[0].tradesCount, 0);
 });
+
+test('buildLiveDailyLeaderboard merges current UTC dayKey cloud entries and drops prior day entries across midnight', () => {
+  const beforeMidnight = Date.UTC(2026, 11, 12, 23, 59, 59);
+  const atMidnight = Date.UTC(2026, 11, 13, 0, 0, 0);
+
+  const cloudRows = [
+    {
+      uid: 'u-cloud-1',
+      dayKey: '2026-12-12',
+      displayName: 'Cloud Top Trader',
+      country: 'BD',
+      netProfitUsd: 450,
+      tradesCount: 5,
+      winCount: 4,
+      turnoverUsd: 600,
+    },
+    {
+      uid: 'u-cloud-stale',
+      dayKey: '2026-12-11',
+      displayName: 'Yesterday Stale Trader',
+      country: 'US',
+      netProfitUsd: 9999,
+      tradesCount: 10,
+      winCount: 10,
+      turnoverUsd: 1000,
+    },
+  ];
+
+  const day1Board = buildLiveDailyLeaderboard(
+    [{ id: 'me', traderName: 'Current Trader', country: 'BD', liveClosedTrades: [], isCurrentUser: true }],
+    beforeMidnight,
+    cloudRows
+  );
+  assert.equal(day1Board.dayKey, '2026-12-12');
+  assert.equal(day1Board.entries[0].traderName, 'Cloud Top Trader');
+  assert.equal(day1Board.entries.find((e) => e.traderName === 'Yesterday Stale Trader'), undefined);
+
+  const day2Board = buildLiveDailyLeaderboard(
+    [{ id: 'me', traderName: 'Current Trader', country: 'BD', liveClosedTrades: [], isCurrentUser: true }],
+    atMidnight,
+    cloudRows
+  );
+  assert.equal(day2Board.dayKey, '2026-12-13');
+  assert.equal(day2Board.entries.length, 1);
+  assert.equal(day2Board.entries[0].traderName, 'Current Trader');
+  assert.equal(day2Board.entries[0].netProfit, 0);
+});
+

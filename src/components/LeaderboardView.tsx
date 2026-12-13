@@ -306,10 +306,13 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   }, []);
 
   const adjustedNowMs = nowMs + clockOffsetMs;
+  const currentWindowBounds = getLeaderboardWindowBounds(adjustedNowMs);
+  const isPastPropReset =
+    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && adjustedNowMs >= resetAtMs;
   const effectiveResetAtMs =
-    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs)
+    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && !isPastPropReset
       ? resetAtMs
-      : getLeaderboardWindowBounds(adjustedNowMs).nextResetAtMs;
+      : currentWindowBounds.nextResetAtMs;
   const remainingResetMs = Math.max(0, effectiveResetAtMs - adjustedNowMs);
   const resetCountdownText = formatLeaderboardResetCountdown(remainingResetMs);
 
@@ -317,28 +320,46 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     if (!onAutoRefresh || typeof resetAtMs !== 'number' || !Number.isFinite(resetAtMs)) {
       return;
     }
-    if (adjustedNowMs >= resetAtMs && refreshedForBoundaryRef.current !== resetAtMs) {
-      refreshedForBoundaryRef.current = resetAtMs;
+    if (adjustedNowMs >= resetAtMs && refreshedForBoundaryRef.current !== currentWindowBounds.periodStartMs) {
+      refreshedForBoundaryRef.current = currentWindowBounds.periodStartMs;
       onAutoRefresh();
     }
-  }, [adjustedNowMs, resetAtMs, onAutoRefresh]);
+  }, [adjustedNowMs, resetAtMs, currentWindowBounds.periodStartMs, onAutoRefresh]);
+
+  const effectiveEntries = useMemo(() => {
+    if (!isPastPropReset) return entries;
+    const current = entries.find((entry) => entry.isCurrentUser);
+    if (!current) return [];
+    return [
+      {
+        ...current,
+        rank: 0,
+        netProfit: 0,
+        tradesCount: 0,
+        winRate: 0,
+        grossProfit24h: 0,
+        grossLoss24h: 0,
+        turnover24h: 0,
+      },
+    ];
+  }, [entries, isPastPropReset]);
 
   const userEntry = useMemo(
-    () => entries.find((entry) => entry.isCurrentUser),
-    [entries]
+    () => effectiveEntries.find((entry) => entry.isCurrentUser),
+    [effectiveEntries]
   );
 
   const topProfitEntries = useMemo(() => {
-    const profitable = entries.filter((entry) => entry.netProfit > 0);
+    const profitable = effectiveEntries.filter((entry) => entry.netProfit > 0);
     return profitable.slice(0, 50).map((entry, idx) => ({
       ...entry,
       displayRank: idx + 1,
     }));
-  }, [entries]);
+  }, [effectiveEntries]);
 
   const realLiveLossEntries = useMemo(
-    () => entries.filter((entry) => entry.tradesCount > 0 && entry.netProfit < 0),
-    [entries]
+    () => effectiveEntries.filter((entry) => entry.tradesCount > 0 && entry.netProfit < 0),
+    [effectiveEntries]
   );
 
   const userCode = user?.fullName?.trim() ? user.fullName : toNumericUserCode(user);

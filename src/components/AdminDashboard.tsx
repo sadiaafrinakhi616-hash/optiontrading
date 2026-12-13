@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { User as FirebaseUser } from 'firebase/auth';
+import { onIdTokenChanged, type User as FirebaseUser } from 'firebase/auth';
+import { auth } from '../firebase';
 import {
   Activity,
   ArrowDownToLine,
@@ -122,6 +123,7 @@ import {
   signOutAdminFirebase,
   subscribeFirebaseAdminAuth,
   syncAdminUsersToCloud,
+  syncAdminWalletReviewToUserAccountCloud,
   syncAllAffiliateAttributionsToCloud,
   syncAllAffiliatePayoutsToCloud,
   syncAllAffiliatesToCloud,
@@ -252,11 +254,19 @@ function isAdminTabMarkedUnlocked(): boolean {
 }
 
 let activeUserSessionToken: string | null = null;
+let activeAdminFirebaseIdToken: string | null = null;
+let activeAdminFirebaseUid: string | null = null;
 
 function adminFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   if (activeUserSessionToken && !headers.has('X-User-Authorization')) {
     headers.set('X-User-Authorization', `Bearer ${activeUserSessionToken}`);
+  }
+  if (activeAdminFirebaseIdToken && !headers.has('X-Firebase-Id-Token')) {
+    headers.set('X-Firebase-Id-Token', activeAdminFirebaseIdToken);
+  }
+  if (activeAdminFirebaseUid && !headers.has('X-Firebase-Uid')) {
+    headers.set('X-Firebase-Uid', activeAdminFirebaseUid);
   }
   return fetch(resolveApiUrl(path), {
     ...init,
@@ -540,6 +550,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, []);
 
   useEffect(() => {
+    const unsubToken = onIdTokenChanged(auth, (fbUser) => {
+      if (!fbUser || !fbUser.emailVerified) {
+        activeAdminFirebaseIdToken = null;
+        activeAdminFirebaseUid = null;
+        return;
+      }
+      activeAdminFirebaseUid = fbUser.uid;
+      void fbUser
+        .getIdToken()
+        .then((tok) => {
+          if (auth.currentUser?.uid === fbUser.uid) {
+            activeAdminFirebaseIdToken = tok;
+          }
+        })
+        .catch(() => undefined);
+    });
     const unsub = subscribeFirebaseAdminAuth(({ user, isAdmin }) => {
       setCloudUser(user);
       setIsCloudAdmin(isAdmin);
@@ -549,12 +575,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         autoSyncedCloudSessionRef.current = false;
       }
     });
-    return unsub;
+    return () => {
+      unsubToken();
+      unsub();
+    };
   }, []);
 
   const checkAdminStatus = useCallback(async () => {
     setStatusLoading(true);
     try {
+      const maybeReady = (auth as unknown as { authStateReady?: () => Promise<void> }).authStateReady;
+      if (typeof maybeReady === 'function') {
+        await Promise.race([
+          maybeReady.call(auth).catch(() => undefined),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1000)),
+        ]);
+      }
+      const currentFb = auth.currentUser;
+      if (currentFb && currentFb.emailVerified) {
+        const tok = await currentFb.getIdToken().catch(() => null);
+        if (tok) {
+          activeAdminFirebaseIdToken = tok;
+          activeAdminFirebaseUid = currentFb.uid;
+        }
+      }
       const tabMarked = isAdminTabMarkedUnlocked();
       if (!tabMarked && !adminTokenRef.current) {
         // Fresh entry or new tab: revoke any leftover admin session on the server first.
@@ -1900,6 +1944,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
         if (data.exportTrader) {
           cloudTasks.push(syncAdminUsersToCloud([data.exportTrader]));
+          cloudTasks.push(
+            syncAdminWalletReviewToUserAccountCloud({
+              userEmail: data.exportTrader.email,
+              liveBalance: data.exportTrader.liveBalance,
+              ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
+              depositedMethodIds: data.exportTrader.depositedMethodIds,
+              depositRequest: data.request,
+            })
+          );
         }
         if (data.affiliates) {
           cloudTasks.push(syncAllAffiliatesToCloud(data.affiliates.partners));
@@ -1968,6 +2021,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
         if (data.exportTrader) {
           cloudTasks.push(syncAdminUsersToCloud([data.exportTrader]));
+          cloudTasks.push(
+            syncAdminWalletReviewToUserAccountCloud({
+              userEmail: data.exportTrader.email,
+              liveBalance: data.exportTrader.liveBalance,
+              ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
+              depositedMethodIds: data.exportTrader.depositedMethodIds,
+              withdrawalRequest: data.request,
+            })
+          );
         }
         if (cloudTasks.length > 0) {
           await Promise.all(cloudTasks);

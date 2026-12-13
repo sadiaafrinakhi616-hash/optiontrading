@@ -122,6 +122,22 @@ function summarizeLiveParticipant(
   };
 }
 
+export interface CloudDailyLeaderboardRow {
+  uid: string;
+  dayKey: string;
+  displayName: string;
+  country: string;
+  netProfitUsd: number;
+  tradesCount: number;
+  winCount: number;
+  turnoverUsd: number;
+}
+
+export function getLeaderboardUtcDayKey(nowMs: number = Date.now()): string {
+  const safe = Number.isFinite(nowMs) ? Math.max(0, nowMs) : Date.now();
+  return new Date(safe).toISOString().slice(0, 10);
+}
+
 /**
  * Builds the 24-hour UTC Daily Leaderboard exclusively from LIVE Real Account closed trades.
  * - Starts every 24h cycle from $0.00.
@@ -131,10 +147,39 @@ function summarizeLiveParticipant(
  */
 export function buildLiveDailyLeaderboard(
   participants: readonly LiveTraderParticipant[],
-  nowMs: number = Date.now()
-): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number } {
+  nowMs: number = Date.now(),
+  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = []
+): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number; dayKey: string } {
   const bounds = getLeaderboardWindowBounds(nowMs);
+  const currentDayKey = getLeaderboardUtcDayKey(bounds.periodStartMs);
   const realSummaries = participants.map((p) => summarizeLiveParticipant(p, bounds));
+
+  const seenNames = new Set(
+    realSummaries.map((s) => `${s.traderName.trim().toLowerCase()}::${(s.country || 'BD').trim().toUpperCase()}`)
+  );
+
+  for (const cloudRow of cloudDailyEntries) {
+    if (cloudRow.dayKey !== currentDayKey) continue;
+    if (cloudRow.tradesCount <= 0) continue;
+    const dedupeKey = `${cloudRow.displayName.trim().toLowerCase()}::${(cloudRow.country || 'BD').trim().toUpperCase()}`;
+    if (seenNames.has(dedupeKey)) continue;
+    seenNames.add(dedupeKey);
+    const winRate =
+      cloudRow.tradesCount > 0
+        ? Math.round((cloudRow.winCount / cloudRow.tradesCount) * 1000) / 10
+        : 0;
+    const netProfit = Math.round(cloudRow.netProfitUsd * 100) / 100;
+    realSummaries.push({
+      traderName: cloudRow.displayName,
+      country: cloudRow.country || 'BD',
+      winRate,
+      tradesCount: cloudRow.tradesCount,
+      netProfit,
+      grossProfit24h: netProfit > 0 ? netProfit : 0,
+      grossLoss24h: netProfit < 0 ? Math.abs(netProfit) : 0,
+      isCurrentUser: false,
+    });
+  }
 
   // Include active live traders (those who closed >=1 live trade today) + keep current user card summary
   const activeRealWinners = realSummaries.filter((s) => s.tradesCount > 0 && s.netProfit > 0);
@@ -165,6 +210,7 @@ export function buildLiveDailyLeaderboard(
     entries,
     resetAtMs: bounds.nextResetAtMs,
     periodStartMs: bounds.periodStartMs,
+    dayKey: currentDayKey,
   };
 }
 
@@ -173,8 +219,9 @@ export function buildDailyLeaderboard(
   liveClosedTrades: readonly ClosedTrade[],
   currentUserLabel = 'You (Active Trader)',
   nowMs: number = Date.now(),
-  country = 'BD'
-): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number } {
+  country = 'BD',
+  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = []
+): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number; dayKey: string } {
   return buildLiveDailyLeaderboard(
     [
       {
@@ -185,7 +232,8 @@ export function buildDailyLeaderboard(
         isCurrentUser: true,
       },
     ],
-    nowMs
+    nowMs,
+    cloudDailyEntries
   );
 }
 

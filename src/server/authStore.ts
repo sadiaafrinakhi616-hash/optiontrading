@@ -819,25 +819,22 @@ export function mergeCloudUserAccountIntoLocal(
   const localZeroUntouched = user.account.live.balance === 0 && !localHasLiveDebit;
   let changed = false;
 
-  // Never allow a $0 cloud userAccount record to overwrite an existing non-zero live balance.
+  // Never allow a $0 cloud userAccount record to overwrite an existing non-zero live balance
+  // unless local already had real live debit/trade activity and the cloud timestamp is strictly newer.
   if (localZeroUntouched && cloudLive > 0) {
     user.account.live.balance = cloudLive;
     changed = true;
   } else if (
-    cloudLive > 0 &&
     cloudUpdatedAt > localUpdatedAt &&
-    user.account.live.balance !== cloudLive
+    user.account.live.balance !== cloudLive &&
+    (cloudLive > 0 || localHasLiveDebit)
   ) {
     user.account.live.balance = cloudLive;
     changed = true;
   }
 
   if (cloudUpdatedAt > localUpdatedAt) {
-    if (
-      user.account.demo.balance !== cloudDemo &&
-      user.account.demo.closedTrades.length === 0 &&
-      user.account.demo.activeTrades.length === 0
-    ) {
+    if (user.account.demo.balance !== cloudDemo) {
       user.account.demo.balance = cloudDemo;
       changed = true;
     }
@@ -850,8 +847,6 @@ export function mergeCloudUserAccountIntoLocal(
       user.account.ledgerUpdatedAt = nextTs;
       changed = true;
     }
-  } else if (changed && cloudUpdatedAt > localUpdatedAt) {
-    user.account.ledgerUpdatedAt = cloudUpdatedAt;
   }
 
   if (changed && options.save !== false) {
@@ -859,3 +854,83 @@ export function mergeCloudUserAccountIntoLocal(
   }
   return changed;
 }
+
+export function mergeCloudUserSubcollectionsIntoLocal(
+  user: StoredUser,
+  subcollections: {
+    transactions: readonly WalletTransaction[];
+    demoClosedTrades: readonly ClosedTrade[];
+    liveClosedTrades: readonly ClosedTrade[];
+  },
+  options: { save?: boolean } = { save: true }
+): boolean {
+  let changed = false;
+
+  const mergeClosedTrades = (
+    targetList: ClosedTrade[],
+    incoming: readonly ClosedTrade[]
+  ): ClosedTrade[] | null => {
+    if (!incoming || incoming.length === 0) return null;
+    const byId = new Map(targetList.map((t) => [t.id, t]));
+    let listChanged = false;
+    for (const tr of incoming) {
+      if (!byId.has(tr.id)) {
+        byId.set(tr.id, tr);
+        listChanged = true;
+      }
+    }
+    if (!listChanged) return null;
+    return Array.from(byId.values())
+      .sort((a, b) => b.settledAt - a.settledAt)
+      .slice(0, 200);
+  };
+
+  const nextDemoClosed = mergeClosedTrades(
+    user.account.demo.closedTrades,
+    subcollections.demoClosedTrades
+  );
+  if (nextDemoClosed) {
+    user.account.demo.closedTrades = nextDemoClosed;
+    changed = true;
+  }
+
+  const nextLiveClosed = mergeClosedTrades(
+    user.account.live.closedTrades,
+    subcollections.liveClosedTrades
+  );
+  if (nextLiveClosed) {
+    user.account.live.closedTrades = nextLiveClosed;
+    changed = true;
+  }
+
+  if (subcollections.transactions && subcollections.transactions.length > 0) {
+    const byId = new Map(user.account.live.transactions.map((tx) => [tx.id, tx]));
+    let txChanged = false;
+    for (const cloudTx of subcollections.transactions) {
+      const existing = byId.get(cloudTx.id);
+      if (!existing) {
+        byId.set(cloudTx.id, { ...cloudTx });
+        txChanged = true;
+      } else if (existing.status === 'PENDING' && cloudTx.status !== 'PENDING') {
+        byId.set(cloudTx.id, {
+          ...existing,
+          status: cloudTx.status,
+          note: cloudTx.note || existing.note,
+        });
+        txChanged = true;
+      }
+    }
+    if (txChanged) {
+      user.account.live.transactions = Array.from(byId.values())
+        .sort((a, b) => b.timestamp - a.timestamp)
+        .slice(0, 200);
+      changed = true;
+    }
+  }
+
+  if (changed && options.save !== false) {
+    saveUsersToDisk();
+  }
+  return changed;
+}
+
