@@ -221,3 +221,81 @@ test('reconcileTransactionsWithWalletRequests syncs review statuses without corr
   assert.equal(refundTx?.status, 'COMPLETED');
   assert.equal(synthesizedWdTx?.status, 'REJECTED');
 });
+
+import {
+  CLIENT_TRADE_ID_PATTERN,
+  applyOptimisticTradeToState,
+  generateClientTradeId,
+  reconcileAccountStateWithPendingTrades,
+  rollbackOptimisticTradeFromState,
+  type AccountState,
+  type ActiveTrade,
+} from './trading.ts';
+
+function makeActiveTrade(id: string, amount: number, openedAt: number): ActiveTrade {
+  return {
+    id,
+    symbol: 'EURUSD_OTC',
+    pair: 'EUR/USD (OTC)',
+    direction: 'UP',
+    amount,
+    payoutPercent: 92,
+    entryPrice: 1.0915,
+    openedAt,
+    expiresAt: openedAt + 60_000,
+    durationSeconds: 60,
+  };
+}
+
+function makeBaseAccountState(demoBalance: number, liveBalance = 5000): AccountState {
+  return {
+    accountMode: 'DEMO',
+    balance: demoBalance,
+    demoBalance,
+    liveBalance,
+    activeTrades: [],
+    closedTrades: [],
+    transactions: [],
+    leaderboard: [],
+    serverTime: 1_700_000_000_000,
+  };
+}
+
+test('generateClientTradeId matches server and Firestore pattern rules', () => {
+  const id = generateClientTradeId(1_700_000_000_000);
+  assert.match(id, CLIENT_TRADE_ID_PATTERN);
+  assert.ok(id.length <= 40);
+});
+
+test('rapid consecutive optimistic trades deduct balance and reconcile cleanly as server confirms sequentially', () => {
+  let state = makeBaseAccountState(10_000);
+  const t1 = makeActiveTrade(generateClientTradeId(1000), 100, 1000);
+  const t2 = makeActiveTrade(generateClientTradeId(1050), 250, 1050);
+  const t3 = makeActiveTrade(generateClientTradeId(1100), 150, 1100);
+
+  state = applyOptimisticTradeToState(state, t1);
+  state = applyOptimisticTradeToState(state, t2);
+  state = applyOptimisticTradeToState(state, t3);
+
+  assert.equal(state.demoBalance, 9500);
+  assert.equal(state.balance, 9500);
+  assert.deepEqual(state.activeTrades.map((t) => t.id), [t3.id, t2.id, t1.id]);
+
+  // Server confirms t1 while t2 and t3 are still queued in-flight
+  const serverAfterT1: AccountState = {
+    ...makeBaseAccountState(9900),
+    activeTrades: [t1],
+  };
+  const reconciled1 = reconcileAccountStateWithPendingTrades(serverAfterT1, [
+    { trade: t2, accountMode: 'DEMO' },
+    { trade: t3, accountMode: 'DEMO' },
+  ]);
+  assert.equal(reconciled1.demoBalance, 9500);
+  assert.deepEqual(reconciled1.activeTrades.map((t) => t.id), [t3.id, t2.id, t1.id]);
+
+  // Server rejects t2 -> rollback refunds only t2 while t1 & t3 remain active
+  const rolledBack = rollbackOptimisticTradeFromState(reconciled1, t2.id, 'DEMO', t2.amount);
+  assert.equal(rolledBack.demoBalance, 9750);
+  assert.deepEqual(rolledBack.activeTrades.map((t) => t.id), [t3.id, t1.id]);
+});
+

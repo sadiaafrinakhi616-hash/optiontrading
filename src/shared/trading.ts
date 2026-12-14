@@ -2066,4 +2066,129 @@ export function reconcileTransactionsWithWalletRequests(
   return capTransactionsPreservingWalletHistory([...reconciled, ...additions], 250, 120);
 }
 
+export interface PendingOptimisticTrade {
+  trade: ActiveTrade;
+  accountMode: AccountMode;
+}
+
+export const CLIENT_TRADE_ID_PATTERN = /^tr-[a-zA-Z0-9_-]{8,56}$/;
+
+export function generateClientTradeId(nowMs: number = Date.now()): string {
+  const ts = Math.max(0, Math.floor(nowMs)).toString(36);
+  const rand = Math.random().toString(36).slice(2, 10).padEnd(8, '0');
+  return `tr-${ts}-${rand}`;
+}
+
+export function applyOptimisticTradeToState(
+  state: AccountState,
+  trade: ActiveTrade,
+  ledgerUpdatedAt?: number
+): AccountState {
+  if (state.activeTrades.some((t) => t.id === trade.id)) {
+    return state;
+  }
+  const amount = Math.round(trade.amount * 100) / 100;
+  const nextDemo =
+    state.accountMode === 'DEMO'
+      ? Math.max(0, Math.round((state.demoBalance - amount) * 100) / 100)
+      : state.demoBalance;
+  const nextLive =
+    state.accountMode === 'LIVE'
+      ? Math.max(0, Math.round((state.liveBalance - amount) * 100) / 100)
+      : state.liveBalance;
+  return {
+    ...state,
+    demoBalance: nextDemo,
+    liveBalance: nextLive,
+    balance: state.accountMode === 'DEMO' ? nextDemo : nextLive,
+    activeTrades: [trade, ...state.activeTrades],
+    ledgerUpdatedAt:
+      typeof ledgerUpdatedAt === 'number' && Number.isFinite(ledgerUpdatedAt)
+        ? Math.max(state.ledgerUpdatedAt ?? 0, ledgerUpdatedAt)
+        : state.ledgerUpdatedAt,
+  };
+}
+
+export function rollbackOptimisticTradeFromState(
+  state: AccountState,
+  tradeId: string,
+  tradeAccountMode: AccountMode,
+  fallbackAmount: number,
+  ledgerUpdatedAt?: number
+): AccountState {
+  const target = state.activeTrades.find((t) => t.id === tradeId);
+  if (!target) {
+    return state;
+  }
+  const refund = Math.round((target.amount || fallbackAmount) * 100) / 100;
+  const nextDemo =
+    tradeAccountMode === 'DEMO'
+      ? Math.round((state.demoBalance + refund) * 100) / 100
+      : state.demoBalance;
+  const nextLive =
+    tradeAccountMode === 'LIVE'
+      ? Math.round((state.liveBalance + refund) * 100) / 100
+      : state.liveBalance;
+  return {
+    ...state,
+    demoBalance: nextDemo,
+    liveBalance: nextLive,
+    balance: state.accountMode === 'DEMO' ? nextDemo : nextLive,
+    activeTrades: state.activeTrades.filter((t) => t.id !== tradeId),
+    ledgerUpdatedAt:
+      typeof ledgerUpdatedAt === 'number' && Number.isFinite(ledgerUpdatedAt)
+        ? Math.max(state.ledgerUpdatedAt ?? 0, ledgerUpdatedAt)
+        : state.ledgerUpdatedAt,
+  };
+}
+
+export function reconcileAccountStateWithPendingTrades(
+  serverState: AccountState,
+  pendingEntries: readonly PendingOptimisticTrade[]
+): AccountState {
+  if (pendingEntries.length === 0) {
+    return serverState;
+  }
+  const knownIds = new Set<string>();
+  for (const t of serverState.activeTrades) knownIds.add(t.id);
+  for (const t of serverState.closedTrades) knownIds.add(t.id);
+
+  let nextDemo = serverState.demoBalance;
+  let nextLive = serverState.liveBalance;
+  const missingForCurrentMode: ActiveTrade[] = [];
+
+  for (const entry of pendingEntries) {
+    if (knownIds.has(entry.trade.id)) continue;
+    knownIds.add(entry.trade.id);
+    const amount = Math.round(entry.trade.amount * 100) / 100;
+    if (entry.accountMode === 'DEMO') {
+      nextDemo = Math.max(0, Math.round((nextDemo - amount) * 100) / 100);
+    } else {
+      nextLive = Math.max(0, Math.round((nextLive - amount) * 100) / 100);
+    }
+    if (entry.accountMode === serverState.accountMode) {
+      missingForCurrentMode.push(entry.trade);
+    }
+  }
+
+  if (
+    missingForCurrentMode.length === 0 &&
+    nextDemo === serverState.demoBalance &&
+    nextLive === serverState.liveBalance
+  ) {
+    return serverState;
+  }
+
+  missingForCurrentMode.sort((a, b) => b.openedAt - a.openedAt);
+
+  return {
+    ...serverState,
+    demoBalance: nextDemo,
+    liveBalance: nextLive,
+    balance: serverState.accountMode === 'DEMO' ? nextDemo : nextLive,
+    activeTrades: [...missingForCurrentMode, ...serverState.activeTrades],
+  };
+}
+
+
 

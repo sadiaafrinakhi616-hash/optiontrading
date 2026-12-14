@@ -454,7 +454,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
               </button>
               <button
                 type="button"
-                disabled={isSubmitting || !canAfford}
+                disabled={!canAfford}
                 onClick={() => {
                   const dir = confirmDirection;
                   setConfirmDirection(null);
@@ -474,7 +474,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
         <div className="grid grid-cols-2 gap-[10px]">
           <button
             type="button"
-            disabled={isSubmitting || !canAfford}
+            disabled={!canAfford}
             onClick={() => handleActionClick('UP')}
             data-testid="mobile-buy-btn"
             className="h-[46px] px-3.5 rounded-[8px] bg-[#00c853] hover:bg-[#00db5b] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#00c853]/15"
@@ -487,7 +487,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
 
           <button
             type="button"
-            disabled={isSubmitting || !canAfford}
+            disabled={!canAfford}
             onClick={() => handleActionClick('DOWN')}
             data-testid="mobile-sell-btn"
             className="h-[46px] px-3.5 rounded-[8px] bg-[#ff4757] hover:bg-[#ff5b69] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#ff4757]/15"
@@ -785,7 +785,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 <button
                   type="button"
                   data-testid="confirm-trade-submit-btn"
-                  disabled={isSubmitting || !canAfford}
+                  disabled={!canAfford}
                   onClick={() => {
                     const dir = confirmDirection;
                     setConfirmDirection(null);
@@ -807,7 +807,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
           <div className="flex flex-col gap-1.5 2xl:gap-2">
             <button
               type="button"
-              disabled={isSubmitting || !canAfford}
+              disabled={!canAfford}
               onClick={() => handleActionClick('UP')}
               data-testid="desktop-buy-btn"
               className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[7px] bg-[#00c853] hover:bg-[#00db5b] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#00c853]/15"
@@ -820,7 +820,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
 
             <button
               type="button"
-              disabled={isSubmitting || !canAfford}
+              disabled={!canAfford}
               onClick={() => handleActionClick('DOWN')}
               data-testid="desktop-sell-btn"
               className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[7px] bg-[#ff3b30] hover:bg-[#ff5147] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#ff3b30]/15"

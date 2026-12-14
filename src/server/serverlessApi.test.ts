@@ -712,3 +712,112 @@ test('Vercel adapter handles __vercel_path rewrites, pre-parsed req.body, query 
   }
 });
 
+test('POST /api/trades accepts clientTradeId idempotently and clamps clientOpenedAt cleanly', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-rapid-trades-test-'));
+  const prevDataDir = process.env.OT_DATA_DIR;
+  process.env.OT_DATA_DIR = tempDir;
+
+  try {
+    const authStore = await import('./authStore.ts');
+    const platformStore = await import('./platformStore.ts');
+    authStore.reloadUsersFromDisk();
+    platformStore.reloadPlatformDataFromDisk();
+
+    const { createBrokerApp } = await import('./app.ts');
+    const { app } = await createBrokerApp({ serverless: false });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const signupRes = await fetch(`${base}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Rapid Trader',
+          email: `rapid.${Date.now()}@gmail.com`,
+          password: 'StrongPassword123!',
+          confirmPassword: 'StrongPassword123!',
+          country: 'Bangladesh',
+        }),
+      });
+      assert.equal(signupRes.status, 201);
+      const { token } = (await signupRes.json()) as { token: string };
+
+      const id1 = `tr-${Date.now().toString(36)}-rapid001`;
+      const id2 = `tr-${Date.now().toString(36)}-rapid002`;
+      const now = Date.now();
+
+      const res1 = await fetch(`${base}/api/trades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          symbol: 'EURUSD_OTC',
+          direction: 'UP',
+          amount: 100,
+          durationSeconds: 60,
+          entryPrice: 1.09135,
+          clientTradeId: id1,
+          clientOpenedAt: now - 150,
+        }),
+      });
+      assert.equal(res1.status, 201);
+      const json1 = (await res1.json()) as { trade: { id: string; openedAt: number }; state: { demoBalance: number } };
+      assert.equal(json1.trade.id, id1);
+      assert.equal(json1.state.demoBalance, 9900);
+
+      // Idempotent retry of same clientTradeId returns 200 without double-debiting
+      const retry1 = await fetch(`${base}/api/trades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          symbol: 'EURUSD_OTC',
+          direction: 'UP',
+          amount: 100,
+          durationSeconds: 60,
+          entryPrice: 1.09135,
+          clientTradeId: id1,
+          clientOpenedAt: now - 150,
+        }),
+      });
+      assert.equal(retry1.status, 200);
+      const retryJson = (await retry1.json()) as { state: { demoBalance: number; activeTrades: { id: string }[] } };
+      assert.equal(retryJson.state.demoBalance, 9900);
+      assert.equal(retryJson.state.activeTrades.length, 1);
+
+      // Second consecutive trade
+      const res2 = await fetch(`${base}/api/trades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          symbol: 'EURUSD_OTC',
+          direction: 'DOWN',
+          amount: 250,
+          durationSeconds: 60,
+          entryPrice: 1.09135,
+          clientTradeId: id2,
+          clientOpenedAt: now - 50,
+        }),
+      });
+      assert.equal(res2.status, 201);
+      const json2 = (await res2.json()) as { trade: { id: string }; state: { demoBalance: number; activeTrades: { id: string }[] } };
+      assert.equal(json2.trade.id, id2);
+      assert.equal(json2.state.demoBalance, 9650);
+      assert.equal(json2.state.activeTrades.length, 2);
+    } finally {
+      server.close();
+    }
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+

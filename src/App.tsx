@@ -74,8 +74,10 @@ import {
   DEFAULT_ASSET_PAYOUTS,
   DEFAULT_OTC_CONTROLS,
   DEFAULT_PAYMENT_METHODS,
+  applyOptimisticTradeToState,
   calculateDemoRefillAmount,
   evaluateFloatingOutcome,
+  generateClientTradeId,
   isForexMarketOpenUtc,
   isOtcSymbol,
   isValidAssetSymbol,
@@ -83,7 +85,9 @@ import {
   mergeClosedTradesById,
   mergeWalletRequestsById,
   mergeWalletTransactionsById,
+  reconcileAccountStateWithPendingTrades,
   reconcileTransactionsWithWalletRequests,
+  rollbackOptimisticTradeFromState,
   validateTradeOrder,
   type AccountMode,
   type AccountState,
@@ -97,6 +101,7 @@ import {
   type ExpirationSeconds,
   type OtcControlMap,
   type PaymentMethodConfig,
+  type PendingOptimisticTrade,
   type Timeframe,
   type TradeDirection,
 } from './shared/trading';
@@ -473,17 +478,23 @@ export default function App() {
     paymentMethods: DEFAULT_PAYMENT_METHODS,
     serverTime: Date.now(),
   });
+  const accountRef = useRef<AccountState>(account);
+  accountRef.current = account;
+  const pendingOptimisticTradesRef = useRef<Map<string, PendingOptimisticTrade>>(new Map());
+  const tradeSubmitQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [recentDeposits, setRecentDeposits] = useState<CryptoDepositRequest[]>([]);
   const [recentWithdrawals, setRecentWithdrawals] = useState<CryptoWithdrawalRequest[]>([]);
 
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const clockOffsetMsRef = useRef(0);
+  clockOffsetMsRef.current = clockOffsetMs;
   const [forexMarketOpen, setForexMarketOpen] = useState<boolean>(
     () => isForexMarketOpenUtc().open
   );
   const [otcFeedMode, setOtcFeedMode] = useState<'EXTERNAL_API_LIVE' | 'SMOOTH_INTERNAL_ENGINE'>(
     'SMOOTH_INTERNAL_ENGINE'
   );
-  const [isSubmittingTrade, setIsSubmittingTrade] = useState(false);
+  const isSubmittingTrade = false;
   const [isSwitchingAccount, setIsSwitchingAccount] = useState(false);
   const [tradeError, setTradeError] = useState<string | null>(null);
   const settlingRef = useRef(false);
@@ -630,7 +641,7 @@ export default function App() {
   );
 
   const applyAccountState = useCallback(
-    (data: AccountState) => {
+    (data: AccountState, options?: { authoritativeMutation?: boolean }) => {
       if (typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
         setClockOffsetMs(data.serverTime - Date.now());
       }
@@ -650,6 +661,7 @@ export default function App() {
           ? data.ledgerUpdatedAt
           : 0;
       if (
+        !options?.authoritativeMutation &&
         sameOwner &&
         hasHydratedUserAccountRef.current &&
         ledgerUpdatedAtRef.current > 0 &&
@@ -666,6 +678,8 @@ export default function App() {
         latestLiveClosedTradesRef.current =
           data.accountMode === 'LIVE' ? mergeClosedTradesById(data.closedTrades, [], 400) : [];
       }
+
+      const pendingEntries = Array.from(pendingOptimisticTradesRef.current.values());
 
       setAccount((prev) => {
         const allowMerge = sameOwner && prev.accountMode === data.accountMode;
@@ -706,12 +720,15 @@ export default function App() {
               })
             : data.leaderboard;
 
-        return {
+        const baseMerged: AccountState = {
           ...data,
           closedTrades: nextClosed,
           transactions: nextTransactions,
           leaderboard: nextLeaderboard,
         };
+        const reconciled = reconcileAccountStateWithPendingTrades(baseMerged, pendingEntries);
+        accountRef.current = reconciled;
+        return reconciled;
       });
     },
     [applySettingsWithTimestamp]
@@ -1537,7 +1554,7 @@ export default function App() {
         });
         const parsed = await parseApiResponse<AccountState>(res, 'Failed to settle trades.');
         if (parsed.ok && parsed.data) {
-          applyAccountState(parsed.data);
+          applyAccountState(parsed.data, { authoritativeMutation: true });
         } else if (parsed.isBackendUnavailable) {
           settleExpiredTradesLocally();
         }
@@ -2063,84 +2080,156 @@ export default function App() {
     setUser(parsed.data.user);
   };
 
-  const handlePlaceTrade = async (direction: TradeDirection) => {
-    primeTradeAudio();
-    setTradeError(null);
-    setIsSubmittingTrade(true);
-    try {
+  const handlePlaceTrade = useCallback(
+    (direction: TradeDirection) => {
+      primeTradeAudio();
+      setTradeError(null);
+
+      const snapshotAccount = accountRef.current;
+      const mode = snapshotAccount.accountMode;
+      const currentModeBalance =
+        mode === 'DEMO' ? snapshotAccount.demoBalance : snapshotAccount.liveBalance;
       const entryPrice = quotesRef.current[selectedSymbol].price;
-      const res = await apiFetch('/api/trades', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol: selectedSymbol,
-          direction,
-          amount: investment,
-          durationSeconds,
-          entryPrice,
-        }),
+      const marketEnabled = isOtcSymbol(selectedSymbol)
+        ? (otcControls[selectedSymbol]?.enabled ?? true)
+        : true;
+
+      const orderCheck = validateTradeOrder({
+        symbol: selectedSymbol,
+        direction,
+        amount: investment,
+        durationSeconds,
+        entryPrice,
+        balance: currentModeBalance,
+        marketEnabled,
+        forexMarketOpen,
       });
-      const parsed = await parseApiResponse<{ error?: string; state?: AccountState }>(
-        res,
-        'Failed to execute trade.'
-      );
-      if (parsed.isBackendUnavailable && account.accountMode === 'DEMO') {
-        const orderCheck = validateTradeOrder({
-          symbol: selectedSymbol,
-          direction,
-          amount: investment,
-          durationSeconds,
-          entryPrice,
-          balance: account.demoBalance,
-        });
-        if (!orderCheck.valid) {
-          setTradeError(orderCheck.error);
-          return;
-        }
-        const now = Date.now();
-        ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, now);
-        const payoutPct = payouts[selectedSymbol] ?? ASSET_MAP[selectedSymbol].payoutPercent;
-        const localTrade: ActiveTrade = {
-          id: `tr-local-${now}-${Math.random().toString(36).slice(2, 6)}`,
-          symbol: selectedSymbol,
-          pair: ASSET_MAP[selectedSymbol].pair,
-          direction,
-          amount: Math.round(investment * 100) / 100,
-          payoutPercent: payoutPct,
-          entryPrice,
-          openedAt: now,
-          expiresAt: now + durationSeconds * 1000,
-          durationSeconds,
-        };
-        const nextBalance = Math.round((account.demoBalance - localTrade.amount) * 100) / 100;
-        setAccount((prev) => ({
-          ...prev,
-          demoBalance: nextBalance,
-          balance: prev.accountMode === 'DEMO' ? nextBalance : prev.balance,
-          activeTrades: [localTrade, ...prev.activeTrades],
-          ledgerUpdatedAt: ledgerUpdatedAtRef.current,
-        }));
-        if (platformSettings.soundEnabled) {
-          playTradeSound(direction);
-        }
-        return;
+      if (!orderCheck.valid) {
+        setTradeError(orderCheck.error);
+        return Promise.resolve();
       }
-      if (!parsed.ok) {
-        setTradeError(parsed.error ?? 'Failed to execute trade.');
-        return;
-      }
+
+      const clientNowMs = Date.now();
+      const serverAlignedNowMs = clientNowMs + clockOffsetMsRef.current;
+      const payoutPct = payouts[selectedSymbol] ?? ASSET_MAP[selectedSymbol].payoutPercent;
+      const localTrade: ActiveTrade = {
+        id: generateClientTradeId(serverAlignedNowMs),
+        symbol: selectedSymbol,
+        pair: ASSET_MAP[selectedSymbol].pair,
+        direction,
+        amount: Math.round(investment * 100) / 100,
+        payoutPercent: payoutPct,
+        entryPrice,
+        openedAt: serverAlignedNowMs,
+        expiresAt: serverAlignedNowMs + durationSeconds * 1000,
+        durationSeconds,
+      };
+
+      pendingOptimisticTradesRef.current.set(localTrade.id, {
+        trade: localTrade,
+        accountMode: mode,
+      });
+
+      const optimisticNext = applyOptimisticTradeToState(accountRef.current, localTrade);
+      accountRef.current = optimisticNext;
+      setAccount((prev) => {
+        const next = applyOptimisticTradeToState(prev, localTrade);
+        accountRef.current = next;
+        return next;
+      });
+
       if (platformSettings.soundEnabled) {
         playTradeSound(direction);
       }
-      if (parsed.data?.state) {
-        applyAccountState(parsed.data.state);
-      }
-    } catch {
-      setTradeError('Network error executing trade. Please try again.');
-    } finally {
-      setIsSubmittingTrade(false);
-    }
-  };
+
+      const payload = {
+        symbol: localTrade.symbol,
+        direction: localTrade.direction,
+        amount: localTrade.amount,
+        durationSeconds: localTrade.durationSeconds,
+        entryPrice: localTrade.entryPrice,
+        clientTradeId: localTrade.id,
+        clientOpenedAt: localTrade.openedAt,
+      };
+
+      const task = tradeSubmitQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            const res = await apiFetch('/api/trades', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            const parsed = await parseApiResponse<{ error?: string; state?: AccountState }>(
+              res,
+              'Failed to execute trade.'
+            );
+
+            pendingOptimisticTradesRef.current.delete(localTrade.id);
+
+            if (parsed.isBackendUnavailable && mode === 'DEMO') {
+              ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, Date.now());
+              setAccount((prev) => {
+                const stamped = {
+                  ...prev,
+                  ledgerUpdatedAt: ledgerUpdatedAtRef.current,
+                };
+                accountRef.current = stamped;
+                return stamped;
+              });
+              return;
+            }
+
+            if (!parsed.ok) {
+              setAccount((prev) => {
+                const rolledBack = rollbackOptimisticTradeFromState(
+                  prev,
+                  localTrade.id,
+                  mode,
+                  localTrade.amount
+                );
+                accountRef.current = rolledBack;
+                return rolledBack;
+              });
+              setTradeError(parsed.error ?? 'Failed to execute trade.');
+              return;
+            }
+
+            if (parsed.data?.state) {
+              applyAccountState(parsed.data.state, { authoritativeMutation: true });
+            }
+          } catch {
+            pendingOptimisticTradesRef.current.delete(localTrade.id);
+            setAccount((prev) => {
+              const rolledBack = rollbackOptimisticTradeFromState(
+                prev,
+                localTrade.id,
+                mode,
+                localTrade.amount
+              );
+              accountRef.current = rolledBack;
+              return rolledBack;
+            });
+            setTradeError('Network error executing trade. Please try again.');
+          }
+        });
+
+      tradeSubmitQueueRef.current = task;
+      return task;
+    },
+    [
+      apiFetch,
+      applyAccountState,
+      durationSeconds,
+      forexMarketOpen,
+      investment,
+      otcControls,
+      payouts,
+      platformSettings.soundEnabled,
+      selectedSymbol,
+    ]
+  );
 
   const handleSwitchAccountMode = useCallback(
     async (mode: AccountMode) => {
@@ -2168,7 +2257,7 @@ export default function App() {
         }
         if (!parsed.ok || !parsed.data) return;
         const nextState = 'state' in parsed.data && parsed.data.state ? parsed.data.state : (parsed.data as AccountState);
-        if (nextState) applyAccountState(nextState);
+        if (nextState) applyAccountState(nextState, { authoritativeMutation: true });
       } finally {
         setIsSwitchingAccount(false);
       }

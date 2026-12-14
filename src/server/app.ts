@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   ASSET_MAP,
+  CLIENT_TRADE_ID_PATTERN,
   DEMO_REFILL_TARGET,
   calculateDemoRefillAmount,
   calculateDepositBonus,
@@ -2202,7 +2203,31 @@ export async function createBrokerApp(
       ctx.user?.id
     );
 
-    const { symbol, direction, amount, durationSeconds, entryPrice } = req.body ?? {};
+    const {
+      symbol,
+      direction,
+      amount,
+      durationSeconds,
+      entryPrice,
+      clientTradeId,
+      clientOpenedAt,
+    } = req.body ?? {};
+    const validClientTradeId =
+      typeof clientTradeId === 'string' && CLIENT_TRADE_ID_PATTERN.test(clientTradeId)
+        ? clientTradeId
+        : null;
+    if (validClientTradeId) {
+      const existingActive = ctx.ledger.activeTrades.find((t) => t.id === validClientTradeId);
+      if (existingActive) {
+        res.status(200).json({
+          trade: existingActive,
+          payout: calculatePayout(existingActive.amount, existingActive.payoutPercent),
+          state: toAccountState(ctx.account, ctx.label),
+        });
+        return;
+      }
+    }
+
     const parsedAmount = typeof amount === 'number' ? Math.round(amount * 100) / 100 : Number.NaN;
     const parsedEntry = typeof entryPrice === 'number' ? entryPrice : Number.NaN;
     const marketEnabled = isValidAssetSymbol(symbol) ? isMarketEnabled(symbol) : true;
@@ -2240,9 +2265,16 @@ export async function createBrokerApp(
     const asset = ASSET_MAP[symbol];
     const payoutPercent = getAssetPayout(symbol);
     const authoritativeEntry = await getAuthoritativePrice(symbol, parsedEntry, isRealMarketSymbol(symbol));
-    const openedAt = Date.now();
+    const serverNow = Date.now();
+    const openedAt =
+      typeof clientOpenedAt === 'number' && Number.isFinite(clientOpenedAt)
+        ? Math.max(serverNow - 4000, Math.min(serverNow + 500, Math.round(clientOpenedAt)))
+        : serverNow;
+    const idAlreadyClosed =
+      validClientTradeId !== null &&
+      ctx.ledger.closedTrades.some((t) => t.id === validClientTradeId);
     const trade: ActiveTrade = {
-      id: `tr-${crypto.randomUUID()}`,
+      id: validClientTradeId && !idAlreadyClosed ? validClientTradeId : `tr-${crypto.randomUUID()}`,
       symbol,
       pair: asset.pair,
       direction,
@@ -2259,6 +2291,7 @@ export async function createBrokerApp(
     if (
       ctx.account.activeMode === 'LIVE' ||
       ctx.account.live.balance > 0 ||
+      (ctx.account.ledgerUpdatedAt ?? 0) > 0 ||
       hasRealLiveDebitOrTradeActivity(ctx.account)
     ) {
       touchUserLedger(ctx.account);

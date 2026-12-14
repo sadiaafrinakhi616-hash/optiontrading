@@ -1,10 +1,52 @@
 {
   "activeMode": "DEMO",
-  "ledgerUpdatedAt": 1797235280496,
+  "ledgerUpdatedAt": 1797238945377,
   "demo": {
-    "balance": 16088.26,
-    "activeTrades": [],
+    "balance": 15980.26,
+    "activeTrades": [
+      {
+        "id": "tr-mxn1nxfy-m06pz972",
+        "symbol": "EURUSD_OTC",
+        "pair": "EUR/USD (OTC)",
+        "direction": "DOWN",
+        "amount": 100,
+        "payoutPercent": 92,
+        "entryPrice": 1.09099,
+        "openedAt": 1797238945294,
+        "expiresAt": 1797239005294,
+        "durationSeconds": 60
+      },
+      {
+        "id": "tr-mxn1nx8v-qtr6zllg",
+        "symbol": "EURUSD_OTC",
+        "pair": "EUR/USD (OTC)",
+        "direction": "UP",
+        "amount": 100,
+        "payoutPercent": 92,
+        "entryPrice": 1.09099,
+        "openedAt": 1797238945039,
+        "expiresAt": 1797239005039,
+        "durationSeconds": 60
+      }
+    ],
     "closedTrades": [
+      {
+        "id": "tr-20d61caa-e7c9-406d-973e-2ba5cfac0ed4",
+        "symbol": "EURUSD_OTC",
+        "pair": "EUR/USD (OTC)",
+        "direction": "UP",
+        "amount": 100,
+        "payoutPercent": 92,
+        "entryPrice": 1.09088,
+        "openedAt": 1797237061425,
+        "expiresAt": 1797237121425,
+        "durationSeconds": 60,
+        "closePrice": 1.09091,
+        "settledAt": 1797238045013,
+        "outcome": "WON",
+        "profitLoss": 92,
+        "totalReturn": 192
+      },
       {
         "id": "tr-bdedc012-aedf-4099-9c9e-578b10b3510b",
         "symbol": "EURUSD_OTC",
@@ -2591,6 +2633,16 @@
       }
     ],
     "transactions": [
+      {
+        "id": "tx-e4cc0fc5-769a-4457-bfdc-d15fbbe114f2",
+        "type": "TRADE_WIN",
+        "amount": 192,
+        "balanceAfter": 16180.26,
+        "methodOrAsset": "EUR/USD (OTC) (UP)",
+        "status": "COMPLETED",
+        "timestamp": 1797238045013,
+        "note": "Won +$92.00 payout"
+      },
       {
         "id": "tx-d7a0a796-b1a8-45ec-81a4-804b89e14c1b",
         "type": "TRADE_LOSS",

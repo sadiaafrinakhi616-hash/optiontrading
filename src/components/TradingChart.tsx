@@ -16,8 +16,6 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import {
-  ArrowDown,
-  ArrowUp,
   Briefcase,
   CandlestickChart,
   ChevronRight,
@@ -66,24 +64,23 @@ import {
   CHART_ZOOM_STORAGE_KEY,
   clampBarSpacing,
   clampRightOffset,
-  computeCandleAnchorBarTime,
   computeCandleTimerCoordinates,
   computeFutureTimeCoordinate,
   computeZoomStepSpacing,
   detectSupportResistanceLevels,
   doesPointOverlapBoxes,
-  estimateEntryPillWidth,
   findVisibleSwingExtremes,
   formatCandleCountdown,
-  formatEntryPillAmount,
   getCandleRemainingSeconds,
   getDefaultChartZoom,
-  layoutHorizontalEntryPills,
   parseSavedChartZoom,
-  resolveTimeCoordinateStable,
   shouldAutoScrollToLiveCandle,
   type OverlayBox,
 } from '../utils/chartOverlay';
+import {
+  TradeEntriesPrimitive,
+  type ChartHudFrameSnapshot,
+} from '../utils/chartTradeEntriesPrimitive';
 import {
   computeHeikenAshiCandles,
   computeNextHeikenAshiBar,
@@ -222,44 +219,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const otcFeedModeRef = useRef(otcFeedMode);
   otcFeedModeRef.current = otcFeedMode;
 
-  // Imperative overlay refs (updated via rAF in lockstep with Lightweight Charts canvas)
+  // Imperative HUD refs (updated in lockstep with Lightweight Charts canvas frame)
   const overlaySvgRef = useRef<SVGSVGElement | null>(null);
-  const candleGuideLineRef = useRef<SVGLineElement | null>(null);
-  const endGuideLineRef = useRef<SVGLineElement | null>(null);
-  const beginLabelRef = useRef<HTMLDivElement | null>(null);
-  const endLabelRef = useRef<HTMLDivElement | null>(null);
   const candleTimerBoxRef = useRef<HTMLDivElement | null>(null);
   const candleTimerTextRef = useRef<HTMLSpanElement | null>(null);
   const clockTextRef = useRef<HTMLSpanElement | null>(null);
+  const beginLabelRef = useRef<HTMLDivElement | null>(null);
+  const endLabelRef = useRef<HTMLDivElement | null>(null);
   const swingHighBoxRef = useRef<HTMLDivElement | null>(null);
   const swingHighTextRef = useRef<HTMLSpanElement | null>(null);
   const swingLowBoxRef = useRef<HTMLDivElement | null>(null);
   const swingLowTextRef = useRef<HTMLSpanElement | null>(null);
 
-  interface TradeDomRefs {
-    preLine: SVGLineElement | null;
-    vLine: SVGLineElement | null;
-    mainLine: SVGLineElement | null;
-    pill: HTMLDivElement | null;
-    dotStart: HTMLDivElement | null;
-    dotEnd: HTMLDivElement | null;
-  }
-  const tradeDomRefsMap = useRef<Map<string, TradeDomRefs>>(new Map());
-  const getOrCreateTradeRefs = useCallback((tradeId: string): TradeDomRefs => {
-    let existing = tradeDomRefsMap.current.get(tradeId);
-    if (!existing) {
-      existing = {
-        preLine: null,
-        vLine: null,
-        mainLine: null,
-        pill: null,
-        dotStart: null,
-        dotEnd: null,
-      };
-      tradeDomRefsMap.current.set(tradeId, existing);
-    }
-    return existing;
-  }, []);
+  const entriesPrimitiveRef = useRef<TradeEntriesPrimitive | null>(null);
+  const syncHtmlHudFnRef = useRef<(snapshot: ChartHudFrameSnapshot) => void>(() => {});
 
   const geometryRef = useRef<ChartGeometryState>({
     width: 0,
@@ -267,8 +240,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     latestBarX: null,
     barSpacing: 11,
   });
-  const syncOverlayRafRef = useRef<number | null>(null);
-  const syncOverlayFnRef = useRef<() => void>(() => {});
   const savedZoomRef = useRef<{ barSpacing: number; rightOffset: number; hasSaved: boolean }>({
     barSpacing: 11,
     rightOffset: 11,
@@ -345,6 +316,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const isOtcPaused =
     isOtcSymbol(selectedSymbol) && otcControls?.[selectedSymbol]?.enabled === false;
   const isRealWeekendClosed = isRealPair && !forexMarketOpen;
+  const isLightTheme = themeTemplate === 'light';
   const tvSymbol = getTradingViewSymbol(selectedSymbol);
   const showOfficialTvWidget = isRealPair && chartViewMode === 'tradingview';
   const intervalSeconds = timeframe === '15s' ? 15 : timeframe === '5m' ? 300 : 60;
@@ -353,6 +325,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     () => activeTrades.filter((t) => t.symbol === selectedSymbol),
     [activeTrades, selectedSymbol]
   );
+  const activeTradesForSymbolRef = useRef(activeTradesForSymbol);
+  activeTradesForSymbolRef.current = activeTradesForSymbol;
+  const intervalSecondsRef = useRef(intervalSeconds);
+  intervalSecondsRef.current = intervalSeconds;
+  const isLoadingRef = useRef(isLoading);
+  isLoadingRef.current = isLoading;
+  const isLightThemeRef = useRef(isLightTheme);
+  isLightThemeRef.current = isLightTheme;
 
   useEffect(() => {
     if (!isRealPair && chartViewMode === 'tradingview') {
@@ -534,12 +514,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }, 120);
     };
 
-    const triggerRafSync = () => {
-      if (syncOverlayRafRef.current !== null) return;
-      syncOverlayRafRef.current = window.requestAnimationFrame(() => {
-        syncOverlayRafRef.current = null;
-        syncOverlayFnRef.current();
-      });
+    const triggerPrimitiveSync = () => {
+      entriesPrimitiveRef.current?.requestUpdate();
     };
 
     const handleRangeChange = (logicalRange: { from: number; to: number } | null) => {
@@ -567,8 +543,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         persistZoomState(nextSpacing, nextOffset);
       }
 
-      // Always sync overlays on animation frame AFTER Lightweight Charts settles price auto-scale
-      triggerRafSync();
+      triggerPrimitiveSync();
       if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
         setDrawingsRangeTick((prev) => prev + 1);
       }
@@ -635,7 +610,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           } else {
             chart.applyOptions({ width, height });
           }
-          triggerRafSync();
+          triggerPrimitiveSync();
           if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
             setDrawingsRangeTick((prev) => prev + 1);
           }
@@ -649,14 +624,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         window.clearTimeout(zoomPersistTimerRef.current);
         zoomPersistTimerRef.current = null;
       }
-      if (syncOverlayRafRef.current !== null) {
-        window.cancelAnimationFrame(syncOverlayRafRef.current);
-        syncOverlayRafRef.current = null;
-      }
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleRangeChange);
       resizeObserver.disconnect();
       srLinesRef.current = [];
+      entriesPrimitiveRef.current = null;
       chart.remove();
       chartApiRef.current = null;
       seriesRef.current = null;
@@ -670,6 +642,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const prevSeries = seriesRef.current;
     if (prevSeries) {
+      if (entriesPrimitiveRef.current) {
+        try {
+          prevSeries.detachPrimitive(entriesPrimitiveRef.current);
+        } catch {
+          // Ignore detached primitive
+        }
+      }
       for (const line of srLinesRef.current) {
         try {
           prevSeries.removePriceLine(line);
@@ -738,18 +717,25 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     seriesRef.current = nextSeries;
     seriesKindRef.current = chartStyle;
 
+    if (!entriesPrimitiveRef.current) {
+      entriesPrimitiveRef.current = new TradeEntriesPrimitive({
+        trades: activeTradesForSymbolRef.current,
+        candles: candlesRef.current,
+        intervalSeconds: intervalSecondsRef.current,
+        isLoading: isLoadingRef.current,
+        isLightTheme: isLightThemeRef.current,
+        onFrameSync: (snapshot) => syncHtmlHudFnRef.current(snapshot),
+      });
+    }
+    nextSeries.attachPrimitive(entriesPrimitiveRef.current);
+
     if (candlesRef.current.length > 0) {
+      entriesPrimitiveRef.current.updateProps({ candles: candlesRef.current }, false);
       syncSeriesFullData(nextSeries, chartStyle, candlesRef.current);
     }
 
     setSeriesVersion((v) => v + 1);
-    if (syncOverlayRafRef.current !== null) {
-      window.cancelAnimationFrame(syncOverlayRafRef.current);
-    }
-    syncOverlayRafRef.current = window.requestAnimationFrame(() => {
-      syncOverlayRafRef.current = null;
-      syncOverlayFnRef.current();
-    });
+    entriesPrimitiveRef.current.requestUpdate();
   }, [chartStyle]);
 
   useEffect(() => {
@@ -817,13 +803,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       },
     });
     chart.timeScale().scrollToRealTime();
-    if (syncOverlayRafRef.current !== null) {
-      window.cancelAnimationFrame(syncOverlayRafRef.current);
-    }
-    syncOverlayRafRef.current = window.requestAnimationFrame(() => {
-      syncOverlayRafRef.current = null;
-      syncOverlayFnRef.current();
-    });
+    entriesPrimitiveRef.current?.requestUpdate();
   }, []);
 
   const handleZoomStep = useCallback((direction: 'in' | 'out') => {
@@ -855,13 +835,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         barSpacing: nextSpacing,
       },
     });
-    if (syncOverlayRafRef.current !== null) {
-      window.cancelAnimationFrame(syncOverlayRafRef.current);
-    }
-    syncOverlayRafRef.current = window.requestAnimationFrame(() => {
-      syncOverlayRafRef.current = null;
-      syncOverlayFnRef.current();
-    });
+    entriesPrimitiveRef.current?.requestUpdate();
     if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
       setDrawingsRangeTick((prev) => prev + 1);
     }
@@ -979,6 +953,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const isNewCandle = nextCandles.length > prevCandles.length;
       candlesRef.current = nextCandles;
       rawCandleMapRef.current.set(mergedBar.time, mergedBar);
+      entriesPrimitiveRef.current?.updateProps({ candles: nextCandles }, false);
 
       const activeSeries = seriesRef.current;
       const activeKind = seriesKindRef.current;
@@ -1027,18 +1002,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       setLatestBar(mergedBar);
       onLivePriceRef.current(selectedSymbol, mergedBar.close);
-      // Synchronize entry overlays in the exact same animation frame as the series update
-      if (syncOverlayRafRef.current === null) {
-        syncOverlayRafRef.current = window.requestAnimationFrame(() => {
-          syncOverlayRafRef.current = null;
-          syncOverlayFnRef.current();
-        });
-      }
+      entriesPrimitiveRef.current?.requestUpdate();
     };
 
     const applyLoadedCandles = (loaded: Candle[]) => {
       if (cancelled || !seriesRef.current) return;
       candlesRef.current = loaded;
+      entriesPrimitiveRef.current?.updateProps({ candles: loaded }, false);
       syncSeriesFullData(seriesRef.current, seriesKindRef.current, loaded);
 
       const isMobile = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
@@ -1065,7 +1035,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         setLatestBar(last);
         onLivePriceRef.current(selectedSymbol, last.close);
       }
-      window.requestAnimationFrame(() => syncOverlayFnRef.current());
+      entriesPrimitiveRef.current?.requestUpdate();
     };
 
     async function loadInitialCandles() {
@@ -1332,92 +1302,81 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     srLinesRef.current = created;
   }, [showSupportResistance, isLoading, selectedSymbol, timeframe, candleCount, seriesVersion]);
 
-  const livePrice = latestBar?.close ?? quotes[selectedSymbol]?.price ?? 0;
+  // Imperatively sync HTML timer, labels, and swing badges in lockstep with the canvas paint frame
+  const syncHtmlHudFromFrame = useCallback(
+    (snapshot: ChartHudFrameSnapshot) => {
+      const container = chartContainerRef.current;
+      const chart = chartApiRef.current;
+      const series = seriesRef.current;
+      if (!container || !chart || !series) return;
 
-  // Imperatively compute and apply exact canvas coordinates with ZERO React re-renders
-  const syncOverlayImperatively = useCallback(() => {
-    const container = chartContainerRef.current;
-    const chart = chartApiRef.current;
-    const series = seriesRef.current;
-    if (!container || !chart || !series) return;
+      const width = container.clientWidth || snapshot.paneWidth;
+      const height = container.clientHeight || snapshot.paneHeight;
+      if (width <= 0 || height <= 0) return;
 
-    const width = container.clientWidth;
-    const height = container.clientHeight;
-    if (width <= 0 || height <= 0) return;
-
-    if (overlaySvgRef.current) {
-      if (overlaySvgRef.current.getAttribute('width') !== String(width)) {
-        overlaySvgRef.current.setAttribute('width', String(width));
+      if (overlaySvgRef.current) {
+        if (overlaySvgRef.current.getAttribute('width') !== String(width)) {
+          overlaySvgRef.current.setAttribute('width', String(width));
+        }
+        if (overlaySvgRef.current.getAttribute('height') !== String(height)) {
+          overlaySvgRef.current.setAttribute('height', String(height));
+        }
       }
-      if (overlaySvgRef.current.getAttribute('height') !== String(height)) {
-        overlaySvgRef.current.setAttribute('height', String(height));
-      }
-    }
 
-    const candles = candlesRef.current;
-    const lastBar = candles.length > 0 ? candles[candles.length - 1] : null;
+      geometryRef.current = {
+        width,
+        height,
+        latestBarX: snapshot.latestBarX,
+        barSpacing: snapshot.barSpacing,
+      };
 
-    const rawLatestX = lastBar
-      ? chart.timeScale().timeToCoordinate(lastBar.time as UTCTimestamp)
-      : null;
+      const applyDomBox = (
+        el: HTMLDivElement | null,
+        visible: boolean,
+        transform?: string,
+        text?: string
+      ) => {
+        if (!el) return;
+        const nextDisplay = visible ? '' : 'none';
+        if (el.dataset.lastDisplay !== nextDisplay) {
+          el.dataset.lastDisplay = nextDisplay;
+          el.style.display = nextDisplay;
+        }
+        if (!visible) return;
+        if (transform && el.dataset.lastTransform !== transform) {
+          el.dataset.lastTransform = transform;
+          el.style.transform = transform;
+        }
+        if (text !== undefined && el.textContent !== text) {
+          el.textContent = text;
+        }
+      };
 
-    const isMobile = width < 768;
-    const barSpacing = clampBarSpacing(
-      chart.timeScale().options().barSpacing ?? savedZoomRef.current.barSpacing,
-      isMobile
-    );
+      const plotRightLimitLocal = Math.max(80, snapshot.paneWidth - 2);
+      const showTimer =
+        !isLoading &&
+        snapshot.latestBarX !== null &&
+        snapshot.livePriceY !== null &&
+        snapshot.latestBarX >= 12 &&
+        snapshot.latestBarX <= plotRightLimitLocal;
 
-    const latestBarX = typeof rawLatestX === 'number' ? rawLatestX : null;
-    const rawLivePriceY = livePrice > 0 ? series.priceToCoordinate(livePrice) : null;
-    const livePriceY = typeof rawLivePriceY === 'number' ? rawLivePriceY : null;
+      const collisionBoxes: OverlayBox[] = snapshot.collisionBoxes.slice();
 
-    const plotRightLimit = Math.max(80, width - 70);
-    const plotBottomLimitLocal = Math.max(80, height - 26);
-
-    geometryRef.current = {
-      width,
-      height,
-      latestBarX,
-      barSpacing,
-    };
-
-    const snapHalf = (v: number) => Math.round(v * 2) / 2;
-
-    // 1. Candle Timer Pill & Vertical Live Candle Guide Line
-    const showTimer =
-      !isLoading &&
-      latestBarX !== null &&
-      livePriceY !== null &&
-      latestBarX >= 12 &&
-      latestBarX <= plotRightLimit;
-
-    if (candleGuideLineRef.current) {
-      if (showTimer && latestBarX !== null) {
-        const sx = snapHalf(latestBarX);
-        candleGuideLineRef.current.style.display = '';
-        candleGuideLineRef.current.setAttribute('x1', String(sx));
-        candleGuideLineRef.current.setAttribute('x2', String(sx));
-        candleGuideLineRef.current.setAttribute('y2', String(plotBottomLimitLocal));
-      } else {
-        candleGuideLineRef.current.style.display = 'none';
-      }
-    }
-
-    const collisionBoxes: OverlayBox[] = [];
-
-    if (candleTimerBoxRef.current) {
-      if (showTimer && latestBarX !== null && livePriceY !== null) {
+      if (showTimer && snapshot.latestBarX !== null && snapshot.livePriceY !== null) {
         const pos = computeCandleTimerCoordinates({
-          latestBarX,
-          livePriceY,
-          plotRightLimit,
-          height,
-          barSpacing,
+          latestBarX: snapshot.latestBarX,
+          livePriceY: snapshot.livePriceY,
+          plotRightLimit: plotRightLimitLocal,
+          height: snapshot.paneHeight,
+          barSpacing: snapshot.barSpacing,
         });
         const tx = Math.round(pos.x);
         const ty = Math.round(pos.y);
-        candleTimerBoxRef.current.style.display = '';
-        candleTimerBoxRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0) translateY(-50%)`;
+        applyDomBox(
+          candleTimerBoxRef.current,
+          true,
+          `translate3d(${tx}px, ${ty}px, 0) translateY(-50%)`
+        );
         collisionBoxes.push({
           left: tx - 4,
           right: tx + 52,
@@ -1425,313 +1384,142 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           bottom: ty + 14,
         });
       } else {
-        candleTimerBoxRef.current.style.display = 'none';
-      }
-    }
-
-    // 2. Active Trade Entry Pills, Dots & Horizontal Lines (exact pixel lock to canvas)
-    interface ComputedTradeEntry {
-      trade: ActiveTrade;
-      entryX: number;
-      entryY: number;
-      endX: number;
-      pillWidth: number;
-      badgeRightX: number;
-      badgeLeftX: number;
-      badgeY: number;
-      visible: boolean;
-    }
-
-    const timeToCoord = (timeSec: number): number | null => {
-      const coord = chart.timeScale().timeToCoordinate(timeSec as UTCTimestamp);
-      return typeof coord === 'number' && Number.isFinite(coord) ? coord : null;
-    };
-
-    const computedEntries: ComputedTradeEntry[] = [];
-    if (lastBar) {
-      for (const trade of activeTradesForSymbol) {
-        const rawEntryY = series.priceToCoordinate(trade.entryPrice);
-        if (typeof rawEntryY !== 'number' || !Number.isFinite(rawEntryY)) continue;
-
-        const entryBarSec = computeCandleAnchorBarTime(trade.openedAt, intervalSeconds);
-        const resolvedEntryX = resolveTimeCoordinateStable({
-          targetSec: entryBarSec,
-          exactBarX: timeToCoord(entryBarSec),
-          candles,
-          latestBarSec: lastBar.time,
-          latestBarX,
-          barSpacing,
-          intervalSeconds,
-          timeToCoord,
-        });
-        const entryX =
-          resolvedEntryX !== null ? resolvedEntryX : Math.max(90, plotRightLimit * 0.52);
-
-        const resolvedEndX = resolveTimeCoordinateStable({
-          targetSec: trade.expiresAt / 1000,
-          exactBarX: null,
-          candles,
-          latestBarSec: lastBar.time,
-          latestBarX,
-          barSpacing,
-          intervalSeconds,
-          timeToCoord,
-        });
-        const endX =
-          resolvedEndX !== null ? resolvedEndX : entryX + Math.max(44, barSpacing * 4);
-
-        const pillLabel = formatEntryPillAmount(trade.amount);
-        const pillWidth = estimateEntryPillWidth(pillLabel);
-        const badgeRightInitial = entryX - 10;
-        const badgeLeftInitial = badgeRightInitial - pillWidth;
-        const clampedEndX = Math.min(plotRightLimit - 6, Math.max(entryX + 18, endX));
-        const inVerticalBounds = rawEntryY >= -12 && rawEntryY <= plotBottomLimitLocal + 12;
-        const inHorizontalBounds =
-          clampedEndX >= 6 && Math.min(entryX, badgeLeftInitial) <= plotRightLimit + 18;
-
-        computedEntries.push({
-          trade,
-          entryX,
-          entryY: rawEntryY,
-          endX: clampedEndX,
-          pillWidth,
-          badgeRightX: badgeRightInitial,
-          badgeLeftX: badgeLeftInitial,
-          badgeY: rawEntryY,
-          visible: inVerticalBounds && inHorizontalBounds,
-        });
+        applyDomBox(candleTimerBoxRef.current, false);
       }
 
-      if (computedEntries.length > 0) {
-        const laidOut = layoutHorizontalEntryPills(
-          computedEntries.map((p) => ({
-            id: p.trade.id,
-            entryX: p.entryX,
-            entryY: p.entryY,
-            openedAt: p.trade.openedAt,
-            widthPx: p.pillWidth,
-          })),
-          {
-            minLeftPx: width < 520 ? 10 : 54,
-            minY: 18,
-            maxY: Math.max(48, plotBottomLimitLocal - 16),
-            clusterThresholdPx: 24,
-            horizontalGapPx: 4,
-            rowStepPx: 26,
-            anchorOffsetPx: 10,
-          }
-        );
+      const isCompact = snapshot.paneWidth < 520;
+      const endLeft =
+        snapshot.maxEndX !== null
+          ? Math.min(
+              plotRightLimitLocal - (isCompact ? 42 : 76),
+              Math.max(isCompact ? 115 : 140, snapshot.maxEndX + 4)
+            )
+          : null;
+      const beginRightAnchor =
+        snapshot.latestBarX !== null
+          ? Math.min(
+              snapshot.latestBarX - 4,
+              endLeft !== null ? endLeft - 8 : plotRightLimitLocal - 48
+            )
+          : null;
 
-        for (let i = 0; i < computedEntries.length; i += 1) {
-          computedEntries[i].badgeRightX = laidOut[i].badgeRightX;
-          computedEntries[i].badgeLeftX = laidOut[i].badgeLeftX;
-          computedEntries[i].badgeY = laidOut[i].badgeY;
-        }
-      }
-    }
-
-    const computedById = new Map(computedEntries.map((item) => [item.trade.id, item]));
-    let maxEndX: number | null = null;
-
-    for (const trade of activeTradesForSymbol) {
-      const refs = tradeDomRefsMap.current.get(trade.id);
-      const item = computedById.get(trade.id);
-      if (!refs) continue;
-
-      if (!item || !item.visible) {
-        if (refs.preLine) refs.preLine.style.display = 'none';
-        if (refs.vLine) refs.vLine.style.display = 'none';
-        if (refs.mainLine) refs.mainLine.style.display = 'none';
-        if (refs.pill) refs.pill.style.display = 'none';
-        if (refs.dotStart) refs.dotStart.style.display = 'none';
-        if (refs.dotEnd) refs.dotEnd.style.display = 'none';
-        continue;
-      }
-
-      if (maxEndX === null || item.endX > maxEndX) {
-        maxEndX = item.endX;
-      }
-
-      const rxEntry = Math.round(item.entryX);
-      const ryEntry = Math.round(item.entryY);
-      const rxEnd = Math.round(item.endX);
-      const rxBadgeRight = Math.round(item.badgeRightX);
-      const rxBadgeLeft = Math.round(item.badgeLeftX);
-      const ryBadge = Math.round(item.badgeY);
-
-      if (refs.preLine) {
-        refs.preLine.style.display = '';
-        refs.preLine.setAttribute('x1', String(rxBadgeLeft));
-        refs.preLine.setAttribute('x2', String(rxEntry));
-        refs.preLine.setAttribute('y1', String(ryBadge));
-        refs.preLine.setAttribute('y2', String(ryBadge));
-      }
-      if (refs.vLine) {
-        if (Math.abs(ryBadge - ryEntry) > 1) {
-          refs.vLine.style.display = '';
-          refs.vLine.setAttribute('x1', String(rxEntry));
-          refs.vLine.setAttribute('x2', String(rxEntry));
-          refs.vLine.setAttribute('y1', String(ryBadge));
-          refs.vLine.setAttribute('y2', String(ryEntry));
-        } else {
-          refs.vLine.style.display = 'none';
-        }
-      }
-      if (refs.mainLine) {
-        refs.mainLine.style.display = '';
-        refs.mainLine.setAttribute('x1', String(rxEntry));
-        refs.mainLine.setAttribute('x2', String(rxEnd));
-        refs.mainLine.setAttribute('y1', String(ryEntry));
-        refs.mainLine.setAttribute('y2', String(ryEntry));
-      }
-      if (refs.pill) {
-        refs.pill.style.display = '';
-        refs.pill.style.transform = `translate3d(${rxBadgeRight}px, ${ryBadge}px, 0) translate(-100%, -50%)`;
-      }
-      if (refs.dotStart) {
-        refs.dotStart.style.display = item.entryX >= 4 && item.entryX <= plotRightLimit ? '' : 'none';
-        refs.dotStart.style.transform = `translate3d(${rxEntry}px, ${ryEntry}px, 0) translate(-50%, -50%)`;
-      }
-      if (refs.dotEnd) {
-        refs.dotEnd.style.display = item.endX >= 4 && item.endX <= plotRightLimit ? '' : 'none';
-        refs.dotEnd.style.transform = `translate3d(${rxEnd}px, ${ryEntry}px, 0) translate(-50%, -50%)`;
-      }
-
-      // Register bounding boxes to keep Swing High / Low tags collision-free
-      collisionBoxes.push({
-        left: item.badgeLeftX - 6,
-        right: item.endX + 10,
-        top: Math.min(item.badgeY, item.entryY) - 16,
-        bottom: Math.max(item.badgeY, item.entryY) + 16,
-      });
-    }
-
-    // 3. End-of-trade dashed line + Top Beginning/End markers
-    if (endGuideLineRef.current) {
-      if (maxEndX !== null) {
-        const sx = snapHalf(maxEndX);
-        endGuideLineRef.current.style.display = '';
-        endGuideLineRef.current.setAttribute('x1', String(sx));
-        endGuideLineRef.current.setAttribute('x2', String(sx));
-        endGuideLineRef.current.setAttribute('y2', String(plotBottomLimitLocal));
-      } else {
-        endGuideLineRef.current.style.display = 'none';
-      }
-    }
-
-    const isCompact = width < 560;
-    const endLeft =
-      maxEndX !== null
-        ? Math.min(
-            plotRightLimit - (isCompact ? 42 : 76),
-            Math.max(isCompact ? 115 : 140, maxEndX + 4)
-          )
-        : null;
-    const beginRightAnchor =
-      latestBarX !== null
-        ? Math.min(
-            latestBarX - 4,
-            endLeft !== null ? endLeft - 8 : plotRightLimit - 48
-          )
-        : null;
-
-    if (beginLabelRef.current) {
-      if (
-        computedEntries.length > 0 &&
+      const showBegin =
+        snapshot.hasEntries &&
         beginRightAnchor !== null &&
-        beginRightAnchor > (isCompact ? 155 : 140)
-      ) {
-        beginLabelRef.current.style.display = '';
-        beginLabelRef.current.style.transform = `translate3d(${Math.round(beginRightAnchor)}px, 0, 0) translateX(-100%)`;
-        beginLabelRef.current.textContent = isCompact ? 'Entry ▸' : 'Beginning of trade ▸';
-      } else {
-        beginLabelRef.current.style.display = 'none';
-      }
-    }
+        beginRightAnchor > (isCompact ? 155 : 140);
+      applyDomBox(
+        beginLabelRef.current,
+        showBegin,
+        showBegin && beginRightAnchor !== null
+          ? `translate3d(${Math.round(beginRightAnchor)}px, 0, 0) translateX(-100%)`
+          : undefined,
+        isCompact ? 'Entry ▸' : 'Beginning of trade ▸'
+      );
 
-    if (endLabelRef.current) {
-      if (endLeft !== null) {
-        endLabelRef.current.style.display = '';
-        endLabelRef.current.style.transform = `translate3d(${Math.round(endLeft)}px, 0, 0)`;
-        endLabelRef.current.textContent = isCompact ? '◂ End' : '◂ End of trade';
-      } else {
-        endLabelRef.current.style.display = 'none';
-      }
-    }
+      applyDomBox(
+        endLabelRef.current,
+        endLeft !== null,
+        endLeft !== null ? `translate3d(${Math.round(endLeft)}px, 0, 0)` : undefined,
+        isCompact ? '◂ End' : '◂ End of trade'
+      );
 
-    // 4. Swing High & Swing Low Extreme Pills (auto-hidden if overlapping active trade overlays)
-    const logicalRange = chart.timeScale().getVisibleLogicalRange();
-    let showSwingHigh = false;
-    let showSwingLow = false;
+      // Swing High & Swing Low Extreme Pills
+      const candles = candlesRef.current;
+      const logicalRange = chart.timeScale().getVisibleLogicalRange();
+      let showSwingHigh = false;
+      let showSwingLow = false;
 
-    if (!isLoading && logicalRange && candles.length >= 6) {
-      const extremes = findVisibleSwingExtremes(candles, logicalRange.from, logicalRange.to);
-      if (extremes.high) {
-        const hx = chart.timeScale().timeToCoordinate(extremes.high.time as UTCTimestamp);
-        const hy = series.priceToCoordinate(extremes.high.price);
-        if (typeof hx === 'number' && typeof hy === 'number' && hx >= 56 && hx <= plotRightLimit - 34) {
-          const minYForTopLeftHud = hx < 220 ? 84 : 22;
-          const clampedY = Math.max(minYForTopLeftHud, Math.min(height - 70, hy - 14));
-          if (!doesPointOverlapBoxes(hx, clampedY, 32, 12, collisionBoxes, 4)) {
-            showSwingHigh = true;
-            if (swingHighBoxRef.current) {
-              swingHighBoxRef.current.style.display = '';
-              swingHighBoxRef.current.style.transform = `translate3d(${Math.round(hx)}px, ${Math.round(clampedY)}px, 0) translate(-50%, -50%)`;
-            }
-            if (swingHighTextRef.current) {
-              swingHighTextRef.current.textContent = formatAssetPrice(
-                extremes.high.price,
-                selectedSymbol
+      if (!isLoading && logicalRange && candles.length >= 6) {
+        const extremes = findVisibleSwingExtremes(candles, logicalRange.from, logicalRange.to);
+        if (extremes.high) {
+          const hx = chart.timeScale().timeToCoordinate(extremes.high.time as UTCTimestamp);
+          const hy = series.priceToCoordinate(extremes.high.price);
+          if (
+            typeof hx === 'number' &&
+            typeof hy === 'number' &&
+            hx >= 56 &&
+            hx <= plotRightLimitLocal - 34
+          ) {
+            const minYForTopLeftHud = hx < 220 ? 84 : 22;
+            const clampedY = Math.max(
+              minYForTopLeftHud,
+              Math.min(snapshot.paneHeight - 44, hy - 14)
+            );
+            if (!doesPointOverlapBoxes(hx, clampedY, 32, 12, collisionBoxes, 4)) {
+              showSwingHigh = true;
+              applyDomBox(
+                swingHighBoxRef.current,
+                true,
+                `translate3d(${Math.round(hx)}px, ${Math.round(clampedY)}px, 0) translate(-50%, -50%)`
               );
+              const text = formatAssetPrice(extremes.high.price, selectedSymbol);
+              if (swingHighTextRef.current && swingHighTextRef.current.textContent !== text) {
+                swingHighTextRef.current.textContent = text;
+              }
+            }
+          }
+        }
+
+        if (extremes.low) {
+          const lx = chart.timeScale().timeToCoordinate(extremes.low.time as UTCTimestamp);
+          const ly = series.priceToCoordinate(extremes.low.price);
+          if (
+            typeof lx === 'number' &&
+            typeof ly === 'number' &&
+            lx >= (isCompact ? 56 : 135) &&
+            lx <= plotRightLimitLocal - 34
+          ) {
+            const maxYForBottom = isCompact
+              ? snapshot.paneHeight - 24
+              : lx < 250
+                ? snapshot.paneHeight - 104
+                : snapshot.paneHeight - 24;
+            const clampedY = Math.max(40, Math.min(maxYForBottom, ly + 14));
+            if (!doesPointOverlapBoxes(lx, clampedY, 32, 12, collisionBoxes, 4)) {
+              showSwingLow = true;
+              applyDomBox(
+                swingLowBoxRef.current,
+                true,
+                `translate3d(${Math.round(lx)}px, ${Math.round(clampedY)}px, 0) translate(-50%, -50%)`
+              );
+              const text = formatAssetPrice(extremes.low.price, selectedSymbol);
+              if (swingLowTextRef.current && swingLowTextRef.current.textContent !== text) {
+                swingLowTextRef.current.textContent = text;
+              }
             }
           }
         }
       }
 
-      if (extremes.low) {
-        const lx = chart.timeScale().timeToCoordinate(extremes.low.time as UTCTimestamp);
-        const ly = series.priceToCoordinate(extremes.low.price);
-        if (
-          typeof lx === 'number' &&
-          typeof ly === 'number' &&
-          lx >= (isCompact ? 56 : 135) &&
-          lx <= plotRightLimit - 34
-        ) {
-          const maxYForBottom = isCompact ? height - 30 : lx < 250 ? height - 126 : height - 34;
-          const clampedY = Math.max(40, Math.min(maxYForBottom, ly + 14));
-          if (!doesPointOverlapBoxes(lx, clampedY, 32, 12, collisionBoxes, 4)) {
-            showSwingLow = true;
-            if (swingLowBoxRef.current) {
-              swingLowBoxRef.current.style.display = '';
-              swingLowBoxRef.current.style.transform = `translate3d(${Math.round(lx)}px, ${Math.round(clampedY)}px, 0) translate(-50%, -50%)`;
-            }
-            if (swingLowTextRef.current) {
-              swingLowTextRef.current.textContent = formatAssetPrice(
-                extremes.low.price,
-                selectedSymbol
-              );
-            }
-          }
-        }
+      if (!showSwingHigh) {
+        applyDomBox(swingHighBoxRef.current, false);
       }
-    }
+      if (!showSwingLow) {
+        applyDomBox(swingLowBoxRef.current, false);
+      }
+    },
+    [isLoading, selectedSymbol]
+  );
 
-    if (swingHighBoxRef.current && !showSwingHigh) {
-      swingHighBoxRef.current.style.display = 'none';
-    }
-    if (swingLowBoxRef.current && !showSwingLow) {
-      swingLowBoxRef.current.style.display = 'none';
-    }
-  }, [activeTradesForSymbol, intervalSeconds, isLoading, livePrice, selectedSymbol]);
-
-  syncOverlayFnRef.current = syncOverlayImperatively;
+  syncHtmlHudFnRef.current = syncHtmlHudFromFrame;
 
   useEffect(() => {
-    syncOverlayImperatively();
-  }, [syncOverlayImperatively, latestBar, seriesVersion]);
+    entriesPrimitiveRef.current?.updateProps(
+      {
+        trades: activeTradesForSymbol,
+        candles: candlesRef.current,
+        intervalSeconds,
+        isLoading,
+        isLightTheme,
+        onFrameSync: (snapshot) => syncHtmlHudFnRef.current(snapshot),
+      },
+      true
+    );
+  }, [activeTradesForSymbol, intervalSeconds, isLightTheme, isLoading, seriesVersion]);
 
   const clockZoneLabel = formatUtcOffsetTag(timezoneOffsetMinutes);
   const displayBar = hoveredBar ?? latestBar;
+  const livePrice = latestBar?.close ?? quotes[selectedSymbol]?.price ?? 0;
 
   const plotRightLimit = Math.max(80, geometryRef.current.width - 70);
   const plotBottomLimit = Math.max(80, geometryRef.current.height - 26);
@@ -2451,7 +2239,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     { id: 'heiken_ashi', label: 'Heiken Ashi' },
   ];
 
-  const isLightTheme = themeTemplate === 'light';
   const chartSectionBg =
     themeTemplate === 'light'
       ? 'bg-[#f8fafc]'
@@ -3349,18 +3136,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           />
         )}
 
-        {/* On-Chart Visual Overlay: Swing Extremes + Dashed Current Candle Time Guide + Drawings + Entry View */}
+        {/* On-Chart Visual Overlay: Swing Extremes + Candle Countdown + Drawings (Active Entries drawn directly on Canvas Primitive) */}
         <div
           aria-hidden="true"
+          data-active-entry-count={activeTradesForSymbol.length}
           className="pointer-events-none absolute inset-0 z-[3] overflow-hidden"
         >
-          {/* SVG Layer for chart drawings, entry horizontal lines & dashed candle vertical line */}
+          {/* SVG Layer for chart drawings */}
           <svg
             ref={overlaySvgRef}
             data-testid="chart-overlay-svg"
-            width={geometryRef.current.width || 1}
-            height={geometryRef.current.height || 1}
-            className="absolute inset-0"
+            className="absolute inset-0 w-full h-full"
           >
             {/* Committed user drawings */}
             {drawings.map((drawing) => {
@@ -3393,87 +3179,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 previewDrawingSpec.color,
                 { isPreview: true }
               )}
-
-            {/* Vertical dashed guide through live candle column */}
-            <line
-              ref={candleGuideLineRef}
-              style={{ display: 'none' }}
-              x1={0}
-              x2={0}
-              y1={0}
-              y2={0}
-              stroke={isLightTheme ? 'rgba(100, 116, 139, 0.42)' : 'rgba(226, 232, 240, 0.36)'}
-              strokeWidth={1.15}
-              strokeDasharray="3 3"
-            />
-
-            {/* Vertical dashed line at End of trade when active trade exists */}
-            <line
-              ref={endGuideLineRef}
-              style={{ display: 'none' }}
-              x1={0}
-              x2={0}
-              y1={0}
-              y2={0}
-              stroke={isLightTheme ? 'rgba(100, 116, 139, 0.32)' : 'rgba(148, 163, 184, 0.25)'}
-              strokeWidth={1}
-              strokeDasharray="3 3"
-            />
-
-            {/* Entry View lines: Pill Chain -> Entry Dot -> Target Expiration Dot */}
-            {activeTradesForSymbol.map((trade) => {
-              const strokeColor = trade.direction === 'UP' ? '#00c853' : '#ff4757';
-              const refs = getOrCreateTradeRefs(trade.id);
-              return (
-                <g key={`svg-${trade.id}`}>
-                  <line
-                    ref={(el) => {
-                      if (el && !el.dataset.overlayInit) {
-                        el.dataset.overlayInit = '1';
-                        el.style.display = 'none';
-                      }
-                      refs.preLine = el;
-                    }}
-                    x1={0}
-                    x2={0}
-                    y1={0}
-                    y2={0}
-                    stroke={strokeColor}
-                    strokeWidth={1.25}
-                  />
-                  <line
-                    ref={(el) => {
-                      if (el && !el.dataset.overlayInit) {
-                        el.dataset.overlayInit = '1';
-                        el.style.display = 'none';
-                      }
-                      refs.vLine = el;
-                    }}
-                    x1={0}
-                    x2={0}
-                    y1={0}
-                    y2={0}
-                    stroke={strokeColor}
-                    strokeWidth={1.25}
-                  />
-                  <line
-                    ref={(el) => {
-                      if (el && !el.dataset.overlayInit) {
-                        el.dataset.overlayInit = '1';
-                        el.style.display = 'none';
-                      }
-                      refs.mainLine = el;
-                    }}
-                    x1={0}
-                    x2={0}
-                    y1={0}
-                    y2={0}
-                    stroke={strokeColor}
-                    strokeWidth={1.35}
-                  />
-                </g>
-              );
-            })}
           </svg>
 
           {/* Subtle Visible Swing Peak High & Trough Low Price Pills */}
@@ -3539,76 +3244,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             </span>
           </div>
 
-          {/* Quotex-style Horizontal Entry View Pills + Entry & Expiration Dots */}
-          {activeTradesForSymbol.map((trade) => {
-            const isUp = trade.direction === 'UP';
-            const pillColor = isUp ? '#00c853' : '#ff4757';
-            const pillLabel = formatEntryPillAmount(trade.amount);
-            const refs = getOrCreateTradeRefs(trade.id);
-            return (
-              <React.Fragment key={trade.id}>
-                <div
-                  ref={(el) => {
-                    if (el && !el.dataset.overlayInit) {
-                      el.dataset.overlayInit = '1';
-                      el.style.display = 'none';
-                    }
-                    refs.pill = el;
-                  }}
-                  data-testid={`chart-entry-marker-${trade.id}`}
-                  style={{
-                    left: 0,
-                    top: 0,
-                    backgroundColor: pillColor,
-                  }}
-                  className="absolute h-[22px] inline-flex items-center gap-1 rounded-full pl-1 pr-2 text-white shadow-md whitespace-nowrap will-change-transform"
-                >
-                  <span className="w-3.5 h-3.5 rounded-full bg-white/85 flex items-center justify-center shrink-0">
-                    {isUp ? (
-                      <ArrowUp className="w-2.5 h-2.5 stroke-[3] text-[#00c853]" aria-hidden="true" />
-                    ) : (
-                      <ArrowDown className="w-2.5 h-2.5 stroke-[3] text-[#ff4757]" aria-hidden="true" />
-                    )}
-                  </span>
-                  <span className="text-[11px] font-bold font-mono tabular-nums leading-none">
-                    {pillLabel}
-                  </span>
-                </div>
-
-                <div
-                  ref={(el) => {
-                    if (el && !el.dataset.overlayInit) {
-                      el.dataset.overlayInit = '1';
-                      el.style.display = 'none';
-                    }
-                    refs.dotStart = el;
-                  }}
-                  style={{
-                    left: 0,
-                    top: 0,
-                    borderColor: pillColor,
-                  }}
-                  className="absolute w-2 h-2 rounded-full bg-white border-[1.75px] shadow will-change-transform"
-                />
-
-                <div
-                  ref={(el) => {
-                    if (el && !el.dataset.overlayInit) {
-                      el.dataset.overlayInit = '1';
-                      el.style.display = 'none';
-                    }
-                    refs.dotEnd = el;
-                  }}
-                  style={{
-                    left: 0,
-                    top: 0,
-                    borderColor: pillColor,
-                  }}
-                  className="absolute w-2 h-2 rounded-full bg-white border-[1.75px] shadow will-change-transform"
-                />
-              </React.Fragment>
-            );
-          })}
+          {/* Semantic test hooks for canvas-rendered active entries */}
+          {activeTradesForSymbol.map((trade) => (
+            <span
+              key={trade.id}
+              data-testid={`chart-entry-marker-${trade.id}`}
+              data-entry-price={trade.entryPrice}
+              data-direction={trade.direction}
+              className="sr-only"
+            />
+          ))}
         </div>
 
         {isScrolledBack && !isLoading && (
