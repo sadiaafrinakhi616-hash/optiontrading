@@ -8,6 +8,7 @@ import {
   DEFAULT_PAYMENT_METHODS,
   OTC_SYMBOLS,
   USDT_NETWORK_CONFIG,
+  capTransactionsPreservingWalletHistory,
   getDepositedMethodIds,
   inferPaymentMethodCategory,
   isOtcSymbol,
@@ -21,6 +22,7 @@ import {
   isValidUsdtNetwork,
   isValidPromoCodeFormat,
   normalizePromoCode,
+  reconcileTransactionsWithWalletRequests,
   validateAdminNotificationInput,
   validateBonusCodeInput,
   type AdminBroadcastNotification,
@@ -565,6 +567,20 @@ export function readPaymentScannerFile(
   } catch {
     return null;
   }
+}
+
+export function getAdminPasscodeHash(): string | null {
+  return platformCache.adminPasscodeHash ?? null;
+}
+
+export function hydrateCloudAdminPasscodeHash(cloudHash: string | null | undefined): boolean {
+  if (typeof cloudHash !== 'string') return false;
+  const trimmed = cloudHash.trim();
+  if (trimmed.length < 10 || trimmed.length > 220) return false;
+  if (platformCache.adminPasscodeHash === trimmed) return false;
+  platformCache.adminPasscodeHash = trimmed;
+  savePlatformData();
+  return true;
 }
 
 export function getAdminPasscodeStatus(): {
@@ -1234,7 +1250,7 @@ export function reviewDepositRequest(params: {
       existingTx.balanceAfter = target.account.live.balance;
       existingTx.note = approvedNote;
     } else {
-      target.account.live.transactions = [
+      target.account.live.transactions = capTransactionsPreservingWalletHistory([
         {
           id: `tx-${crypto.randomUUID()}`,
           type: 'DEPOSIT' as const,
@@ -1249,7 +1265,7 @@ export function reviewDepositRequest(params: {
           requestId: req.id,
         },
         ...target.account.live.transactions,
-      ].slice(0, 200);
+      ]);
     }
   } else if (existingTx) {
     existingTx.status = 'REJECTED';
@@ -1311,7 +1327,7 @@ export function reviewWithdrawalRequest(params: {
         ? `Rejected (${req.reviewNote}) — funds refunded`
         : 'Withdrawal rejected — funds refunded to Live Balance';
     }
-    target.account.live.transactions = [
+    target.account.live.transactions = capTransactionsPreservingWalletHistory([
       {
         id: `tx-${crypto.randomUUID()}`,
         type: 'DEPOSIT' as const,
@@ -1325,7 +1341,7 @@ export function reviewWithdrawalRequest(params: {
         requestId: req.id,
       },
       ...target.account.live.transactions,
-    ].slice(0, 200);
+    ]);
   }
 
   touchUserLedger(target.account);
@@ -2022,7 +2038,7 @@ export function restoreOrMergeCloudWalletRequests(
       const bonusAmt =
         typeof dep.bonusAmount === 'number' && dep.bonusAmount > 0 ? dep.bonusAmount : 0;
       const totalAmt = Math.round((dep.amount + bonusAmt) * 100) / 100;
-      target.account.live.transactions = [
+      target.account.live.transactions = capTransactionsPreservingWalletHistory([
         {
           id: `tx-${crypto.randomUUID()}`,
           type: 'DEPOSIT' as const,
@@ -2040,7 +2056,7 @@ export function restoreOrMergeCloudWalletRequests(
           requestId: dep.id,
         },
         ...target.account.live.transactions,
-      ].slice(0, 200);
+      ]);
       hydratedTransactions += 1;
       if (target.isGuest) guestDirty = true;
       else usersDirty = true;
@@ -2224,6 +2240,26 @@ export function mergeCloudUserWalletRequestsIntoPlatform(
     platformCache.withdrawalRequests = platformCache.withdrawalRequests.slice(0, 500);
     savePlatformData();
   }
+
+  const userRequests = getRequestsForUser(user.id, user.email);
+  const reconciledTransactions = reconcileTransactionsWithWalletRequests(
+    user.account.live.transactions,
+    userRequests.deposits,
+    userRequests.withdrawals,
+    user.account.live.balance
+  );
+  const prevSig = user.account.live.transactions
+    .map((tx) => `${tx.id}:${tx.status}:${tx.note}`)
+    .join('|');
+  const nextSig = reconciledTransactions
+    .map((tx) => `${tx.id}:${tx.status}:${tx.note}`)
+    .join('|');
+  if (prevSig !== nextSig) {
+    user.account.live.transactions = reconciledTransactions;
+    saveUsersToDisk();
+    changed = true;
+  }
+
   return changed;
 }
 

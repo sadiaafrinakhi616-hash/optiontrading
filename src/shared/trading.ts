@@ -1732,4 +1732,338 @@ export function calculateDepositBonus(
   };
 }
 
+export function isFinancialWalletTransaction(
+  tx: Pick<WalletTransaction, 'type'> | null | undefined
+): boolean {
+  return Boolean(tx && (tx.type === 'DEPOSIT' || tx.type === 'WITHDRAWAL'));
+}
+
+export function capTransactionsPreservingWalletHistory(
+  transactions: readonly WalletTransaction[],
+  maxTradeEntries = 250,
+  maxFinancialEntries = 120
+): WalletTransaction[] {
+  if (!Array.isArray(transactions) || transactions.length === 0) return [];
+  const sorted = [...transactions].sort((a, b) => b.timestamp - a.timestamp);
+  const financial: WalletTransaction[] = [];
+  const trades: WalletTransaction[] = [];
+
+  for (const tx of sorted) {
+    if (isFinancialWalletTransaction(tx)) {
+      if (financial.length < maxFinancialEntries) {
+        financial.push(tx);
+      }
+    } else if (trades.length < maxTradeEntries) {
+      trades.push(tx);
+    }
+  }
+
+  return [...financial, ...trades].sort((a, b) => b.timestamp - a.timestamp);
+}
+
+export function mergeClosedTradesById(
+  primary: readonly ClosedTrade[],
+  secondary: readonly ClosedTrade[],
+  limit = 400
+): ClosedTrade[] {
+  const byId = new Map<string, ClosedTrade>();
+  for (const trade of secondary) {
+    if (trade && trade.id) {
+      byId.set(trade.id, trade);
+    }
+  }
+  for (const trade of primary) {
+    if (trade && trade.id) {
+      byId.set(trade.id, trade);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.settledAt - a.settledAt)
+    .slice(0, limit);
+}
+
+function getTxStatusRank(status: TransactionStatus): number {
+  return status === 'COMPLETED' || status === 'REJECTED' ? 2 : 1;
+}
+
+export function mergeWalletTransactionsById(
+  primary: readonly WalletTransaction[],
+  secondary: readonly WalletTransaction[],
+  maxTradeEntries = 250,
+  maxFinancialEntries = 120
+): WalletTransaction[] {
+  const byId = new Map<string, WalletTransaction>();
+  const ingest = (tx: WalletTransaction, preferIncoming: boolean) => {
+    if (!tx || !tx.id) return;
+    const existing = byId.get(tx.id);
+    if (!existing) {
+      byId.set(tx.id, tx);
+      return;
+    }
+    if (isFinancialWalletTransaction(tx) || isFinancialWalletTransaction(existing)) {
+      const existingRank = getTxStatusRank(existing.status);
+      const incomingRank = getTxStatusRank(tx.status);
+      if (incomingRank > existingRank) {
+        byId.set(tx.id, {
+          ...existing,
+          ...tx,
+          balanceAfter:
+            tx.balanceAfter > 0 || existing.balanceAfter <= 0
+              ? tx.balanceAfter
+              : existing.balanceAfter,
+          methodOrAsset: tx.methodOrAsset || existing.methodOrAsset,
+          txHash: tx.txHash || existing.txHash,
+          network: tx.network || existing.network,
+          requestId: tx.requestId || existing.requestId,
+        });
+        return;
+      }
+      if (incomingRank < existingRank) {
+        byId.set(tx.id, {
+          ...tx,
+          ...existing,
+          balanceAfter:
+            existing.balanceAfter > 0 || tx.balanceAfter <= 0
+              ? existing.balanceAfter
+              : tx.balanceAfter,
+          methodOrAsset: existing.methodOrAsset || tx.methodOrAsset,
+          txHash: existing.txHash || tx.txHash,
+          network: existing.network || tx.network,
+          requestId: existing.requestId || tx.requestId,
+        });
+        return;
+      }
+      const winner = preferIncoming ? tx : existing;
+      const loser = preferIncoming ? existing : tx;
+      byId.set(tx.id, {
+        ...loser,
+        ...winner,
+        balanceAfter:
+          winner.balanceAfter > 0 || loser.balanceAfter <= 0
+            ? winner.balanceAfter
+            : loser.balanceAfter,
+        methodOrAsset: winner.methodOrAsset || loser.methodOrAsset,
+        txHash: winner.txHash || loser.txHash,
+        network: winner.network || loser.network,
+        requestId: winner.requestId || loser.requestId,
+      });
+      return;
+    }
+
+    if (preferIncoming) {
+      byId.set(tx.id, tx);
+    }
+  };
+
+  for (const tx of secondary) ingest(tx, false);
+  for (const tx of primary) ingest(tx, true);
+
+  return capTransactionsPreservingWalletHistory(
+    Array.from(byId.values()),
+    maxTradeEntries,
+    maxFinancialEntries
+  );
+}
+
+function getRequestStatusRank(status: RequestStatus): number {
+  return status === 'APPROVED' || status === 'REJECTED' ? 2 : 1;
+}
+
+export function mergeWalletRequestsById<
+  T extends {
+    id: string;
+    status: RequestStatus;
+    createdAt: number;
+    reviewedAt?: number;
+    reviewNote?: string;
+  },
+>(primary: readonly T[], secondary: readonly T[], limit = 300): T[] {
+  const byId = new Map<string, T>();
+  const ingest = (req: T, preferIncoming: boolean) => {
+    if (!req || !req.id) return;
+    const existing = byId.get(req.id);
+    if (!existing) {
+      byId.set(req.id, req);
+      return;
+    }
+    const existingRank = getRequestStatusRank(existing.status);
+    const incomingRank = getRequestStatusRank(req.status);
+    if (incomingRank > existingRank) {
+      byId.set(req.id, req);
+      return;
+    }
+    if (incomingRank < existingRank) {
+      return;
+    }
+    if ((req.reviewedAt ?? 0) > (existing.reviewedAt ?? 0)) {
+      byId.set(req.id, req);
+      return;
+    }
+    if (preferIncoming && (req.reviewedAt ?? 0) === (existing.reviewedAt ?? 0)) {
+      byId.set(req.id, req);
+    }
+  };
+
+  for (const req of secondary) ingest(req, false);
+  for (const req of primary) ingest(req, true);
+
+  return Array.from(byId.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, limit);
+}
+
+export function reconcileTransactionsWithWalletRequests(
+  transactions: readonly WalletTransaction[],
+  deposits: readonly CryptoDepositRequest[],
+  withdrawals: readonly CryptoWithdrawalRequest[],
+  fallbackBalance = 0
+): WalletTransaction[] {
+  const depositById = new Map(deposits.map((d) => [d.id, d]));
+  const withdrawalById = new Map(withdrawals.map((w) => [w.id, w]));
+  const seenDepositIds = new Set<string>();
+  const seenWithdrawalIds = new Set<string>();
+
+  const reconciled = transactions.map((tx) => {
+    if (!tx.requestId) return tx;
+
+    const noteLower = (tx.note || '').toLowerCase();
+    const assetLower = (tx.methodOrAsset || '').toLowerCase();
+    const isRefundTx =
+      tx.type === 'DEPOSIT' &&
+      (noteLower.includes('refund') || assetLower.includes('refund'));
+
+    if (tx.type === 'DEPOSIT' && !isRefundTx) {
+      const dep = depositById.get(tx.requestId);
+      if (dep) {
+        seenDepositIds.add(dep.id);
+        const mappedStatus: TransactionStatus =
+          dep.status === 'APPROVED'
+            ? 'COMPLETED'
+            : dep.status === 'REJECTED'
+              ? 'REJECTED'
+              : 'PENDING';
+        const txRank = getTxStatusRank(tx.status);
+        const reqRank = getTxStatusRank(mappedStatus);
+        if (reqRank >= txRank && mappedStatus !== tx.status) {
+          const updatedNote =
+            dep.status === 'APPROVED'
+              ? `Approved ${dep.network} deposit${dep.txHash ? ` · TxID ${dep.txHash}` : ''}`
+              : dep.status === 'REJECTED'
+                ? `Rejected ${dep.network} deposit${dep.reviewNote ? ` (${dep.reviewNote})` : ''}`
+                : tx.note;
+          return {
+            ...tx,
+            status: mappedStatus,
+            note: updatedNote,
+            network: tx.network || dep.network,
+            txHash: tx.txHash || dep.txHash,
+          };
+        }
+        return {
+          ...tx,
+          network: tx.network || dep.network,
+          txHash: tx.txHash || dep.txHash,
+        };
+      }
+    }
+
+    if (tx.type === 'WITHDRAWAL') {
+      const wd = withdrawalById.get(tx.requestId);
+      if (wd) {
+        seenWithdrawalIds.add(wd.id);
+        const mappedStatus: TransactionStatus =
+          wd.status === 'APPROVED'
+            ? 'COMPLETED'
+            : wd.status === 'REJECTED'
+              ? 'REJECTED'
+              : 'PENDING';
+        const txRank = getTxStatusRank(tx.status);
+        const reqRank = getTxStatusRank(mappedStatus);
+        if (reqRank >= txRank && mappedStatus !== tx.status) {
+          const updatedNote =
+            wd.status === 'APPROVED'
+              ? `Approved ${wd.network} withdrawal to ${wd.destinationAddress}`
+              : wd.status === 'REJECTED'
+                ? `Rejected ${wd.network} withdrawal${wd.reviewNote ? ` (${wd.reviewNote})` : ''} — funds refunded`
+                : tx.note;
+          return {
+            ...tx,
+            status: mappedStatus,
+            note: updatedNote,
+            network: tx.network || wd.network,
+          };
+        }
+        return {
+          ...tx,
+          network: tx.network || wd.network,
+        };
+      }
+    }
+
+    return tx;
+  });
+
+  const additions: WalletTransaction[] = [];
+  for (const dep of deposits) {
+    if (seenDepositIds.has(dep.id)) continue;
+    const creditAmount =
+      dep.bonusAmount && dep.bonusAmount > 0
+        ? Math.round((dep.amount + dep.bonusAmount) * 100) / 100
+        : dep.amount;
+    const mappedStatus: TransactionStatus =
+      dep.status === 'APPROVED'
+        ? 'COMPLETED'
+        : dep.status === 'REJECTED'
+          ? 'REJECTED'
+          : 'PENDING';
+    additions.push({
+      id: `tx_${dep.id}`,
+      type: 'DEPOSIT',
+      amount: creditAmount,
+      balanceAfter: fallbackBalance,
+      methodOrAsset: `Live Deposit (${dep.network})`,
+      status: mappedStatus,
+      timestamp: dep.reviewedAt ?? dep.createdAt,
+      note:
+        dep.status === 'APPROVED'
+          ? `Approved ${dep.network} deposit${dep.txHash ? ` · TxID ${dep.txHash}` : ''}`
+          : dep.status === 'REJECTED'
+            ? `Rejected ${dep.network} deposit${dep.reviewNote ? ` (${dep.reviewNote})` : ''}`
+            : `Pending verification${dep.txHash ? ` · TxID ${dep.txHash}` : ''}`,
+      txHash: dep.txHash,
+      network: dep.network,
+      requestId: dep.id,
+    });
+  }
+
+  for (const wd of withdrawals) {
+    if (seenWithdrawalIds.has(wd.id)) continue;
+    const mappedStatus: TransactionStatus =
+      wd.status === 'APPROVED'
+        ? 'COMPLETED'
+        : wd.status === 'REJECTED'
+          ? 'REJECTED'
+          : 'PENDING';
+    additions.push({
+      id: `tx_${wd.id}`,
+      type: 'WITHDRAWAL',
+      amount: -Math.abs(wd.amount),
+      balanceAfter: fallbackBalance,
+      methodOrAsset: `Live Withdrawal (${wd.network})`,
+      status: mappedStatus,
+      timestamp: wd.reviewedAt ?? wd.createdAt,
+      note:
+        wd.status === 'APPROVED'
+          ? `Approved ${wd.network} withdrawal to ${wd.destinationAddress}`
+          : wd.status === 'REJECTED'
+            ? `Rejected ${wd.network} withdrawal${wd.reviewNote ? ` (${wd.reviewNote})` : ''} — funds refunded`
+            : `Pending approval · ${wd.destinationAddress}`,
+      network: wd.network,
+      requestId: wd.id,
+    });
+  }
+
+  return capTransactionsPreservingWalletHistory([...reconciled, ...additions], 250, 120);
+}
+
 

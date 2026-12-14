@@ -80,6 +80,10 @@ import {
   isOtcSymbol,
   isValidAssetSymbol,
   isValidExpiration,
+  mergeClosedTradesById,
+  mergeWalletRequestsById,
+  mergeWalletTransactionsById,
+  reconcileTransactionsWithWalletRequests,
   validateTradeOrder,
   type AccountMode,
   type AccountState,
@@ -287,6 +291,10 @@ export default function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
 
   const [user, setUser] = useState<UserProfile | null>(null);
+  const currentUserRef = useRef<UserProfile | null>(null);
+  currentUserRef.current = user;
+  const accountStateOwnerRef = useRef<string | null>(null);
+  const walletRequestsOwnerRef = useRef<string | null>(null);
   const isOwnerAdmin = isOwnerAdminEmail(user?.email);
   const [authChecked, setAuthChecked] = useState(false);
   const [demoAccessGranted, setDemoAccessGranted] = useState<boolean>(() => {
@@ -616,18 +624,8 @@ export default function App() {
   );
 
   const mergeLiveClosedTradesList = useCallback(
-    (prev: readonly ClosedTrade[], incoming: readonly ClosedTrade[]): ClosedTrade[] => {
-      const byId = new Map<string, ClosedTrade>();
-      for (const tr of prev) {
-        if (tr?.id) byId.set(tr.id, tr);
-      }
-      for (const tr of incoming) {
-        if (tr?.id) byId.set(tr.id, tr);
-      }
-      return Array.from(byId.values())
-        .sort((a, b) => b.settledAt - a.settledAt)
-        .slice(0, 200);
-    },
+    (prev: readonly ClosedTrade[], incoming: readonly ClosedTrade[]): ClosedTrade[] =>
+      mergeClosedTradesById(incoming, prev, 400),
     []
   );
 
@@ -644,54 +642,79 @@ export default function App() {
       if (Array.isArray(data.paymentMethods) && data.paymentMethods.length > 0) {
         setPaymentMethods(data.paymentMethods);
       }
+      const currentUser = currentUserRef.current;
+      const ownerKey = currentUser?.id ?? 'guest';
+      const sameOwner = accountStateOwnerRef.current === ownerKey;
       const incomingLedgerAt =
         typeof data.ledgerUpdatedAt === 'number' && Number.isFinite(data.ledgerUpdatedAt)
           ? data.ledgerUpdatedAt
           : 0;
       if (
+        sameOwner &&
         hasHydratedUserAccountRef.current &&
         ledgerUpdatedAtRef.current > 0 &&
         (incomingLedgerAt === 0 || incomingLedgerAt < ledgerUpdatedAtRef.current)
       ) {
         return;
       }
+      accountStateOwnerRef.current = ownerKey;
       if (incomingLedgerAt > ledgerUpdatedAtRef.current) {
         ledgerUpdatedAtRef.current = incomingLedgerAt;
       }
 
-      const normalizedClosed = [...data.closedTrades]
-        .sort((a, b) => b.settledAt - a.settledAt)
-        .slice(0, 200);
-
-      if (data.accountMode === 'LIVE') {
-        latestLiveClosedTradesRef.current = mergeLiveClosedTradesList(
-          latestLiveClosedTradesRef.current,
-          normalizedClosed
-        );
+      if (!sameOwner) {
+        latestLiveClosedTradesRef.current =
+          data.accountMode === 'LIVE' ? mergeClosedTradesById(data.closedTrades, [], 400) : [];
       }
 
-      const currentUser = user;
-      const liveForLeaderboard =
-        data.accountMode === 'LIVE' ? normalizedClosed : latestLiveClosedTradesRef.current;
-      const nextLeaderboard =
-        currentUser && (data.accountMode === 'LIVE' || liveForLeaderboard.length > 0)
-          ? reconcileCurrentUserLeaderboardEntries({
-              entries: data.leaderboard,
-              userId: currentUser.id,
-              traderName: currentUser.fullName,
-              country: currentUser.country,
-              liveClosedTrades: liveForLeaderboard,
-              nowMs: data.serverTime ?? Date.now(),
-            })
-          : data.leaderboard;
+      setAccount((prev) => {
+        const allowMerge = sameOwner && prev.accountMode === data.accountMode;
+        const nextClosed = mergeClosedTradesById(
+          data.closedTrades,
+          allowMerge ? prev.closedTrades : [],
+          400
+        );
+        const nextTransactions =
+          data.accountMode === 'LIVE'
+            ? mergeWalletTransactionsById(
+                data.transactions,
+                allowMerge ? prev.transactions : [],
+                250,
+                120
+              )
+            : data.transactions;
 
-      setAccount({
-        ...data,
-        closedTrades: normalizedClosed,
-        leaderboard: nextLeaderboard,
+        if (data.accountMode === 'LIVE') {
+          latestLiveClosedTradesRef.current = mergeClosedTradesById(
+            nextClosed,
+            sameOwner ? latestLiveClosedTradesRef.current : [],
+            400
+          );
+        }
+
+        const liveForLeaderboard =
+          data.accountMode === 'LIVE' ? nextClosed : latestLiveClosedTradesRef.current;
+        const nextLeaderboard =
+          currentUser && (data.accountMode === 'LIVE' || liveForLeaderboard.length > 0)
+            ? reconcileCurrentUserLeaderboardEntries({
+                entries: data.leaderboard,
+                userId: currentUser.id,
+                traderName: currentUser.fullName,
+                country: currentUser.country,
+                liveClosedTrades: liveForLeaderboard,
+                nowMs: data.serverTime ?? Date.now(),
+              })
+            : data.leaderboard;
+
+        return {
+          ...data,
+          closedTrades: nextClosed,
+          transactions: nextTransactions,
+          leaderboard: nextLeaderboard,
+        };
       });
     },
-    [applySettingsWithTimestamp, mergeLiveClosedTradesList, user]
+    [applySettingsWithTimestamp]
   );
 
   const hydratePublicFirestoreFallback = useCallback(async () => {
@@ -727,8 +750,21 @@ export default function App() {
         withdrawals?: CryptoWithdrawalRequest[];
       }>(res, 'Failed to load wallet requests.');
       if (!parsed.ok || !parsed.data) return;
-      if (Array.isArray(parsed.data.deposits)) setRecentDeposits(parsed.data.deposits);
-      if (Array.isArray(parsed.data.withdrawals)) setRecentWithdrawals(parsed.data.withdrawals);
+      const ownerKey = currentUserRef.current?.id ?? 'guest';
+      const sameOwner = walletRequestsOwnerRef.current === ownerKey;
+      walletRequestsOwnerRef.current = ownerKey;
+      if (Array.isArray(parsed.data.deposits)) {
+        const incomingDeps = parsed.data.deposits;
+        setRecentDeposits((prev) =>
+          mergeWalletRequestsById(incomingDeps, sameOwner ? prev : [], 250)
+        );
+      }
+      if (Array.isArray(parsed.data.withdrawals)) {
+        const incomingWds = parsed.data.withdrawals;
+        setRecentWithdrawals((prev) =>
+          mergeWalletRequestsById(incomingWds, sameOwner ? prev : [], 250)
+        );
+      }
     } catch {
       // Ignore transient wallet request fetch errors
     }
@@ -791,6 +827,7 @@ export default function App() {
             }
             if (authData.authenticated && authData.user) {
               hasHydratedUserAccountRef.current = true;
+              currentUserRef.current = authData.user;
               setUser(authData.user);
               applyAccountState(authData.state);
             } else {
@@ -816,6 +853,7 @@ export default function App() {
                   if (googleParsed.ok && googleParsed.data?.user && googleParsed.data.token) {
                     authTokenRef.current = googleParsed.data.token;
                     hasHydratedUserAccountRef.current = true;
+                    currentUserRef.current = googleParsed.data.user;
                     setUser(googleParsed.data.user);
                     if (googleParsed.data.state) {
                       applyAccountState(googleParsed.data.state);
@@ -830,6 +868,7 @@ export default function App() {
               }
 
               if (!restoredViaGoogle) {
+                currentUserRef.current = authData.user;
                 setUser(authData.user);
                 const stateRes = await apiFetch('/api/state');
                 const stateParsed = await parseApiResponse<AccountState>(
@@ -862,6 +901,11 @@ export default function App() {
                 kycStatus: 'UNVERIFIED',
                 kycSubmission: null,
               };
+              const sameFallbackOwner = accountStateOwnerRef.current === fallbackProfile.id;
+              accountStateOwnerRef.current = fallbackProfile.id;
+              const sameWalletOwner = walletRequestsOwnerRef.current === fallbackProfile.id;
+              walletRequestsOwnerRef.current = fallbackProfile.id;
+              currentUserRef.current = fallbackProfile;
               setUser(fallbackProfile);
               let cloudReadSucceeded = false;
               const [cloudUserAccount, cloudSubs] = await Promise.all([
@@ -879,7 +923,7 @@ export default function App() {
               ]);
               if (cloudSubs?.liveClosedTrades) {
                 latestLiveClosedTradesRef.current = mergeLiveClosedTradesList(
-                  latestLiveClosedTradesRef.current,
+                  sameFallbackOwner ? latestLiveClosedTradesRef.current : [],
                   cloudSubs.liveClosedTrades
                 );
               }
@@ -894,20 +938,32 @@ export default function App() {
                 const pendingLive = decodePendingTradesJson(cloudUserAccount.pendingLiveTradesJson);
                 const pendingDemo = decodePendingTradesJson(cloudUserAccount.pendingDemoTradesJson);
                 setAccount((prev) => {
+                  const allowMerge =
+                    sameFallbackOwner && prev.accountMode === cloudUserAccount.activeMode;
                   const nextClosed =
                     cloudUserAccount.activeMode === 'LIVE'
-                      ? mergeLiveClosedTradesList(
-                          prev.accountMode === 'LIVE' ? prev.closedTrades : [],
-                          cloudSubs?.liveClosedTrades ?? []
+                      ? mergeClosedTradesById(
+                          cloudSubs?.liveClosedTrades ?? [],
+                          allowMerge ? prev.closedTrades : [],
+                          400
                         )
-                      : (cloudSubs?.demoClosedTrades ?? prev.closedTrades);
+                      : mergeClosedTradesById(
+                          cloudSubs?.demoClosedTrades ?? [],
+                          allowMerge ? prev.closedTrades : [],
+                          400
+                        );
                   const closedIds = new Set(nextClosed.map((t) => t.id));
                   const nextActive = (
                     cloudUserAccount.activeMode === 'LIVE' ? pendingLive : pendingDemo
                   ).filter((t) => !closedIds.has(t.id));
                   const nextTransactions =
                     cloudUserAccount.activeMode === 'LIVE'
-                      ? (cloudSubs?.transactions ?? prev.transactions)
+                      ? mergeWalletTransactionsById(
+                          cloudSubs?.transactions ?? [],
+                          allowMerge ? prev.transactions : [],
+                          250,
+                          120
+                        )
                       : prev.transactions;
                   return {
                     ...prev,
@@ -926,8 +982,20 @@ export default function App() {
                 });
               }
               if (cloudSubs) {
-                if (cloudSubs.deposits.length > 0) setRecentDeposits(cloudSubs.deposits);
-                if (cloudSubs.withdrawals.length > 0) setRecentWithdrawals(cloudSubs.withdrawals);
+                if (cloudSubs.deposits.length > 0) {
+                  setRecentDeposits((prev) =>
+                    mergeWalletRequestsById(cloudSubs.deposits, sameWalletOwner ? prev : [], 250)
+                  );
+                }
+                if (cloudSubs.withdrawals.length > 0) {
+                  setRecentWithdrawals((prev) =>
+                    mergeWalletRequestsById(
+                      cloudSubs.withdrawals,
+                      sameWalletOwner ? prev : [],
+                      250
+                    )
+                  );
+                }
               }
               if (cloudReadSucceeded) {
                 hasHydratedUserAccountRef.current = true;
@@ -1125,7 +1193,7 @@ export default function App() {
         ? account.transactions.map((t) => `${t.id}:${t.status}`).join('|')
         : '';
     const closedTradesSig = `${account.accountMode}:${account.closedTrades
-      .slice(0, 200)
+      .slice(0, 400)
       .map((t) => t.id)
       .join('|')}`;
     const todayLiveClosed =
@@ -1428,7 +1496,7 @@ export default function App() {
           : prev.liveBalance;
       const nextClosedList = [...newlyClosed, ...prev.closedTrades]
         .sort((a, b) => b.settledAt - a.settledAt)
-        .slice(0, 200);
+        .slice(0, 400);
       if (prev.accountMode === 'LIVE') {
         latestLiveClosedTradesRef.current = mergeLiveClosedTradesList(
           latestLiveClosedTradesRef.current,
@@ -1605,6 +1673,7 @@ export default function App() {
       ensuredCloudAccountUidRef.current = null;
       latestLiveClosedTradesRef.current = [];
       hasHydratedUserAccountRef.current = true;
+      currentUserRef.current = json.user;
       setUser(json.user);
       saveAccountIfRemembered(json.user, rememberMe);
       if (json.state) applyAccountState(json.state);
@@ -1653,6 +1722,7 @@ export default function App() {
     ensuredCloudAccountUidRef.current = null;
     latestLiveClosedTradesRef.current = [];
     hasHydratedUserAccountRef.current = true;
+    currentUserRef.current = json.user;
     setUser(json.user);
     saveAccountIfRemembered(json.user, pendingLoginRememberMeRef.current);
     if (json.state) applyAccountState(json.state);
@@ -1727,6 +1797,7 @@ export default function App() {
     ensuredCloudAccountUidRef.current = null;
     latestLiveClosedTradesRef.current = [];
     hasHydratedUserAccountRef.current = true;
+    currentUserRef.current = json.user;
     setUser(json.user);
     saveAccountIfRemembered(json.user, params.rememberMe);
     saveStoredReferralAttribution(null);
@@ -1792,6 +1863,11 @@ export default function App() {
         kycStatus: 'UNVERIFIED',
         kycSubmission: null,
       };
+      const sameFallbackOwner = accountStateOwnerRef.current === fallbackProfile.id;
+      accountStateOwnerRef.current = fallbackProfile.id;
+      const sameWalletOwner = walletRequestsOwnerRef.current === fallbackProfile.id;
+      walletRequestsOwnerRef.current = fallbackProfile.id;
+      currentUserRef.current = fallbackProfile;
       setUser(fallbackProfile);
       saveAccountIfRemembered(fallbackProfile, rememberMe);
       let cloudReadSucceeded = false;
@@ -1810,7 +1886,7 @@ export default function App() {
       ]);
       if (cloudSubs?.liveClosedTrades) {
         latestLiveClosedTradesRef.current = mergeLiveClosedTradesList(
-          latestLiveClosedTradesRef.current,
+          sameFallbackOwner ? latestLiveClosedTradesRef.current : [],
           cloudSubs.liveClosedTrades
         );
       }
@@ -1825,20 +1901,32 @@ export default function App() {
         const pendingLive = decodePendingTradesJson(cloudUserAccount.pendingLiveTradesJson);
         const pendingDemo = decodePendingTradesJson(cloudUserAccount.pendingDemoTradesJson);
         setAccount((prev) => {
+          const allowMerge =
+            sameFallbackOwner && prev.accountMode === cloudUserAccount.activeMode;
           const nextClosed =
             cloudUserAccount.activeMode === 'LIVE'
-              ? mergeLiveClosedTradesList(
-                  prev.accountMode === 'LIVE' ? prev.closedTrades : [],
-                  cloudSubs?.liveClosedTrades ?? []
+              ? mergeClosedTradesById(
+                  cloudSubs?.liveClosedTrades ?? [],
+                  allowMerge ? prev.closedTrades : [],
+                  400
                 )
-              : (cloudSubs?.demoClosedTrades ?? prev.closedTrades);
+              : mergeClosedTradesById(
+                  cloudSubs?.demoClosedTrades ?? [],
+                  allowMerge ? prev.closedTrades : [],
+                  400
+                );
           const closedIds = new Set(nextClosed.map((t) => t.id));
           const nextActive = (
             cloudUserAccount.activeMode === 'LIVE' ? pendingLive : pendingDemo
           ).filter((t) => !closedIds.has(t.id));
           const nextTransactions =
             cloudUserAccount.activeMode === 'LIVE'
-              ? (cloudSubs?.transactions ?? prev.transactions)
+              ? mergeWalletTransactionsById(
+                  cloudSubs?.transactions ?? [],
+                  allowMerge ? prev.transactions : [],
+                  250,
+                  120
+                )
               : prev.transactions;
           return {
             ...prev,
@@ -1857,8 +1945,16 @@ export default function App() {
         });
       }
       if (cloudSubs) {
-        if (cloudSubs.deposits.length > 0) setRecentDeposits(cloudSubs.deposits);
-        if (cloudSubs.withdrawals.length > 0) setRecentWithdrawals(cloudSubs.withdrawals);
+        if (cloudSubs.deposits.length > 0) {
+          setRecentDeposits((prev) =>
+            mergeWalletRequestsById(cloudSubs.deposits, sameWalletOwner ? prev : [], 250)
+          );
+        }
+        if (cloudSubs.withdrawals.length > 0) {
+          setRecentWithdrawals((prev) =>
+            mergeWalletRequestsById(cloudSubs.withdrawals, sameWalletOwner ? prev : [], 250)
+          );
+        }
       }
       if (cloudReadSucceeded) {
         hasHydratedUserAccountRef.current = true;
@@ -1875,6 +1971,7 @@ export default function App() {
     }
     authTokenRef.current = json.token;
     hasHydratedUserAccountRef.current = true;
+    currentUserRef.current = json.user;
     setUser(json.user);
     saveAccountIfRemembered(json.user, rememberMe);
     saveStoredReferralAttribution(null);
@@ -1887,6 +1984,9 @@ export default function App() {
 
   const handleLogout = async () => {
     hasHydratedUserAccountRef.current = false;
+    accountStateOwnerRef.current = null;
+    walletRequestsOwnerRef.current = null;
+    currentUserRef.current = null;
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
     ensuredCloudAccountUidRef.current = null;
@@ -1901,6 +2001,8 @@ export default function App() {
     };
     firebaseIdTokenRef.current = null;
     firebaseUidRef.current = null;
+    setRecentDeposits([]);
+    setRecentWithdrawals([]);
     try {
       const res = await apiFetch('/api/auth/logout', { method: 'POST' });
       const parsed = await parseApiResponse<{ state?: AccountState }>(res, 'Logout failed.');
@@ -2123,7 +2225,7 @@ export default function App() {
       throw new Error(parsed.error ?? 'Deposit submission failed.');
     }
     if (parsed.data.state) applyAccountState(parsed.data.state);
-    setRecentDeposits((prev) => [parsed.data!.request!, ...prev]);
+    setRecentDeposits((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
     return parsed.data.request;
   };
 
@@ -2190,7 +2292,7 @@ export default function App() {
       throw new Error(parsed.error ?? 'Withdrawal request failed.');
     }
     if (parsed.data.state) applyAccountState(parsed.data.state);
-    setRecentWithdrawals((prev) => [parsed.data!.request!, ...prev]);
+    setRecentWithdrawals((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
     return parsed.data.request;
   };
 
@@ -2581,7 +2683,18 @@ export default function App() {
           )}
 
           {activeTab === 'transactions' && (
-            <TransactionsView transactions={account.transactions} />
+            <TransactionsView
+              transactions={
+                account.accountMode === 'LIVE'
+                  ? reconcileTransactionsWithWalletRequests(
+                      account.transactions,
+                      recentDeposits,
+                      recentWithdrawals,
+                      account.liveBalance
+                    )
+                  : account.transactions
+              }
+            />
           )}
 
           {activeTab === 'auth' && (

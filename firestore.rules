@@ -1908,9 +1908,69 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function isValidAdminSecurityConfig(data) {
+      return data.keys().hasAll([
+          'passcodeHash',
+          'isAdminSecurity',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'passcodeHash',
+          'isAdminSecurity',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.passcodeHash is string
+        && data.passcodeHash.size() >= 10
+        && data.passcodeHash.size() <= 220
+        && data.isAdminSecurity == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /admins/{uid} {
       allow get: if isVerifiedUser() && isValidId(uid) && request.auth.uid == uid && isAdmin();
       allow list, create, update, delete: if false;
+    }
+
+    match /adminSecurity/{configId} {
+      allow get: if isVerifiedUser()
+        && isValidId(configId)
+        && configId == 'config'
+        && (resource == null || resource.data.isAdminSecurity == true)
+        && isAdmin();
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(configId)
+        && configId == 'config'
+        && isValidAdminSecurityConfig(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(configId)
+        && configId == 'config'
+        && isValidAdminSecurityConfig(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'passcodeHash',
+          'isAdminSecurity',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && isAdmin();
+
+      allow delete: if false;
     }
 
     match /test/{testId} {

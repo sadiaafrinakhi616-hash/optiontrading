@@ -1331,6 +1331,46 @@
         }
       },
       "required": ["ok"]
+    },
+    "AdminSecurityConfig": {
+      "title": "Admin Passcode Security Configuration",
+      "description": "Salted scrypt hash of the administrator passcode stored so /admin unlock state persists across serverless cold starts.",
+      "type": "object",
+      "properties": {
+        "passcodeHash": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 220,
+          "description": "Salted scrypt digest of the claimed admin passcode."
+        },
+        "isAdminSecurity": {
+          "type": "boolean",
+          "description": "Marks strict admin-only security config record."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase UID of the verified owner admin who claimed or updated the passcode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when claimed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "passcodeHash",
+        "isAdminSecurity",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1405,6 +1445,10 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Admin UID allowlist checked by isAdmin() rule helper."
+    },
+    "/adminSecurity/{configId}": {
+      "schema": { "$ref": "#/entities/AdminSecurityConfig" },
+      "description": "Strict admin-only security config (/adminSecurity/config) holding salted scrypt passcode hash."
     },
     "/test/{testId}": {
       "schema": { "$ref": "#/entities/ConnectionTest" },

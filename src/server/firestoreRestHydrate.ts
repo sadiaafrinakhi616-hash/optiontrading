@@ -20,9 +20,16 @@ import {
   cloudWalletRequestDocToItem,
   encodePendingTradesJson,
   getUtcDayKey,
+  sanitizeAdminUserBackupForCloud,
   sanitizeLeaderboardDailyForCloud,
   sanitizeUserAccountForCloud,
   sanitizeUserClosedTradeForCloud,
+  sanitizeUserDepositForCloud,
+  sanitizeUserTransactionForCloud,
+  sanitizeUserWithdrawalForCloud,
+  sanitizeWalletRequestBackupForCloud,
+  type AdminUserBackupInput,
+  type AdminWalletRequestBackupInput,
   type CloudRestoredLeaderboardDailyEntry,
   type CloudRestoredUserAccount,
   type CloudRestoredWalletRequest,
@@ -73,7 +80,7 @@ export interface CloudKycLookupResult {
   verifiedAt?: number;
 }
 
-const REQUEST_TIMEOUT_MS = 3200;
+const REQUEST_TIMEOUT_MS = 5000;
 
 function readFirebaseClientConfig(): FirebaseClientConfig | null {
   try {
@@ -628,6 +635,50 @@ async function fetchPaginatedSubcollectionDocsWithIdTokenRest(
   return { status: firstStatus, docs };
 }
 
+async function fetchLatestSubcollectionDocsWithIdTokenRest(
+  userPath: string,
+  collectionId: string,
+  orderField: string,
+  limitCount: number,
+  apiKey: string,
+  headers: Record<string, string>,
+  fallbackMaxPages = 6
+): Promise<{ status: number; docs: FirestoreRestDocument[] }> {
+  const runQueryUrl = `${userPath}:runQuery?key=${encodeURIComponent(apiKey)}`;
+  const res = await postJsonWithTimeout(
+    runQueryUrl,
+    {
+      structuredQuery: {
+        from: [{ collectionId }],
+        orderBy: [{ field: { fieldPath: orderField }, direction: 'DESCENDING' }],
+        limit: limitCount,
+      },
+    },
+    headers
+  );
+
+  if (res && res.status === 200 && Array.isArray(res.json)) {
+    const docs: FirestoreRestDocument[] = [];
+    for (const row of res.json as Array<{ document?: FirestoreRestDocument }>) {
+      if (row?.document?.fields) {
+        docs.push(row.document);
+      }
+    }
+    return { status: 200, docs };
+  }
+
+  if (res && (res.status === 401 || res.status === 403)) {
+    return { status: res.status, docs: [] };
+  }
+
+  return fetchPaginatedSubcollectionDocsWithIdTokenRest(
+    `${userPath}/${collectionId}`,
+    apiKey,
+    headers,
+    fallbackMaxPages
+  );
+}
+
 export async function fetchCloudUserSubcollectionsWithIdTokenRest(
   firebaseUid: string,
   idToken: string,
@@ -643,10 +694,42 @@ export async function fetchCloudUserSubcollectionsWithIdTokenRest(
   const userPath = `${base}/userAccounts/${encodeURIComponent(cleanUid)}`;
 
   const [depRes, wdRes, txRes, tradeRes] = await Promise.all([
-    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/deposits`, cfg.apiKey, headers, 3),
-    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/withdrawals`, cfg.apiKey, headers, 3),
-    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/transactions`, cfg.apiKey, headers, 6),
-    fetchPaginatedSubcollectionDocsWithIdTokenRest(`${userPath}/closedTrades`, cfg.apiKey, headers, 6),
+    fetchLatestSubcollectionDocsWithIdTokenRest(
+      userPath,
+      'deposits',
+      'requestCreatedAt',
+      300,
+      cfg.apiKey,
+      headers,
+      3
+    ),
+    fetchLatestSubcollectionDocsWithIdTokenRest(
+      userPath,
+      'withdrawals',
+      'requestCreatedAt',
+      300,
+      cfg.apiKey,
+      headers,
+      3
+    ),
+    fetchLatestSubcollectionDocsWithIdTokenRest(
+      userPath,
+      'transactions',
+      'txCreatedAt',
+      400,
+      cfg.apiKey,
+      headers,
+      6
+    ),
+    fetchLatestSubcollectionDocsWithIdTokenRest(
+      userPath,
+      'closedTrades',
+      'settledAt',
+      400,
+      cfg.apiKey,
+      headers,
+      6
+    ),
   ]);
 
   if (
@@ -807,12 +890,12 @@ async function fetchDocStatusWithIdTokenRest(
   };
 }
 
-async function commitWritesWithIdTokenRest(
+async function commitWritesDetailedWithIdTokenRest(
   cfg: FirebaseClientConfig,
   writes: unknown[],
   idToken: string
-): Promise<boolean> {
-  if (writes.length === 0) return true;
+): Promise<{ ok: boolean; status: number }> {
+  if (writes.length === 0) return { ok: true, status: 200 };
   const base = buildDocBaseUrl(cfg);
   const url = `${base}:commit?key=${encodeURIComponent(cfg.apiKey)}`;
   const res = await postJsonWithTimeout(
@@ -820,7 +903,19 @@ async function commitWritesWithIdTokenRest(
     { writes },
     { Authorization: `Bearer ${idToken}` }
   );
-  return Boolean(res && res.status === 200);
+  return {
+    ok: Boolean(res && res.status === 200),
+    status: res?.status ?? 0,
+  };
+}
+
+async function commitWritesWithIdTokenRest(
+  cfg: FirebaseClientConfig,
+  writes: unknown[],
+  idToken: string
+): Promise<boolean> {
+  const result = await commitWritesDetailedWithIdTokenRest(cfg, writes, idToken);
+  return result.ok;
 }
 
 export async function syncUserTradeStateWithIdTokenRest(params: {
@@ -871,6 +966,7 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
     if (!existingParent) return false;
 
     let parentReady = existingParent.exists;
+    let allCriticalWritesSucceeded = true;
     if (!existingParent.exists) {
       parentReady = await commitWritesWithIdTokenRest(
         cfg,
@@ -889,6 +985,7 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
         ],
         cleanToken
       );
+      if (!parentReady) allCriticalWritesSucceeded = false;
     } else {
       const existingLedgerAt =
         typeof existingParent.raw?.ledgerUpdatedAt === 'number' &&
@@ -907,7 +1004,7 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
           isUserAccount: true,
           updatedByUid: cleanUid,
         };
-        await commitWritesWithIdTokenRest(
+        const updatedParent = await commitWritesWithIdTokenRest(
           cfg,
           [
             {
@@ -934,6 +1031,7 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
           ],
           cleanToken
         );
+        if (!updatedParent) allCriticalWritesSucceeded = false;
       }
     }
 
@@ -945,33 +1043,38 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
     ];
 
     if (tradesToWrite.length > 0) {
-      await Promise.all(
+      const tradeWriteResults = await Promise.all(
         tradesToWrite.map(async ({ accountType, trade }) => {
           const payload = sanitizeUserClosedTradeForCloud(trade, accountType, cleanUid, cleanUid);
-          if (!payload) return;
+          if (!payload) return true;
           const docName = buildResourceDocName(
             cfg,
             `userAccounts/${cleanUid}/closedTrades/${payload.id}`
           );
-          await commitWritesWithIdTokenRest(
-            cfg,
-            [
-              {
-                update: {
-                  name: docName,
-                  fields: encodeFirestoreFields(payload as unknown as Record<string, unknown>),
-                },
-                updateTransforms: [
-                  { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-                ],
-                currentDocument: { exists: false },
+          const writes = [
+            {
+              update: {
+                name: docName,
+                fields: encodeFirestoreFields(payload as unknown as Record<string, unknown>),
               },
-            ],
-            cleanToken
-          );
+              updateTransforms: [
+                { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+              ],
+              currentDocument: { exists: false },
+            },
+          ];
+          const firstTry = await commitWritesDetailedWithIdTokenRest(cfg, writes, cleanToken);
+          if (firstTry.ok || firstTry.status === 409) return true;
+          if (firstTry.status === 401 || firstTry.status === 403) return false;
+          await new Promise<void>((resolve) => setTimeout(resolve, 120));
+          const secondTry = await commitWritesDetailedWithIdTokenRest(cfg, writes, cleanToken);
+          return secondTry.ok || secondTry.status === 409;
         })
       );
+      if (tradeWriteResults.some((ok) => !ok)) {
+        allCriticalWritesSucceeded = false;
+      }
     }
 
     const allLive = params.allLiveClosedTrades ?? [];
@@ -1071,7 +1174,751 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
       }
     }
 
-    return true;
+    return allCriticalWritesSucceeded;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchAdminSecurityWithIdTokenRest(
+  idToken: string
+): Promise<{ passcodeHash: string } | null> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    const cleanToken = idToken.trim();
+    if (!cfg || !cleanToken) return null;
+    const base = buildDocBaseUrl(cfg);
+    const url = `${base}/adminSecurity/config?key=${encodeURIComponent(cfg.apiKey)}`;
+    const res = await fetchJsonWithTimeout(url, { Authorization: `Bearer ${cleanToken}` });
+    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+      return null;
+    }
+    const docItem = res.json as FirestoreRestDocument;
+    if (!docItem.fields) return null;
+    const decoded = decodeFirestoreFields(docItem.fields);
+    if (decoded.isAdminSecurity !== true || typeof decoded.passcodeHash !== 'string') {
+      return null;
+    }
+    const hash = decoded.passcodeHash.trim();
+    return hash.length >= 10 ? { passcodeHash: hash } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAdminSecurityWithMetadataRest(): Promise<{
+  passcodeHash: string;
+} | null> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    if (!cfg) return null;
+    const accessToken = await getGcpMetadataAccessToken();
+    if (!accessToken) return null;
+    const base = buildDocBaseUrl(cfg);
+    const url = `${base}/adminSecurity/config`;
+    const res = await fetchJsonWithTimeout(url, { Authorization: `Bearer ${accessToken}` });
+    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+      return null;
+    }
+    const docItem = res.json as FirestoreRestDocument;
+    if (!docItem.fields) return null;
+    const decoded = decodeFirestoreFields(docItem.fields);
+    if (decoded.isAdminSecurity !== true || typeof decoded.passcodeHash !== 'string') {
+      return null;
+    }
+    const hash = decoded.passcodeHash.trim();
+    return hash.length >= 10 ? { passcodeHash: hash } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAdminSecurityWithIdTokenRest(
+  idToken: string,
+  passcodeHash: string,
+  actorUid: string
+): Promise<'saved' | 'already_exists' | 'failed'> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    const cleanToken = idToken.trim();
+    const cleanUid = actorUid.trim();
+    const cleanHash = passcodeHash.trim();
+    if (!cfg || !cleanToken || !cleanUid || cleanHash.length < 10 || cleanHash.length > 220) {
+      return 'failed';
+    }
+    const docName = buildResourceDocName(cfg, 'adminSecurity/config');
+    const result = await commitWritesDetailedWithIdTokenRest(
+      cfg,
+      [
+        {
+          update: {
+            name: docName,
+            fields: encodeFirestoreFields({
+              passcodeHash: cleanHash,
+              isAdminSecurity: true,
+              updatedByUid: cleanUid,
+            }),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        },
+      ],
+      cleanToken
+    );
+    if (result.ok) return 'saved';
+    if (result.status === 409) return 'already_exists';
+    return 'failed';
+  } catch {
+    return 'failed';
+  }
+}
+
+async function ensureUserAccountParentForWalletRest(params: {
+  cfg: FirebaseClientConfig;
+  cleanUid: string;
+  cleanToken: string;
+  email: string;
+  fullName: string;
+  demoBalance: number;
+  liveBalance: number;
+  activeMode: AccountMode;
+  ledgerUpdatedAt: number;
+  depositedMethodIds?: string[];
+}): Promise<boolean> {
+  const { cfg, cleanUid, cleanToken } = params;
+  const accountPayload = sanitizeUserAccountForCloud(
+    {
+      uid: cleanUid,
+      email: params.email,
+      fullName: params.fullName,
+      demoBalance: params.demoBalance,
+      liveBalance: params.liveBalance,
+      activeMode: params.activeMode,
+      ledgerUpdatedAt: params.ledgerUpdatedAt,
+      depositedMethodIds: params.depositedMethodIds,
+    },
+    cleanUid
+  );
+  if (!accountPayload) return false;
+
+  const accountRelPath = `userAccounts/${encodeURIComponent(cleanUid)}`;
+  const accountDocName = buildResourceDocName(cfg, `userAccounts/${cleanUid}`);
+  const existingParent = await fetchDocStatusWithIdTokenRest(cfg, accountRelPath, cleanToken);
+  if (!existingParent) return false;
+
+  if (!existingParent.exists) {
+    return commitWritesWithIdTokenRest(
+      cfg,
+      [
+        {
+          update: {
+            name: accountDocName,
+            fields: encodeFirestoreFields(accountPayload as unknown as Record<string, unknown>),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        },
+      ],
+      cleanToken
+    );
+  }
+
+  const updateFields: Record<string, unknown> = {
+    liveBalance: accountPayload.liveBalance,
+    ledgerUpdatedAt: Math.max(
+      typeof existingParent.raw?.ledgerUpdatedAt === 'number'
+        ? existingParent.raw.ledgerUpdatedAt
+        : 0,
+      accountPayload.ledgerUpdatedAt
+    ),
+    isUserAccount: true,
+    updatedByUid: cleanUid,
+  };
+  const fieldPaths = ['liveBalance', 'ledgerUpdatedAt', 'isUserAccount', 'updatedByUid'];
+  if (accountPayload.depositedMethodIds && accountPayload.depositedMethodIds.length > 0) {
+    const prevMethods = Array.isArray(existingParent.raw?.depositedMethodIds)
+      ? existingParent.raw.depositedMethodIds.filter((m): m is string => typeof m === 'string')
+      : [];
+    updateFields.depositedMethodIds = Array.from(
+      new Set([...prevMethods, ...accountPayload.depositedMethodIds])
+    ).slice(0, 20);
+    fieldPaths.push('depositedMethodIds');
+  }
+
+  return commitWritesWithIdTokenRest(
+    cfg,
+    [
+      {
+        update: {
+          name: accountDocName,
+          fields: encodeFirestoreFields(updateFields),
+        },
+        updateMask: { fieldPaths },
+        updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+        currentDocument: { exists: true },
+      },
+    ],
+    cleanToken
+  );
+}
+
+export async function syncUserWalletMutationWithIdTokenRest(params: {
+  firebaseUid: string;
+  idToken: string;
+  email: string;
+  fullName: string;
+  demoBalance: number;
+  liveBalance: number;
+  activeMode: AccountMode;
+  ledgerUpdatedAt: number;
+  depositedMethodIds?: string[];
+  depositRequest?: CryptoDepositRequest;
+  withdrawalRequest?: CryptoWithdrawalRequest;
+  transaction?: WalletTransaction;
+}): Promise<boolean> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    const cleanUid = params.firebaseUid.trim();
+    const cleanToken = params.idToken.trim();
+    if (!cfg || !cleanUid || !cleanToken) return false;
+
+    const parentOk = await ensureUserAccountParentForWalletRest({
+      cfg,
+      cleanUid,
+      cleanToken,
+      email: params.email,
+      fullName: params.fullName,
+      demoBalance: params.demoBalance,
+      liveBalance: params.liveBalance,
+      activeMode: params.activeMode,
+      ledgerUpdatedAt: params.ledgerUpdatedAt,
+      depositedMethodIds: params.depositedMethodIds,
+    });
+    if (!parentOk) return false;
+
+    const writes: unknown[] = [];
+    if (params.depositRequest) {
+      const depPayload = sanitizeUserDepositForCloud(params.depositRequest, cleanUid, cleanUid);
+      if (depPayload) {
+        writes.push({
+          update: {
+            name: buildResourceDocName(cfg, `userAccounts/${cleanUid}/deposits/${depPayload.id}`),
+            fields: encodeFirestoreFields(depPayload as unknown as Record<string, unknown>),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        });
+      }
+    }
+
+    if (params.withdrawalRequest) {
+      const wdPayload = sanitizeUserWithdrawalForCloud(
+        params.withdrawalRequest,
+        cleanUid,
+        cleanUid
+      );
+      if (wdPayload) {
+        writes.push({
+          update: {
+            name: buildResourceDocName(cfg, `userAccounts/${cleanUid}/withdrawals/${wdPayload.id}`),
+            fields: encodeFirestoreFields(wdPayload as unknown as Record<string, unknown>),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        });
+      }
+    }
+
+    if (params.transaction) {
+      const txPayload = sanitizeUserTransactionForCloud(params.transaction, cleanUid, cleanUid);
+      if (txPayload) {
+        writes.push({
+          update: {
+            name: buildResourceDocName(
+              cfg,
+              `userAccounts/${cleanUid}/transactions/${txPayload.id}`
+            ),
+            fields: encodeFirestoreFields(txPayload as unknown as Record<string, unknown>),
+          },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+          currentDocument: { exists: false },
+        });
+      }
+    }
+
+    if (writes.length === 0) return true;
+    const res = await commitWritesDetailedWithIdTokenRest(cfg, writes, cleanToken);
+    if (res.ok || res.status === 409) return true;
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    const retry = await commitWritesDetailedWithIdTokenRest(cfg, writes, cleanToken);
+    return retry.ok || retry.status === 409;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveTargetFirebaseUidByEmailRest(
+  cfg: FirebaseClientConfig,
+  idToken: string,
+  targetEmail: string
+): Promise<CloudRestoredUserAccount | null> {
+  const canonical = canonicalizeEmail(targetEmail);
+  if (!canonical) return null;
+  const base = buildDocBaseUrl(cfg);
+  const res = await postJsonWithTimeout(
+    `${base}:runQuery?key=${encodeURIComponent(cfg.apiKey)}`,
+    {
+      structuredQuery: {
+        from: [{ collectionId: 'userAccounts' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'email' },
+            op: 'EQUAL',
+            value: { stringValue: canonical },
+          },
+        },
+        limit: 5,
+      },
+    },
+    { Authorization: `Bearer ${idToken}` }
+  );
+  if (!res || res.status !== 200 || !Array.isArray(res.json)) return null;
+  for (const row of res.json as Array<{ document?: FirestoreRestDocument }>) {
+    if (!row?.document?.fields) continue;
+    const decoded = decodeFirestoreFields(row.document.fields);
+    if (decoded.isUserAccount !== true) continue;
+    const parsed = cloudUserAccountDocToItem(decoded);
+    if (parsed && canonicalizeEmail(parsed.email) === canonical) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+export async function syncAdminWalletReviewWithIdTokenRest(params: {
+  adminIdToken: string;
+  adminUid: string;
+  targetFirebaseUid?: string;
+  targetEmail: string;
+  liveBalance: number;
+  ledgerUpdatedAt: number;
+  depositedMethodIds?: string[];
+  exportTrader?: AdminUserBackupInput | null;
+  exportWalletRequest: AdminWalletRequestBackupInput;
+  depositRequest?: CryptoDepositRequest;
+  withdrawalRequest?: CryptoWithdrawalRequest;
+  fallbackTransaction?: WalletTransaction;
+}): Promise<boolean> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    const cleanToken = params.adminIdToken.trim();
+    const adminUid = params.adminUid.trim();
+    if (!cfg || !cleanToken || !adminUid) return false;
+
+    // 1. Update adminWalletRequests/{id}
+    const reqPayload = sanitizeWalletRequestBackupForCloud(params.exportWalletRequest, adminUid);
+    let adminBackupOk = true;
+    if (reqPayload) {
+      const relPath = `adminWalletRequests/${encodeURIComponent(reqPayload.id)}`;
+      const docName = buildResourceDocName(cfg, `adminWalletRequests/${reqPayload.id}`);
+      const existing = await fetchDocStatusWithIdTokenRest(cfg, relPath, cleanToken);
+      if (existing) {
+        if (!existing.exists) {
+          adminBackupOk = await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(reqPayload as unknown as Record<string, unknown>),
+                },
+                updateTransforms: [
+                  { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+                currentDocument: { exists: false },
+              },
+            ],
+            cleanToken
+          );
+        } else {
+          const {
+            id: _id,
+            requestKind: _kind,
+            userId: _uid,
+            userEmail: _email,
+            requestCreatedAt: _rca,
+            ...updatable
+          } = reqPayload;
+          adminBackupOk = await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(updatable as Record<string, unknown>),
+                },
+                updateMask: { fieldPaths: Object.keys(updatable) },
+                updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                currentDocument: { exists: true },
+              },
+            ],
+            cleanToken
+          );
+        }
+      }
+    }
+
+    // 2. Update adminUsers/{traderId} if provided
+    if (params.exportTrader) {
+      const traderPayload = sanitizeAdminUserBackupForCloud(params.exportTrader, adminUid);
+      if (traderPayload) {
+        const relPath = `adminUsers/${encodeURIComponent(traderPayload.id)}`;
+        const docName = buildResourceDocName(cfg, `adminUsers/${traderPayload.id}`);
+        const existing = await fetchDocStatusWithIdTokenRest(cfg, relPath, cleanToken);
+        if (existing) {
+          if (!existing.exists) {
+            await commitWritesWithIdTokenRest(
+              cfg,
+              [
+                {
+                  update: {
+                    name: docName,
+                    fields: encodeFirestoreFields(
+                      traderPayload as unknown as Record<string, unknown>
+                    ),
+                  },
+                  updateTransforms: [
+                    { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                    { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                  ],
+                  currentDocument: { exists: false },
+                },
+              ],
+              cleanToken
+            );
+          } else {
+            const { id: _id, email: _email, ...updatable } = traderPayload;
+            await commitWritesWithIdTokenRest(
+              cfg,
+              [
+                {
+                  update: {
+                    name: docName,
+                    fields: encodeFirestoreFields(updatable as Record<string, unknown>),
+                  },
+                  updateMask: { fieldPaths: Object.keys(updatable) },
+                  updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                  currentDocument: { exists: true },
+                },
+              ],
+              cleanToken
+            );
+          }
+        }
+      }
+    }
+
+    // 3. Update target user's userAccounts/{targetUid}, subcollection deposit/withdrawal, and transaction
+    let resolvedAccount: CloudRestoredUserAccount | null = null;
+    if (params.targetFirebaseUid?.trim()) {
+      resolvedAccount = await fetchCloudUserAccountWithIdTokenRest(
+        params.targetFirebaseUid.trim(),
+        cleanToken
+      );
+    }
+    if (!resolvedAccount) {
+      resolvedAccount = await resolveTargetFirebaseUidByEmailRest(
+        cfg,
+        cleanToken,
+        params.targetEmail
+      );
+    }
+    if (!resolvedAccount) {
+      return adminBackupOk;
+    }
+
+    const targetUid = resolvedAccount.uid;
+    const parentFields: Record<string, unknown> = {
+      liveBalance: Math.max(0, Math.round(params.liveBalance * 100) / 100),
+      ledgerUpdatedAt: Math.max(
+        resolvedAccount.ledgerUpdatedAt,
+        Math.floor(params.ledgerUpdatedAt || Date.now())
+      ),
+      updatedByUid: adminUid,
+    };
+    const parentMask = ['liveBalance', 'ledgerUpdatedAt', 'updatedByUid'];
+    const mergedMethods = Array.from(
+      new Set([
+        ...(resolvedAccount.depositedMethodIds ?? []),
+        ...(params.depositedMethodIds ?? []),
+      ])
+    ).slice(0, 20);
+    if (mergedMethods.length > 0) {
+      parentFields.depositedMethodIds = mergedMethods;
+      parentMask.push('depositedMethodIds');
+    }
+
+    const parentUpdateOk = await commitWritesWithIdTokenRest(
+      cfg,
+      [
+        {
+          update: {
+            name: buildResourceDocName(cfg, `userAccounts/${targetUid}`),
+            fields: encodeFirestoreFields(parentFields),
+          },
+          updateMask: { fieldPaths: parentMask },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+          currentDocument: { exists: true },
+        },
+      ],
+      cleanToken
+    );
+
+    if (params.depositRequest) {
+      const depPayload = sanitizeUserDepositForCloud(params.depositRequest, targetUid, adminUid);
+      if (depPayload) {
+        const relPath = `userAccounts/${encodeURIComponent(targetUid)}/deposits/${encodeURIComponent(depPayload.id)}`;
+        const docName = buildResourceDocName(
+          cfg,
+          `userAccounts/${targetUid}/deposits/${depPayload.id}`
+        );
+        const existing = await fetchDocStatusWithIdTokenRest(cfg, relPath, cleanToken);
+        if (existing && !existing.exists) {
+          await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(depPayload as unknown as Record<string, unknown>),
+                },
+                updateTransforms: [
+                  { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+                currentDocument: { exists: false },
+              },
+            ],
+            cleanToken
+          );
+        } else if (existing?.exists) {
+          const updateFields: Record<string, unknown> = {
+            status: depPayload.status,
+            updatedByUid: adminUid,
+          };
+          const mask = ['status', 'updatedByUid'];
+          if (depPayload.reviewedAt !== undefined) {
+            updateFields.reviewedAt = depPayload.reviewedAt;
+            mask.push('reviewedAt');
+          }
+          if (depPayload.reviewNote !== undefined) {
+            updateFields.reviewNote = depPayload.reviewNote;
+            mask.push('reviewNote');
+          }
+          await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(updateFields),
+                },
+                updateMask: { fieldPaths: mask },
+                updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                currentDocument: { exists: true },
+              },
+            ],
+            cleanToken
+          );
+        }
+      }
+    }
+
+    if (params.withdrawalRequest) {
+      const wdPayload = sanitizeUserWithdrawalForCloud(
+        params.withdrawalRequest,
+        targetUid,
+        adminUid
+      );
+      if (wdPayload) {
+        const relPath = `userAccounts/${encodeURIComponent(targetUid)}/withdrawals/${encodeURIComponent(wdPayload.id)}`;
+        const docName = buildResourceDocName(
+          cfg,
+          `userAccounts/${targetUid}/withdrawals/${wdPayload.id}`
+        );
+        const existing = await fetchDocStatusWithIdTokenRest(cfg, relPath, cleanToken);
+        if (existing && !existing.exists) {
+          await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(wdPayload as unknown as Record<string, unknown>),
+                },
+                updateTransforms: [
+                  { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                  { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                ],
+                currentDocument: { exists: false },
+              },
+            ],
+            cleanToken
+          );
+        } else if (existing?.exists) {
+          const updateFields: Record<string, unknown> = {
+            status: wdPayload.status,
+            updatedByUid: adminUid,
+          };
+          const mask = ['status', 'updatedByUid'];
+          if (wdPayload.reviewedAt !== undefined) {
+            updateFields.reviewedAt = wdPayload.reviewedAt;
+            mask.push('reviewedAt');
+          }
+          if (wdPayload.reviewNote !== undefined) {
+            updateFields.reviewNote = wdPayload.reviewNote;
+            mask.push('reviewNote');
+          }
+          await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: docName,
+                  fields: encodeFirestoreFields(updateFields),
+                },
+                updateMask: { fieldPaths: mask },
+                updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                currentDocument: { exists: true },
+              },
+            ],
+            cleanToken
+          );
+        }
+      }
+    }
+
+    // 4. Update matching transaction doc(s) or create missing review/refund transaction
+    const reviewedReqId = params.depositRequest?.id ?? params.withdrawalRequest?.id;
+    const base = buildDocBaseUrl(cfg);
+    if (reviewedReqId) {
+      const userPath = `${base}/userAccounts/${encodeURIComponent(targetUid)}`;
+      const txQueryRes = await postJsonWithTimeout(
+        `${userPath}:runQuery?key=${encodeURIComponent(cfg.apiKey)}`,
+        {
+          structuredQuery: {
+            from: [{ collectionId: 'transactions' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'relatedRequestId' },
+                op: 'EQUAL',
+                value: { stringValue: reviewedReqId },
+              },
+            },
+            limit: 10,
+          },
+        },
+        { Authorization: `Bearer ${cleanToken}` }
+      );
+
+      let matchedPrimaryTx = false;
+      if (txQueryRes && txQueryRes.status === 200 && Array.isArray(txQueryRes.json)) {
+        const expectedTxType = params.depositRequest ? 'DEPOSIT' : 'WITHDRAWAL';
+        const targetStatus: 'COMPLETED' | 'REJECTED' | 'PENDING' =
+          (params.depositRequest?.status ?? params.withdrawalRequest?.status) === 'APPROVED'
+            ? 'COMPLETED'
+            : (params.depositRequest?.status ?? params.withdrawalRequest?.status) === 'REJECTED'
+              ? 'REJECTED'
+              : 'PENDING';
+        for (const row of txQueryRes.json as Array<{ document?: FirestoreRestDocument }>) {
+          if (!row?.document?.fields) continue;
+          const decoded = decodeFirestoreFields(row.document.fields);
+          if (decoded.txType !== expectedTxType || typeof decoded.id !== 'string') continue;
+          matchedPrimaryTx = true;
+          const txDocName = buildResourceDocName(
+            cfg,
+            `userAccounts/${targetUid}/transactions/${decoded.id}`
+          );
+          const note =
+            params.fallbackTransaction?.note ||
+            (typeof decoded.note === 'string' ? decoded.note : expectedTxType);
+          await commitWritesWithIdTokenRest(
+            cfg,
+            [
+              {
+                update: {
+                  name: txDocName,
+                  fields: encodeFirestoreFields({
+                    status: targetStatus,
+                    note: note.slice(0, 240),
+                    updatedByUid: adminUid,
+                  }),
+                },
+                updateMask: { fieldPaths: ['status', 'note', 'updatedByUid'] },
+                updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+                currentDocument: { exists: true },
+              },
+            ],
+            cleanToken
+          );
+        }
+      }
+
+      if (params.fallbackTransaction) {
+        const shouldWriteFallback =
+          !matchedPrimaryTx ||
+          (params.withdrawalRequest?.status === 'REJECTED' &&
+            params.fallbackTransaction.type === 'DEPOSIT');
+        if (shouldWriteFallback) {
+          const txPayload = sanitizeUserTransactionForCloud(
+            params.fallbackTransaction,
+            targetUid,
+            adminUid
+          );
+          if (txPayload) {
+            const txDocName = buildResourceDocName(
+              cfg,
+              `userAccounts/${targetUid}/transactions/${txPayload.id}`
+            );
+            await commitWritesWithIdTokenRest(
+              cfg,
+              [
+                {
+                  update: {
+                    name: txDocName,
+                    fields: encodeFirestoreFields(txPayload as unknown as Record<string, unknown>),
+                  },
+                  updateTransforms: [
+                    { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+                    { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+                  ],
+                  currentDocument: { exists: false },
+                },
+              ],
+              cleanToken
+            );
+          }
+        }
+      }
+    }
+
+    return adminBackupOk && parentUpdateOk;
   } catch {
     return false;
   }

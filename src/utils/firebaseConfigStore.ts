@@ -1420,9 +1420,9 @@ export async function loadUserSubcollectionsFromCloud(
   const basePath = `userAccounts/${targetUid}`;
   try {
     const [depSnap, wdSnap, txSnap, tradeSnap] = await Promise.all([
-      getDocs(query(collection(db, basePath, 'deposits'), orderBy('requestCreatedAt', 'desc'), limit(200))),
-      getDocs(query(collection(db, basePath, 'withdrawals'), orderBy('requestCreatedAt', 'desc'), limit(200))),
-      getDocs(query(collection(db, basePath, 'transactions'), orderBy('txCreatedAt', 'desc'), limit(200))),
+      getDocs(query(collection(db, basePath, 'deposits'), orderBy('requestCreatedAt', 'desc'), limit(250))),
+      getDocs(query(collection(db, basePath, 'withdrawals'), orderBy('requestCreatedAt', 'desc'), limit(250))),
+      getDocs(query(collection(db, basePath, 'transactions'), orderBy('txCreatedAt', 'desc'), limit(300))),
       getDocs(query(collection(db, basePath, 'closedTrades'), orderBy('settledAt', 'desc'), limit(400))),
     ]);
 
@@ -1490,7 +1490,7 @@ export async function syncUserDepositsBatchToCloud(
   const existing = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(200))
+      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(250))
     );
     for (const d of snap.docs) {
       existing.set(d.id, d.data() as Record<string, unknown>);
@@ -1503,7 +1503,7 @@ export async function syncUserDepositsBatchToCloud(
   const batch = writeBatch(db);
   let syncedCount = 0;
 
-  for (const dep of deposits.slice(0, 120)) {
+  for (const dep of deposits.slice(0, 200)) {
     const payload = sanitizeUserDepositForCloud(dep, uid, currentUser.uid);
     if (!payload) continue;
     const prev = existing.get(payload.id);
@@ -1564,7 +1564,7 @@ export async function syncUserWithdrawalsBatchToCloud(
   const existing = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(200))
+      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(250))
     );
     for (const d of snap.docs) {
       existing.set(d.id, d.data() as Record<string, unknown>);
@@ -1577,7 +1577,7 @@ export async function syncUserWithdrawalsBatchToCloud(
   const batch = writeBatch(db);
   let syncedCount = 0;
 
-  for (const wd of withdrawals.slice(0, 120)) {
+  for (const wd of withdrawals.slice(0, 200)) {
     const payload = sanitizeUserWithdrawalForCloud(wd, uid, currentUser.uid);
     if (!payload) continue;
     const prev = existing.get(payload.id);
@@ -1621,9 +1621,9 @@ export async function syncUserTransactionsBatchToCloud(
     return { syncedCount: 0 };
   }
   const financialPayloads = transactions
-    .slice(0, 120)
     .map((tx) => sanitizeUserTransactionForCloud(tx, uid, currentUser.uid))
-    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    .filter((p): p is NonNullable<typeof p> => Boolean(p))
+    .slice(0, 120);
   if (financialPayloads.length === 0) return { syncedCount: 0 };
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
 
@@ -1631,7 +1631,7 @@ export async function syncUserTransactionsBatchToCloud(
   const existing = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
-      query(collection(db, colPath), orderBy('txCreatedAt', 'desc'), limit(200))
+      query(collection(db, colPath), orderBy('txCreatedAt', 'desc'), limit(300))
     );
     for (const d of snap.docs) {
       existing.set(d.id, d.data() as Record<string, unknown>);
@@ -1691,7 +1691,7 @@ export async function syncUserClosedTradesBatchToCloud(
     return { syncedCount: 0 };
   }
   const known = syncedClosedTradeCache.get(uid) ?? new Set<string>();
-  const newestFirst = [...closedTrades].sort((a, b) => b.settledAt - a.settledAt).slice(0, 200);
+  const newestFirst = [...closedTrades].sort((a, b) => b.settledAt - a.settledAt).slice(0, 400);
   const unseen = newestFirst.filter((t) => t.id && !known.has(t.id));
   if (unseen.length === 0) return { syncedCount: 0 };
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
@@ -1918,6 +1918,37 @@ export async function syncAdminWalletReviewToUserAccountCloud(params: {
         // Non-fatal
       }
     }
+    try {
+      const txCol = collection(db, `userAccounts/${target.uid}/transactions`);
+      const txSnap = await getDocs(
+        query(txCol, where('relatedRequestId', '==', params.depositRequest.id), limit(10))
+      );
+      const nextTxStatus =
+        params.depositRequest.status === 'APPROVED'
+          ? 'COMPLETED'
+          : params.depositRequest.status === 'REJECTED'
+          ? 'REJECTED'
+          : 'PENDING';
+      const nextTxNote =
+        params.depositRequest.status === 'APPROVED'
+          ? `Approved ${params.depositRequest.network} deposit · TxID ${params.depositRequest.txHash}`
+          : params.depositRequest.status === 'REJECTED'
+          ? params.depositRequest.reviewNote ||
+            `Deposit rejected · TxID ${params.depositRequest.txHash}`
+          : `Pending verification · TxID ${params.depositRequest.txHash}`;
+      for (const txDoc of txSnap.docs) {
+        const txData = txDoc.data() as Record<string, unknown>;
+        if (txData.txType !== 'DEPOSIT') continue;
+        await updateDoc(txDoc.ref, {
+          status: nextTxStatus,
+          note: nextTxNote.slice(0, 240),
+          updatedByUid: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
   }
 
   if (params.withdrawalRequest) {
@@ -1948,6 +1979,36 @@ export async function syncAdminWalletReviewToUserAccountCloud(params: {
       } catch {
         // Non-fatal
       }
+    }
+    try {
+      const txCol = collection(db, `userAccounts/${target.uid}/transactions`);
+      const txSnap = await getDocs(
+        query(txCol, where('relatedRequestId', '==', params.withdrawalRequest.id), limit(10))
+      );
+      const nextTxStatus =
+        params.withdrawalRequest.status === 'APPROVED'
+          ? 'COMPLETED'
+          : params.withdrawalRequest.status === 'REJECTED'
+          ? 'REJECTED'
+          : 'PENDING';
+      const nextTxNote =
+        params.withdrawalRequest.status === 'APPROVED'
+          ? `Approved ${params.withdrawalRequest.network} withdrawal · ${params.withdrawalRequest.destinationAddress}`
+          : params.withdrawalRequest.status === 'REJECTED'
+          ? params.withdrawalRequest.reviewNote || 'Withdrawal rejected & refunded'
+          : `Pending payout to ${params.withdrawalRequest.destinationAddress}`;
+      for (const txDoc of txSnap.docs) {
+        const txData = txDoc.data() as Record<string, unknown>;
+        if (txData.txType !== 'WITHDRAWAL') continue;
+        await updateDoc(txDoc.ref, {
+          status: nextTxStatus,
+          note: nextTxNote.slice(0, 240),
+          updatedByUid: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal
     }
   }
 }

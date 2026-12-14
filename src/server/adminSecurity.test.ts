@@ -100,3 +100,52 @@ test('admin login rate limiter locks out on 5th wrong passcode for 15 minutes an
 
   resetAllAdminLoginRateLimits();
 });
+
+test('hydrateCloudAdminPasscodeHash restores configured admin passcode on cold serverless instance', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-admin-hash-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-admin-hash-b-'));
+  const prevDir = process.env.OT_DATA_DIR;
+  const prevPass = process.env.ADMIN_PASSCODE;
+  delete process.env.ADMIN_PASSCODE;
+
+  try {
+    const platformStore = await import('./platformStore.ts');
+
+    // Instance A claims initial passcode
+    process.env.OT_DATA_DIR = dirA;
+    platformStore.reloadPlatformDataFromDisk();
+    assert.equal(platformStore.getAdminPasscodeStatus().configured, false);
+    assert.equal(platformStore.claimInitialAdminPasscode('CloudSecret#2026'), true);
+    const savedHash = platformStore.getAdminPasscodeHash();
+    assert.ok(savedHash && savedHash.length >= 16);
+
+    // Instance B boots with empty ephemeral disk -> initially unconfigured, then hydrated from cloud
+    process.env.OT_DATA_DIR = dirB;
+    platformStore.reloadPlatformDataFromDisk();
+    assert.equal(platformStore.getAdminPasscodeStatus().configured, false);
+
+    assert.equal(platformStore.hydrateCloudAdminPasscodeHash(savedHash), true);
+    assert.equal(platformStore.getAdminPasscodeStatus().configured, true);
+    assert.equal(platformStore.verifyAdminPasscode('CloudSecret#2026'), true);
+    assert.equal(platformStore.verifyAdminPasscode('WrongPasscode!'), false);
+    // Second claim must be blocked once hydrated
+    assert.equal(platformStore.claimInitialAdminPasscode('HijackPass#2026'), false);
+  } finally {
+    if (prevDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDir;
+    }
+    if (prevPass === undefined) {
+      delete process.env.ADMIN_PASSCODE;
+    } else {
+      process.env.ADMIN_PASSCODE = prevPass;
+    }
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+

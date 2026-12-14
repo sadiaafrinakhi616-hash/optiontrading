@@ -8,6 +8,7 @@ import {
   calculateDemoRefillAmount,
   calculateDepositBonus,
   calculatePayout,
+  capTransactionsPreservingWalletHistory,
   evaluateFloatingOutcome,
   getDepositedMethodIds,
   isForexMarketOpenUtc,
@@ -90,6 +91,8 @@ import {
   verifyWithdrawOtpChallenge,
 } from './emailService.ts';
 import {
+  fetchAdminSecurityWithIdTokenRest,
+  fetchAdminSecurityWithMetadataRest,
   fetchCloudAdminUsersWithMetadataRest,
   fetchCloudBonusCodesRest,
   fetchCloudDailyLeaderboardRest,
@@ -100,7 +103,10 @@ import {
   fetchCloudUserSubcollectionsWithIdTokenRest,
   fetchCloudWalletRequestsWithMetadataRest,
   lookupCloudKycRegistryRest,
+  saveAdminSecurityWithIdTokenRest,
+  syncAdminWalletReviewWithIdTokenRest,
   syncUserTradeStateWithIdTokenRest,
+  syncUserWalletMutationWithIdTokenRest,
   verifyFirebaseIdTokenRest,
 } from './firestoreRestHydrate.ts';
 import {
@@ -134,6 +140,7 @@ import {
   getAdminCloudExportTraderById,
   getAdminCloudExportTraders,
   getAdminCloudExportWalletRequests,
+  getAdminPasscodeHash,
   getAdminPasscodeStatus,
   getAdminRegisteredTraders,
   getAllAdminRequests,
@@ -148,6 +155,7 @@ import {
   getPublicNotifications,
   getRequestsForUser,
   getSettingsUpdatedAt,
+  hydrateCloudAdminPasscodeHash,
   isMarketEnabled,
   markCloudSynced,
   mergeCloudBonusCodes,
@@ -829,8 +837,11 @@ export async function createBrokerApp(
     }
 
     ledger.activeTrades = remainingActive;
-    ledger.closedTrades = [...newlyClosed.reverse(), ...ledger.closedTrades].slice(0, 200);
-    ledger.transactions = [...newTransactions.reverse(), ...ledger.transactions].slice(0, 200);
+    ledger.closedTrades = [...newlyClosed.reverse(), ...ledger.closedTrades].slice(0, 400);
+    ledger.transactions = capTransactionsPreservingWalletHistory([
+      ...newTransactions.reverse(),
+      ...ledger.transactions,
+    ]);
     return newlyClosed;
   }
 
@@ -1084,6 +1095,25 @@ export async function createBrokerApp(
   >();
   const userFirebaseUidByEmail = new Map<string, string>();
   const userCloudHydrationCache = new Map<string, number>();
+  const inFlightUserCloudHydrations = new Map<string, Promise<void>>();
+
+  async function hydrateAdminSecurityFromCloud(req?: express.Request): Promise<void> {
+    if (getAdminPasscodeStatus().configured) return;
+    const auth = req ? verifiedFirebaseRequestAuth.get(req) : undefined;
+    if (auth?.idToken) {
+      const fromIdToken = await fetchAdminSecurityWithIdTokenRest(auth.idToken).catch(() => null);
+      if (fromIdToken?.passcodeHash) {
+        hydrateCloudAdminPasscodeHash(fromIdToken.passcodeHash);
+        return;
+      }
+    }
+    if (!isServerless || !auth?.idToken) {
+      const fromMeta = await fetchAdminSecurityWithMetadataRest().catch(() => null);
+      if (fromMeta?.passcodeHash) {
+        hydrateCloudAdminPasscodeHash(fromMeta.passcodeHash);
+      }
+    }
+  }
 
   async function persistTradeMutationToCloudIfVerified(
     req: express.Request,
@@ -1143,46 +1173,59 @@ export async function createBrokerApp(
     const now = Date.now();
     const lastHydratedAt = userCloudHydrationCache.get(verified.uid) ?? 0;
     const isFreshUserRecord = user.account.ledgerUpdatedAt === undefined;
-    if (!force && !isFreshUserRecord && now - lastHydratedAt < 4_000) {
+    if (!isServerless && !force && !isFreshUserRecord && now - lastHydratedAt < 4_000) {
       return user;
     }
 
-    try {
-      const [cloudUserAccount, cloudSubcollections] = await Promise.all([
-        fetchCloudUserAccountWithIdTokenRest(verified.uid, idToken).catch(() => null),
-        fetchCloudUserSubcollectionsWithIdTokenRest(verified.uid, idToken, {
-          userId: user.id,
-          userName: user.fullName,
-          userEmail: user.email,
-        }).catch(() => null),
-        syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
-      ]);
-
-      // Merge subcollections BEFORE userAccount so hasRealLiveDebitOrTradeActivity detects real live losses/trades!
-      if (cloudSubcollections) {
-        mergeCloudUserWalletRequestsIntoPlatform(
-          user,
-          cloudSubcollections.deposits,
-          cloudSubcollections.withdrawals
-        );
-        mergeCloudUserSubcollectionsIntoLocal(user, {
-          transactions: cloudSubcollections.transactions,
-          demoClosedTrades: cloudSubcollections.demoClosedTrades,
-          liveClosedTrades: cloudSubcollections.liveClosedTrades,
-        });
-      }
-      if (cloudUserAccount) {
-        mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
-      }
-      reconcileMissingApprovedDepositBalances(store, () => saveState(store));
-      userCloudHydrationCache.set(verified.uid, Date.now());
-      if (userCloudHydrationCache.size > 400) {
-        const oldest = userCloudHydrationCache.keys().next().value;
-        if (oldest) userCloudHydrationCache.delete(oldest);
-      }
-    } catch {
-      // Non-fatal: continue with verified local user
+    const existingInFlight = inFlightUserCloudHydrations.get(verified.uid);
+    if (existingInFlight) {
+      await existingInFlight;
+      return user;
     }
+
+    const hydrateTask = (async () => {
+      try {
+        const [cloudUserAccount, cloudSubcollections] = await Promise.all([
+          fetchCloudUserAccountWithIdTokenRest(verified.uid, idToken).catch(() => null),
+          fetchCloudUserSubcollectionsWithIdTokenRest(verified.uid, idToken, {
+            userId: user.id,
+            userName: user.fullName,
+            userEmail: user.email,
+          }).catch(() => null),
+          syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
+        ]);
+
+        // Merge subcollections BEFORE userAccount so hasRealLiveDebitOrTradeActivity detects real live losses/trades!
+        if (cloudSubcollections) {
+          mergeCloudUserWalletRequestsIntoPlatform(
+            user,
+            cloudSubcollections.deposits,
+            cloudSubcollections.withdrawals
+          );
+          mergeCloudUserSubcollectionsIntoLocal(user, {
+            transactions: cloudSubcollections.transactions,
+            demoClosedTrades: cloudSubcollections.demoClosedTrades,
+            liveClosedTrades: cloudSubcollections.liveClosedTrades,
+          });
+        }
+        if (cloudUserAccount) {
+          mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
+        }
+        reconcileMissingApprovedDepositBalances(store, () => saveState(store));
+        userCloudHydrationCache.set(verified.uid, Date.now());
+        if (userCloudHydrationCache.size > 400) {
+          const oldest = userCloudHydrationCache.keys().next().value;
+          if (oldest) userCloudHydrationCache.delete(oldest);
+        }
+      } catch {
+        // Non-fatal: continue with verified local user
+      } finally {
+        inFlightUserCloudHydrations.delete(verified.uid);
+      }
+    })();
+
+    inFlightUserCloudHydrations.set(verified.uid, hydrateTask);
+    await hydrateTask;
     return user;
   }
 
@@ -1950,7 +1993,10 @@ export async function createBrokerApp(
       timestamp: Date.now(),
       note: 'Virtual demo balance replenished to $10,000.00',
     };
-    ctx.account.demo.transactions = [tx, ...ctx.account.demo.transactions].slice(0, 200);
+    ctx.account.demo.transactions = capTransactionsPreservingWalletHistory([
+      tx,
+      ...ctx.account.demo.transactions,
+    ]);
     if (ctx.account.live.balance > 0 || hasRealLiveDebitOrTradeActivity(ctx.account)) {
       touchUserLedger(ctx.account);
     }
@@ -2283,7 +2329,10 @@ export async function createBrokerApp(
   });
 
   app.get('/api/wallet/requests', async (req, res) => {
-    await hydrateAuthenticatedUserFromHeaders(req);
+    await Promise.all([
+      hydratePlatformFromCloud(),
+      hydrateAuthenticatedUserFromHeaders(req),
+    ]);
     const ctx = getActiveAccountContext(req);
     const userId = ctx.user?.id ?? 'guest';
     res.json(getRequestsForUser(userId, ctx.user?.email));
@@ -2402,9 +2451,39 @@ export async function createBrokerApp(
       network: depositReq.network,
       requestId: depositReq.id,
     };
-    ctx.account.live.transactions = [tx, ...ctx.account.live.transactions].slice(0, 200);
+    ctx.account.live.transactions = capTransactionsPreservingWalletHistory([
+      tx,
+      ...ctx.account.live.transactions,
+    ]);
     touchUserLedger(ctx.account);
     ctx.persist();
+
+    const fbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (fbAuth && ctx.user) {
+      const depositedMethodIds = getDepositedMethodIds(
+        getPaymentMethods(),
+        getRequestsForUser(ctx.user.id, ctx.user.email).deposits,
+        ctx.account.live.transactions
+      );
+      const walletSyncPromise = syncUserWalletMutationWithIdTokenRest({
+        firebaseUid: fbAuth.uid,
+        idToken: fbAuth.idToken,
+        email: ctx.user.email,
+        fullName: ctx.user.fullName,
+        demoBalance: ctx.account.demo.balance,
+        liveBalance: ctx.account.live.balance,
+        activeMode: ctx.account.activeMode,
+        ledgerUpdatedAt: ctx.account.ledgerUpdatedAt ?? Date.now(),
+        depositedMethodIds,
+        depositRequest: depositReq,
+        transaction: tx,
+      });
+      if (isServerless) {
+        await walletSyncPromise.catch(() => false);
+      } else {
+        void walletSyncPromise.catch(() => false);
+      }
+    }
 
     res.status(201).json({
       request: depositReq,
@@ -2568,18 +2647,41 @@ export async function createBrokerApp(
       network: withdrawalReq.network,
       requestId: withdrawalReq.id,
     };
-    ctx.account.live.transactions = [tx, ...ctx.account.live.transactions].slice(0, 200);
+    ctx.account.live.transactions = capTransactionsPreservingWalletHistory([
+      tx,
+      ...ctx.account.live.transactions,
+    ]);
     touchUserLedger(ctx.account);
     ctx.persist();
 
-    const emailNotification = await sendPendingWithdrawEmail({
-      email: ctx.user.email,
-      fullName: ctx.user.fullName,
-      amount: validation.normalizedAmount,
-      methodLabel: method.label,
-      destinationAddress: validation.normalizedAddress,
-      liveBalance: ctx.account.live.balance,
-    });
+    const fbAuth = verifiedFirebaseRequestAuth.get(req);
+    const walletSyncPromise =
+      fbAuth && ctx.user
+        ? syncUserWalletMutationWithIdTokenRest({
+            firebaseUid: fbAuth.uid,
+            idToken: fbAuth.idToken,
+            email: ctx.user.email,
+            fullName: ctx.user.fullName,
+            demoBalance: ctx.account.demo.balance,
+            liveBalance: ctx.account.live.balance,
+            activeMode: ctx.account.activeMode,
+            ledgerUpdatedAt: ctx.account.ledgerUpdatedAt ?? Date.now(),
+            withdrawalRequest: withdrawalReq,
+            transaction: tx,
+          }).catch(() => false)
+        : Promise.resolve(false);
+
+    const [emailNotification] = await Promise.all([
+      sendPendingWithdrawEmail({
+        email: ctx.user.email,
+        fullName: ctx.user.fullName,
+        amount: validation.normalizedAmount,
+        methodLabel: method.label,
+        destinationAddress: validation.normalizedAddress,
+        liveBalance: ctx.account.live.balance,
+      }),
+      isServerless ? walletSyncPromise : Promise.resolve(false),
+    ]);
 
     res.status(201).json({
       request: withdrawalReq,
@@ -2649,6 +2751,7 @@ export async function createBrokerApp(
       });
       return;
     }
+    await hydrateAdminSecurityFromCloud(req);
     const status = getAdminPasscodeStatus();
     const existingBearer = extractAdminBearer(req);
     const hasTabUnlockHeader =
@@ -2693,6 +2796,7 @@ export async function createBrokerApp(
       });
       return;
     }
+    await hydrateAdminSecurityFromCloud(req);
     const status = getAdminPasscodeStatus();
     if (status.configured) {
       res.status(409).json({
@@ -2713,6 +2817,27 @@ export async function createBrokerApp(
     if (!claimed) {
       res.status(409).json({ error: 'Admin passcode is already claimed.' });
       return;
+    }
+    const passcodeHash = getAdminPasscodeHash();
+    const fbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (fbAuth && passcodeHash) {
+      const saveResult = await saveAdminSecurityWithIdTokenRest(
+        fbAuth.idToken,
+        passcodeHash,
+        fbAuth.uid
+      );
+      if (saveResult === 'already_exists') {
+        const cloudSecurity = await fetchAdminSecurityWithIdTokenRest(fbAuth.idToken).catch(
+          () => null
+        );
+        if (cloudSecurity?.passcodeHash) {
+          hydrateCloudAdminPasscodeHash(cloudSecurity.passcodeHash);
+        }
+        res.status(409).json({
+          error: 'Admin passcode is already configured. Please sign in with your passcode.',
+        });
+        return;
+      }
     }
     const adminToken = createAdminToken();
     setAdminSessionCookie(req, res, adminToken);
@@ -2736,6 +2861,7 @@ export async function createBrokerApp(
       });
       return;
     }
+    await hydrateAdminSecurityFromCloud(req);
     const status = getAdminPasscodeStatus();
     if (!status.configured) {
       res.status(400).json({ error: 'Admin passcode is not configured yet.' });
@@ -3419,6 +3545,32 @@ export async function createBrokerApp(
       deposits: [result.request],
       withdrawals: [],
     })[0];
+    const adminFbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (adminFbAuth && exportWalletRequest) {
+      const matchingTx = targetUser?.account.live.transactions.find(
+        (t) => t.requestId === result.request.id && t.type === 'DEPOSIT'
+      );
+      const reviewSyncPromise = syncAdminWalletReviewWithIdTokenRest({
+        adminIdToken: adminFbAuth.idToken,
+        adminUid: adminFbAuth.uid,
+        targetFirebaseUid: targetUser
+          ? userFirebaseUidByEmail.get(canonicalizeEmail(targetUser.email))
+          : undefined,
+        targetEmail: result.request.userEmail,
+        liveBalance,
+        ledgerUpdatedAt: targetUser?.account.ledgerUpdatedAt ?? Date.now(),
+        depositedMethodIds: exportTrader?.depositedMethodIds,
+        exportTrader,
+        exportWalletRequest,
+        depositRequest: result.request,
+        fallbackTransaction: matchingTx,
+      });
+      if (isServerless) {
+        await reviewSyncPromise.catch(() => false);
+      } else {
+        void reviewSyncPromise.catch(() => false);
+      }
+    }
     res.json({
       request: result.request,
       volumeStats: computePlatformStats(store),
@@ -3456,6 +3608,32 @@ export async function createBrokerApp(
       deposits: [result.request],
       withdrawals: [],
     })[0];
+    const adminFbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (adminFbAuth && exportWalletRequest) {
+      const matchingTx = targetRejectDepUser?.account.live.transactions.find(
+        (t) => t.requestId === result.request.id && t.type === 'DEPOSIT'
+      );
+      const reviewSyncPromise = syncAdminWalletReviewWithIdTokenRest({
+        adminIdToken: adminFbAuth.idToken,
+        adminUid: adminFbAuth.uid,
+        targetFirebaseUid: targetRejectDepUser
+          ? userFirebaseUidByEmail.get(canonicalizeEmail(targetRejectDepUser.email))
+          : undefined,
+        targetEmail: result.request.userEmail,
+        liveBalance: targetRejectDepUser?.account.live.balance ?? store.live.balance,
+        ledgerUpdatedAt: targetRejectDepUser?.account.ledgerUpdatedAt ?? Date.now(),
+        depositedMethodIds: exportTrader?.depositedMethodIds,
+        exportTrader,
+        exportWalletRequest,
+        depositRequest: result.request,
+        fallbackTransaction: matchingTx,
+      });
+      if (isServerless) {
+        await reviewSyncPromise.catch(() => false);
+      } else {
+        void reviewSyncPromise.catch(() => false);
+      }
+    }
     res.json({
       request: result.request,
       volumeStats: computePlatformStats(store),
@@ -3499,6 +3677,32 @@ export async function createBrokerApp(
       deposits: [],
       withdrawals: [result.request],
     })[0];
+    const adminFbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (adminFbAuth && exportWalletRequest) {
+      const matchingTx = targetApproveWdUser?.account.live.transactions.find(
+        (t) => t.requestId === result.request.id && t.type === 'WITHDRAWAL'
+      );
+      const reviewSyncPromise = syncAdminWalletReviewWithIdTokenRest({
+        adminIdToken: adminFbAuth.idToken,
+        adminUid: adminFbAuth.uid,
+        targetFirebaseUid: targetApproveWdUser
+          ? userFirebaseUidByEmail.get(canonicalizeEmail(targetApproveWdUser.email))
+          : undefined,
+        targetEmail: result.request.userEmail,
+        liveBalance: targetApproveWdUser?.account.live.balance ?? store.live.balance,
+        ledgerUpdatedAt: targetApproveWdUser?.account.ledgerUpdatedAt ?? Date.now(),
+        depositedMethodIds: exportTrader?.depositedMethodIds,
+        exportTrader,
+        exportWalletRequest,
+        withdrawalRequest: result.request,
+        fallbackTransaction: matchingTx,
+      });
+      if (isServerless) {
+        await reviewSyncPromise.catch(() => false);
+      } else {
+        void reviewSyncPromise.catch(() => false);
+      }
+    }
     res.json({
       request: result.request,
       volumeStats: computePlatformStats(store),
@@ -3535,6 +3739,35 @@ export async function createBrokerApp(
       deposits: [],
       withdrawals: [result.request],
     })[0];
+    const adminFbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (adminFbAuth && exportWalletRequest) {
+      const refundTx = targetRejectWdUser?.account.live.transactions.find(
+        (t) =>
+          t.requestId === result.request.id &&
+          t.type === 'DEPOSIT' &&
+          t.note.toLowerCase().includes('refund')
+      );
+      const reviewSyncPromise = syncAdminWalletReviewWithIdTokenRest({
+        adminIdToken: adminFbAuth.idToken,
+        adminUid: adminFbAuth.uid,
+        targetFirebaseUid: targetRejectWdUser
+          ? userFirebaseUidByEmail.get(canonicalizeEmail(targetRejectWdUser.email))
+          : undefined,
+        targetEmail: result.request.userEmail,
+        liveBalance: targetRejectWdUser?.account.live.balance ?? store.live.balance,
+        ledgerUpdatedAt: targetRejectWdUser?.account.ledgerUpdatedAt ?? Date.now(),
+        depositedMethodIds: exportTrader?.depositedMethodIds,
+        exportTrader,
+        exportWalletRequest,
+        withdrawalRequest: result.request,
+        fallbackTransaction: refundTx,
+      });
+      if (isServerless) {
+        await reviewSyncPromise.catch(() => false);
+      } else {
+        void reviewSyncPromise.catch(() => false);
+      }
+    }
     res.json({
       request: result.request,
       volumeStats: computePlatformStats(store),

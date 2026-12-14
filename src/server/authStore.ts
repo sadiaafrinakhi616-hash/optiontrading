@@ -13,6 +13,8 @@ import {
 } from '../shared/auth.ts';
 import {
   isValidAccountMode,
+  mergeClosedTradesById,
+  mergeWalletTransactionsById,
   type AccountMode,
   type ActiveTrade,
   type ClosedTrade,
@@ -901,73 +903,47 @@ export function mergeCloudUserSubcollectionsIntoLocal(
 ): boolean {
   let changed = false;
 
-  const mergeClosedTrades = (
-    targetList: ClosedTrade[],
-    incoming: readonly ClosedTrade[]
-  ): ClosedTrade[] | null => {
-    const byId = new Map(targetList.map((t) => [t.id, t]));
-    let listChanged = false;
-    if (incoming && incoming.length > 0) {
-      for (const tr of incoming) {
-        if (!byId.has(tr.id)) {
-          byId.set(tr.id, tr);
-          listChanged = true;
-        }
-      }
-    }
-    if (!listChanged) {
-      for (let i = 1; i < targetList.length; i += 1) {
-        if (targetList[i].settledAt > targetList[i - 1].settledAt) {
-          listChanged = true;
-          break;
-        }
-      }
-    }
-    if (!listChanged) return null;
-    return Array.from(byId.values())
-      .sort((a, b) => b.settledAt - a.settledAt)
-      .slice(0, 200);
-  };
-
-  const nextDemoClosed = mergeClosedTrades(
+  const mergedDemoClosed = mergeClosedTradesById(
     user.account.demo.closedTrades,
-    subcollections.demoClosedTrades
+    subcollections.demoClosedTrades,
+    400
   );
-  if (nextDemoClosed) {
-    user.account.demo.closedTrades = nextDemoClosed;
+  if (
+    mergedDemoClosed.length !== user.account.demo.closedTrades.length ||
+    mergedDemoClosed.some((t, idx) => t.id !== user.account.demo.closedTrades[idx]?.id)
+  ) {
+    user.account.demo.closedTrades = mergedDemoClosed;
     changed = true;
   }
 
-  const nextLiveClosed = mergeClosedTrades(
+  const mergedLiveClosed = mergeClosedTradesById(
     user.account.live.closedTrades,
-    subcollections.liveClosedTrades
+    subcollections.liveClosedTrades,
+    400
   );
-  if (nextLiveClosed) {
-    user.account.live.closedTrades = nextLiveClosed;
+  if (
+    mergedLiveClosed.length !== user.account.live.closedTrades.length ||
+    mergedLiveClosed.some((t, idx) => t.id !== user.account.live.closedTrades[idx]?.id)
+  ) {
+    user.account.live.closedTrades = mergedLiveClosed;
     changed = true;
   }
 
   if (subcollections.transactions && subcollections.transactions.length > 0) {
-    const byId = new Map(user.account.live.transactions.map((tx) => [tx.id, tx]));
-    let txChanged = false;
-    for (const cloudTx of subcollections.transactions) {
-      const existing = byId.get(cloudTx.id);
-      if (!existing) {
-        byId.set(cloudTx.id, { ...cloudTx });
-        txChanged = true;
-      } else if (existing.status === 'PENDING' && cloudTx.status !== 'PENDING') {
-        byId.set(cloudTx.id, {
-          ...existing,
-          status: cloudTx.status,
-          note: cloudTx.note || existing.note,
-        });
-        txChanged = true;
-      }
-    }
-    if (txChanged) {
-      user.account.live.transactions = Array.from(byId.values())
-        .sort((a, b) => b.timestamp - a.timestamp)
-        .slice(0, 200);
+    const mergedTransactions = mergeWalletTransactionsById(
+      user.account.live.transactions,
+      subcollections.transactions,
+      250,
+      120
+    );
+    const prevSig = user.account.live.transactions
+      .map((tx) => `${tx.id}:${tx.status}:${tx.note}`)
+      .join('|');
+    const nextSig = mergedTransactions
+      .map((tx) => `${tx.id}:${tx.status}:${tx.note}`)
+      .join('|');
+    if (prevSig !== nextSig) {
+      user.account.live.transactions = mergedTransactions;
       changed = true;
     }
   }

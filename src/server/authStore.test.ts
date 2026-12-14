@@ -223,14 +223,14 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
     assert.equal(lossUser.account.live.activeTrades.length, 1);
     assert.equal(lossUser.account.live.activeTrades[0].id, 'tr-open-next');
 
-    // 6. >200 closedTrades sort newest-first and retain newest 200 items
+    // 6. >400 closedTrades sort newest-first and retain newest 400 items
     const sortedUser = authStore.createUser({
       fullName: 'Cap Sort Trader',
       email: 'capsort@example.com',
       password: 'Password123!',
       country: 'Bangladesh',
     });
-    const trades220 = Array.from({ length: 220 }, (_, idx) => ({
+    const trades420 = Array.from({ length: 420 }, (_, idx) => ({
       id: `tr-seq-${idx}`,
       symbol: 'EURUSD_OTC' as const,
       pair: 'EUR/USD (OTC)',
@@ -247,19 +247,19 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
       profitLoss: 9.2,
       totalReturn: 19.2,
     }));
-    // Pass oldest-first to verify descending sort before slicing top 200
+    // Pass oldest-first to verify descending sort before slicing top 400
     authStore.mergeCloudUserSubcollectionsIntoLocal(
       sortedUser,
       {
         transactions: [],
         demoClosedTrades: [],
-        liveClosedTrades: trades220,
+        liveClosedTrades: trades420,
       },
       { save: false }
     );
-    assert.equal(sortedUser.account.live.closedTrades.length, 200);
-    assert.equal(sortedUser.account.live.closedTrades[0].id, 'tr-seq-219');
-    assert.equal(sortedUser.account.live.closedTrades[199].id, 'tr-seq-20');
+    assert.equal(sortedUser.account.live.closedTrades.length, 400);
+    assert.equal(sortedUser.account.live.closedTrades[0].id, 'tr-seq-419');
+    assert.equal(sortedUser.account.live.closedTrades[399].id, 'tr-seq-20');
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;

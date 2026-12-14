@@ -69,6 +69,7 @@ import {
 import {
   DOCUMENT_TYPE_LABELS,
   filterAdminTraders,
+  isOwnerAdminEmail,
   type AdminTraderSummary,
 } from '../shared/auth';
 import {
@@ -452,6 +453,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const autoSyncedCloudSessionRef = useRef(false);
   const cloudSyncBusyRef = useRef(false);
   const hasCheckedStatusRef = useRef(false);
+  const statusLoadingRef = useRef(true);
+  statusLoadingRef.current = statusLoading;
+  const checkAdminStatusRef = useRef<() => Promise<void>>(async () => {});
+  const recheckedAdminTokenForUidRef = useRef<string | null>(null);
 
   const onBackToTradeRef = useRef(onBackToTrade);
   onBackToTradeRef.current = onBackToTrade;
@@ -554,6 +559,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!fbUser || !fbUser.emailVerified) {
         activeAdminFirebaseIdToken = null;
         activeAdminFirebaseUid = null;
+        recheckedAdminTokenForUidRef.current = null;
         return;
       }
       activeAdminFirebaseUid = fbUser.uid;
@@ -562,6 +568,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         .then((tok) => {
           if (auth.currentUser?.uid === fbUser.uid) {
             activeAdminFirebaseIdToken = tok;
+            const sig = `${fbUser.uid}:${tok.slice(-16)}`;
+            if (
+              !adminTokenRef.current &&
+              isOwnerAdminEmail(fbUser.email) &&
+              !statusLoadingRef.current &&
+              recheckedAdminTokenForUidRef.current !== sig
+            ) {
+              recheckedAdminTokenForUidRef.current = sig;
+              void checkAdminStatusRef.current();
+            }
           }
         })
         .catch(() => undefined);
@@ -588,7 +604,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (typeof maybeReady === 'function') {
         await Promise.race([
           maybeReady.call(auth).catch(() => undefined),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 1000)),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
         ]);
       }
       const currentFb = auth.currentUser;
@@ -597,6 +613,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (tok) {
           activeAdminFirebaseIdToken = tok;
           activeAdminFirebaseUid = currentFb.uid;
+          recheckedAdminTokenForUidRef.current = `${currentFb.uid}:${tok.slice(-16)}`;
         }
       }
       const tabMarked = isAdminTabMarkedUnlocked();
@@ -657,6 +674,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setStatusLoading(false);
     }
   }, [clearSensitiveDashboardState]);
+  checkAdminStatusRef.current = checkAdminStatus;
 
   useEffect(() => {
     if (hasCheckedStatusRef.current) return;
@@ -1754,6 +1772,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAuthError(null);
     setAuthSubmitting(true);
     try {
+      const currentFb = auth.currentUser;
+      if (!activeAdminFirebaseIdToken && currentFb && currentFb.emailVerified) {
+        const tok = await currentFb.getIdToken().catch(() => null);
+        if (tok) {
+          activeAdminFirebaseIdToken = tok;
+          activeAdminFirebaseUid = currentFb.uid;
+        }
+      }
       const res = await adminFetch('/api/admin/bootstrap', {
         method: 'POST',
         headers: {
@@ -1766,6 +1792,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         markAdminTabUnlocked(false);
         clearSensitiveDashboardState();
         onBackToTradeRef.current();
+        return;
+      }
+      if (res.status === 409) {
+        setConfigured(true);
+        setPasscode('');
+        setConfirmPasscode('');
+        setAuthError('Admin passcode is already configured. Enter your passcode to unlock.');
         return;
       }
       const json = await readAdminJson<{
@@ -1798,6 +1831,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAuthError(null);
     setAuthSubmitting(true);
     try {
+      const currentFb = auth.currentUser;
+      if (!activeAdminFirebaseIdToken && currentFb && currentFb.emailVerified) {
+        const tok = await currentFb.getIdToken().catch(() => null);
+        if (tok) {
+          activeAdminFirebaseIdToken = tok;
+          activeAdminFirebaseUid = currentFb.uid;
+        }
+      }
       const res = await adminFetch('/api/admin/login', {
         method: 'POST',
         headers: {
