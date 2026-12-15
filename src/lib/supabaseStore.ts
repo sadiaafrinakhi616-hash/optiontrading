@@ -1,0 +1,2337 @@
+import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
+import { getSupabaseClient } from './supabase';
+import {
+  DEFAULT_AFFILIATE_PROGRAM_SETTINGS,
+  type AffiliatePartner,
+  type AffiliatePayoutRequest,
+  type AffiliateProgramSettings,
+  type AffiliateReferralAttribution,
+} from '../shared/affiliate';
+import {
+  canonicalizeEmail,
+  type IdDocumentType,
+  type KycStatus,
+  type KycSubmissionSummary,
+} from '../shared/auth';
+import {
+  cloudAffiliateProgramConfigDocToItem,
+  cloudAdminAffiliateAttributionDocToItem,
+  cloudAdminAffiliateDocToItem,
+  cloudAdminAffiliatePayoutDocToItem,
+  decodePendingTradesJson,
+  encodePendingTradesJson,
+  getUtcDayKey,
+  type AdminUserBackupInput,
+  type AdminWalletRequestBackupInput,
+  type CloudRestoredLeaderboardDailyEntry,
+  type CloudRestoredUserAccount,
+  type CloudRestoredWalletRequest,
+  type UserAccountCloudInput,
+} from '../shared/firestorePayload';
+import { getLeaderboardWindowBounds } from '../shared/leaderboard';
+import {
+  computeAtomicQuotexSettlement,
+  getUtcDateKey,
+  roundUsd,
+  type AtomicTradeComputationInput,
+  type AtomicTradeComputationOutput,
+  type DailyBalanceDoc,
+  type QuotexTradeDirection,
+  type QuotexTradeDoc,
+  type QuotexTradeResult,
+  type QuotexUserDoc,
+} from '../shared/quotexPersistence';
+import {
+  ASSET_MAP,
+  DEFAULT_ASSET_PAYOUTS,
+  DEFAULT_OTC_CONTROLS,
+  inferPaymentMethodCategory,
+  type AccountMode,
+  type AdminBroadcastNotification,
+  type AssetPayoutMap,
+  type BonusPromoCode,
+  type ClosedTrade,
+  type CryptoDepositRequest,
+  type CryptoWithdrawalRequest,
+  type OtcControlMap,
+  type PaymentMethodConfig,
+  type WalletTransaction,
+} from '../shared/trading';
+import type { OtpSecuritySettings } from '../shared/emailAlerts';
+
+export interface CloudRestoredUser {
+  id: string;
+  fullName: string;
+  email: string;
+  passwordHash: string;
+  country: string;
+  phone: string;
+  dateOfBirth: string;
+  createdAt: number;
+  kycStatus: KycStatus;
+  kycSubmission: KycSubmissionSummary | null;
+  demoBalance: number;
+  liveBalance: number;
+  activeMode: AccountMode;
+  ledgerUpdatedAt?: number;
+  depositedMethodIds?: string[];
+}
+
+export interface LoadedUserSubcollections {
+  deposits: CryptoDepositRequest[];
+  withdrawals: CryptoWithdrawalRequest[];
+  transactions: WalletTransaction[];
+  demoClosedTrades: ClosedTrade[];
+  liveClosedTrades: ClosedTrade[];
+}
+
+export type OpenLiveTradeSupabaseResult =
+  | {
+      ok: true;
+      newBalance: number;
+      nextUser: QuotexUserDoc;
+    }
+  | {
+      ok: false;
+      reason: 'INSUFFICIENT_BALANCE' | 'UNAVAILABLE';
+      currentBalance: number;
+    };
+
+let channelCounter = 0;
+const AFFILIATE_PROGRAM_ROW_ID = '__program_config__';
+
+function nextChannelName(prefix: string): string {
+  channelCounter += 1;
+  return `${prefix}-${channelCounter}-${Date.now()}`;
+}
+
+function parseTimestampMs(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.floor(val);
+  if (typeof val === 'string' && val.trim()) {
+    const asNum = Number(val);
+    if (Number.isFinite(asNum)) return Math.floor(asNum);
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function toNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeEmail(email?: string | null): string | undefined {
+  if (typeof email !== 'string' || !email.trim()) return undefined;
+  const clean = email.trim().toLowerCase().slice(0, 160);
+  return clean.includes('@') ? clean : undefined;
+}
+
+function subscribeTableChanges(
+  client: SupabaseClient,
+  table: string,
+  onChange: () => void,
+  filter?: string
+): () => void {
+  let active = true;
+  let timer: number | null = null;
+  const trigger = () => {
+    if (!active) return;
+    if (timer !== null) window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      timer = null;
+      if (active) onChange();
+    }, 120);
+  };
+
+  const channel: RealtimeChannel = client
+    .channel(nextChannelName(`rt_${table}`))
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table,
+        ...(filter ? { filter } : {}),
+      },
+      trigger
+    )
+    .subscribe();
+
+  return () => {
+    active = false;
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    void client.removeChannel(channel);
+  };
+}
+
+// ============================================================================
+// Row Mappers
+// ============================================================================
+
+export function profileRowToQuotexUser(raw: Record<string, unknown> | null | undefined): QuotexUserDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const uid = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  if (!uid) return null;
+  const email = normalizeEmail(raw.email as string | undefined);
+  const displayName =
+    typeof raw.display_name === 'string' && raw.display_name.trim()
+      ? raw.display_name.trim().slice(0, 80)
+      : 'Trader';
+  const country =
+    typeof raw.country === 'string' && raw.country.trim() ? raw.country.trim().slice(0, 60) : 'BD';
+  const balance = roundUsd(Math.max(0, toNum(raw.live_balance, 0)));
+  const totalProfit = roundUsd(toNum(raw.total_profit, 0));
+  const totalTurnover = roundUsd(Math.max(0, toNum(raw.total_turnover, 0)));
+  const wins = Math.max(0, Math.floor(toNum(raw.wins, 0)));
+  const losses = Math.max(0, Math.floor(toNum(raw.losses, 0)));
+
+  return {
+    uid,
+    ...(email ? { email, emailVerified: true } : {}),
+    displayName,
+    country,
+    balance,
+    totalProfit,
+    totalTurnover,
+    wins,
+    losses,
+    isPublicLeaderboard: true,
+    createdAtMs: parseTimestampMs(raw.created_at),
+    updatedAtMs: parseTimestampMs(raw.ledger_updated_at) ?? parseTimestampMs(raw.updated_at),
+  };
+}
+
+export function profileRowToUserAccount(
+  raw: Record<string, unknown> | null | undefined
+): CloudRestoredUserAccount | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const uid = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const email = normalizeEmail(raw.email as string | undefined);
+  if (!uid || !email) return null;
+
+  const fullName =
+    typeof raw.display_name === 'string' && raw.display_name.trim()
+      ? raw.display_name.trim().slice(0, 80)
+      : email.split('@')[0] || 'Trader';
+  const demoBalance = roundUsd(Math.max(0, toNum(raw.demo_balance, 10000)));
+  const liveBalance = roundUsd(Math.max(0, toNum(raw.live_balance, 0)));
+  const activeMode: AccountMode = raw.active_mode === 'LIVE' ? 'LIVE' : 'DEMO';
+  const ledgerUpdatedAt =
+    Math.max(0, Math.floor(toNum(raw.ledger_updated_at, 0))) ||
+    parseTimestampMs(raw.updated_at) ||
+    0;
+  const depositedMethodIds = Array.isArray(raw.deposited_method_ids)
+    ? raw.deposited_method_ids.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+    : [];
+
+  let pendingLiveTradesJson: string | undefined;
+  if (Array.isArray(raw.pending_live_trades)) {
+    pendingLiveTradesJson = encodePendingTradesJson(
+      decodePendingTradesJson(JSON.stringify(raw.pending_live_trades))
+    );
+  } else if (typeof raw.pending_live_trades === 'string') {
+    pendingLiveTradesJson = raw.pending_live_trades;
+  }
+
+  return {
+    uid,
+    email,
+    fullName,
+    demoBalance,
+    liveBalance,
+    activeMode,
+    ledgerUpdatedAt,
+    depositedMethodIds,
+    ...(pendingLiveTradesJson ? { pendingLiveTradesJson } : {}),
+  };
+}
+
+export function profileRowToCloudRestoredUser(
+  raw: Record<string, unknown> | null | undefined
+): CloudRestoredUser | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const email = normalizeEmail(raw.email as string | undefined);
+  if (!id || !email) return null;
+
+  const fullName =
+    typeof raw.display_name === 'string' && raw.display_name.trim()
+      ? raw.display_name.trim().slice(0, 80)
+      : 'Trader';
+  const kycStatus: KycStatus =
+    raw.kyc_status === 'VERIFIED' || raw.kyc_status === 'PENDING_REVIEW'
+      ? raw.kyc_status
+      : 'UNVERIFIED';
+  const rawKyc =
+    raw.kyc_submission && typeof raw.kyc_submission === 'object'
+      ? (raw.kyc_submission as Partial<KycSubmissionSummary>)
+      : null;
+  const kycSubmission: KycSubmissionSummary | null =
+    rawKyc && rawKyc.documentType && rawKyc.maskedDocumentNumber
+      ? {
+          documentType: rawKyc.documentType as IdDocumentType,
+          maskedDocumentNumber: String(rawKyc.maskedDocumentNumber),
+          issuingCountry: String(rawKyc.issuingCountry || raw.country || 'BD'),
+          submittedAt: typeof rawKyc.submittedAt === 'number' ? rawKyc.submittedAt : Date.now(),
+          hasFrontPhoto: Boolean(rawKyc.hasFrontPhoto),
+          hasBackPhoto: Boolean(rawKyc.hasBackPhoto),
+          frontMime: rawKyc.frontMime || 'image/jpeg',
+          backMime: rawKyc.backMime || 'image/jpeg',
+        }
+      : null;
+
+  const depositedMethodIds = Array.isArray(raw.deposited_method_ids)
+    ? raw.deposited_method_ids.filter((m): m is string => typeof m === 'string')
+    : undefined;
+
+  return {
+    id,
+    fullName,
+    email,
+    passwordHash: '',
+    country:
+      typeof raw.country === 'string' && raw.country.trim() ? raw.country.trim().slice(0, 60) : 'BD',
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    dateOfBirth: typeof raw.date_of_birth === 'string' ? raw.date_of_birth : '',
+    createdAt: parseTimestampMs(raw.created_at) ?? Date.now(),
+    kycStatus,
+    kycSubmission,
+    demoBalance: roundUsd(Math.max(0, toNum(raw.demo_balance, 10000))),
+    liveBalance: roundUsd(Math.max(0, toNum(raw.live_balance, 0))),
+    activeMode: raw.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
+    ledgerUpdatedAt: Math.max(0, Math.floor(toNum(raw.ledger_updated_at, 0))) || undefined,
+    depositedMethodIds,
+  };
+}
+
+export function tradeRowToQuotexTradeDoc(
+  raw: Record<string, unknown> | null | undefined
+): QuotexTradeDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const uid = typeof raw.user_id === 'string' && raw.user_id.trim() ? raw.user_id.trim() : '';
+  const amount = roundUsd(toNum(raw.amount, 0));
+  const entryPrice = toNum(raw.entry_price, 0);
+  const exitPrice = toNum(raw.exit_price, 0);
+  if (!id || !uid || amount <= 0 || entryPrice <= 0 || exitPrice <= 0) return null;
+
+  const direction: QuotexTradeDirection = raw.direction === 'SELL' ? 'SELL' : 'BUY';
+  const result: QuotexTradeResult =
+    raw.result === 'WIN' ? 'WIN' : raw.result === 'LOSS' ? 'LOSS' : 'DRAW';
+  const settledAt = parseTimestampMs(raw.settled_at);
+  const createdAtMs = settledAt ?? parseTimestampMs(raw.created_at) ?? Date.now();
+
+  return {
+    id,
+    uid,
+    ...(typeof raw.symbol === 'string' && raw.symbol.trim() ? { symbol: raw.symbol.trim() } : {}),
+    pair:
+      typeof raw.pair === 'string' && raw.pair.trim() ? raw.pair.trim() : 'EUR/USD (OTC)',
+    direction,
+    amount,
+    payoutPercent: Math.round(toNum(raw.payout_percent, 85)),
+    entryPrice,
+    exitPrice,
+    result,
+    pnl: roundUsd(toNum(raw.pnl, 0)),
+    balanceAfter: roundUsd(Math.max(0, toNum(raw.balance_after, 0))),
+    openedAt: parseTimestampMs(raw.opened_at),
+    expiresAt: parseTimestampMs(raw.expires_at),
+    settledAt,
+    createdAtMs,
+  };
+}
+
+export function dailyBalanceRowToDoc(
+  raw: Record<string, unknown> | null | undefined
+): DailyBalanceDoc | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const dateKey = typeof raw.date_key === 'string' ? raw.date_key.trim() : '';
+  if (!/^20[0-9]{2}-[0-9]{2}-[0-9]{2}$/.test(dateKey)) return null;
+
+  return {
+    dateKey,
+    openingBalance: roundUsd(Math.max(0, toNum(raw.opening_balance, 0))),
+    closingBalance: roundUsd(Math.max(0, toNum(raw.closing_balance, 0))),
+    netPnl: roundUsd(toNum(raw.net_pnl, 0)),
+    tradesCount: Math.max(0, Math.floor(toNum(raw.trades_count, 0))),
+    createdAtMs: parseTimestampMs(raw.created_at),
+    updatedAtMs: parseTimestampMs(raw.updated_at),
+  };
+}
+
+function walletRequestRowToItem(
+  raw: Record<string, unknown> | null | undefined
+): CloudRestoredWalletRequest | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const userId = typeof raw.user_id === 'string' && raw.user_id.trim() ? raw.user_id.trim() : '';
+  const userEmail = normalizeEmail(raw.user_email as string | undefined) || '';
+  if (!id || !userId || !userEmail) return null;
+
+  const requestKind = raw.request_kind === 'WITHDRAWAL' ? 'WITHDRAWAL' : 'DEPOSIT';
+  const status =
+    raw.status === 'APPROVED' || raw.status === 'REJECTED' ? raw.status : 'PENDING';
+
+  return {
+    id,
+    requestKind,
+    userId,
+    userName:
+      typeof raw.user_name === 'string' && raw.user_name.trim()
+        ? raw.user_name.trim()
+        : 'Trader',
+    userEmail,
+    methodId: typeof raw.method_id === 'string' ? raw.method_id : undefined,
+    network: typeof raw.network === 'string' && raw.network.trim() ? raw.network.trim() : 'Crypto',
+    addressOrWallet:
+      typeof raw.address_or_wallet === 'string' ? raw.address_or_wallet : '',
+    txHash: typeof raw.tx_hash === 'string' && raw.tx_hash.trim() ? raw.tx_hash.trim() : undefined,
+    promoCode:
+      typeof raw.promo_code === 'string' && raw.promo_code.trim()
+        ? raw.promo_code.trim().toUpperCase()
+        : undefined,
+    bonusPercent:
+      raw.bonus_percent !== null && raw.bonus_percent !== undefined
+        ? toNum(raw.bonus_percent, 0)
+        : undefined,
+    bonusAmount:
+      raw.bonus_amount !== null && raw.bonus_amount !== undefined
+        ? roundUsd(toNum(raw.bonus_amount, 0))
+        : undefined,
+    amount: roundUsd(Math.max(0, toNum(raw.amount, 0))),
+    status,
+    createdAt: parseTimestampMs(raw.created_at_ms) ?? Date.now(),
+    reviewedAt: parseTimestampMs(raw.reviewed_at_ms),
+    reviewNote:
+      typeof raw.review_note === 'string' && raw.review_note.trim()
+        ? raw.review_note.trim()
+        : undefined,
+  };
+}
+
+function paymentMethodRowToConfig(
+  raw: Record<string, unknown> | null | undefined
+): (PaymentMethodConfig & { sortOrder?: number }) | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const label = typeof raw.label === 'string' ? raw.label.trim() : '';
+  const address = typeof raw.address === 'string' ? raw.address.trim() : '';
+  if (!id || !label || !address) return null;
+
+  const kind =
+    raw.kind === 'TRC20' || raw.kind === 'BEP20' || raw.kind === 'CUSTOM' ? raw.kind : 'CUSTOM';
+  const cat =
+    raw.category === 'E_PAY' || raw.category === 'BANKS' || raw.category === 'CRYPTO'
+      ? raw.category
+      : undefined;
+
+  const item: PaymentMethodConfig & { sortOrder?: number } = {
+    id,
+    label,
+    networkName:
+      typeof raw.network_name === 'string' && raw.network_name.trim()
+        ? raw.network_name.trim()
+        : 'Payment Channel',
+    address,
+    minAmount: roundUsd(Math.max(1, toNum(raw.min_amount, 10))),
+    confirmations:
+      typeof raw.confirmations === 'string' && raw.confirmations.trim()
+        ? raw.confirmations.trim()
+        : 'Manual verification',
+    enabled: raw.enabled !== false,
+    allowDeposit: raw.allow_deposit !== false,
+    allowWithdraw: raw.allow_withdraw !== false,
+    kind,
+    hasCustomScanner: Boolean(raw.has_custom_scanner),
+    scannerUpdatedAt: parseTimestampMs(raw.scanner_updated_at),
+    category: cat,
+    popular: Boolean(raw.popular),
+    iconKey: typeof raw.icon_key === 'string' && raw.icon_key.trim() ? raw.icon_key.trim() : undefined,
+    sortOrder: typeof raw.sort_order === 'number' ? raw.sort_order : toNum(raw.sort_order, 0),
+  };
+  item.category = inferPaymentMethodCategory(item);
+  return item;
+}
+
+// ============================================================================
+// Profile Resolution (matches by id OR email so relogin never loses balance)
+// ============================================================================
+
+async function resolveProfileRow(
+  client: SupabaseClient,
+  params: { uid?: string | null; email?: string | null }
+): Promise<Record<string, unknown> | null> {
+  const cleanId = typeof params.uid === 'string' ? params.uid.trim() : '';
+  const cleanEmail = normalizeEmail(params.email);
+
+  if (cleanId) {
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .eq('id', cleanId)
+      .maybeSingle();
+    if (!error && data) {
+      return data as Record<string, unknown>;
+    }
+  }
+
+  if (cleanEmail) {
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .eq('email', cleanEmail)
+      .order('ledger_updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (!error && data) {
+      return data as Record<string, unknown>;
+    }
+    const canonical = canonicalizeEmail(cleanEmail);
+    if (canonical && canonical !== cleanEmail) {
+      const { data: canonData } = await client
+        .from('profiles')
+        .select('*')
+        .ilike('email', canonical)
+        .order('ledger_updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (canonData) {
+        return canonData as Record<string, unknown>;
+      }
+    }
+  }
+
+  return null;
+}
+
+// ============================================================================
+// Atomic Trading & User Profile Persistence (Supabase RPC + Profiles)
+// ============================================================================
+
+export async function ensureSupabaseUserInitialized(params: {
+  uid: string;
+  email?: string;
+  emailVerified?: boolean;
+  displayName: string;
+  country?: string;
+  seedInitialBalance?: number;
+}): Promise<QuotexUserDoc | null> {
+  const client = getSupabaseClient();
+  if (!client || !params.uid.trim()) return null;
+
+  const cleanEmail = normalizeEmail(params.email);
+  const existingRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+  if (existingRow) {
+    const parsed = profileRowToQuotexUser(existingRow);
+    if (parsed && cleanEmail && !existingRow.email) {
+      await client
+        .from('profiles')
+        .update({ email: cleanEmail, updated_at: new Date().toISOString() })
+        .eq('id', parsed.uid);
+    }
+    return parsed;
+  }
+
+  const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
+  const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
+  const initialBalance = roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0));
+  const nowMs = Date.now();
+
+  const { data, error } = await client
+    .from('profiles')
+    .upsert(
+      {
+        id: params.uid.trim(),
+        email: cleanEmail ?? null,
+        display_name: cleanName,
+        country: cleanCountry,
+        active_mode: 'DEMO',
+        demo_balance: 10000,
+        live_balance: initialBalance,
+        is_public_leaderboard: true,
+        ledger_updated_at: nowMs,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    )
+    .select('*')
+    .maybeSingle();
+
+  if (error || !data) {
+    // Fallback re-query in case email unique constraint hit on concurrent write
+    const retryRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    return profileRowToQuotexUser(retryRow);
+  }
+  return profileRowToQuotexUser(data as Record<string, unknown>);
+}
+
+export async function openLiveTradeInSupabase(params: {
+  uid: string;
+  amount: number;
+  displayName: string;
+  country?: string;
+  email?: string;
+  emailVerified?: boolean;
+  seedInitialBalance?: number;
+}): Promise<OpenLiveTradeSupabaseResult> {
+  const client = getSupabaseClient();
+  if (!client || !params.uid.trim()) {
+    return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
+  }
+
+  const cleanEmail = normalizeEmail(params.email);
+  const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+  const targetUserId =
+    typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+
+  const { data, error } = await client.rpc('open_live_trade_atomic', {
+    p_user_id: targetUserId,
+    p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
+    p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
+    p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+    p_email: cleanEmail ?? null,
+    p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+  });
+
+  if (error || !data || typeof data !== 'object') {
+    return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
+  }
+
+  const res = data as Record<string, unknown>;
+  if (res.ok !== true) {
+    return {
+      ok: false,
+      reason: res.reason === 'INSUFFICIENT_BALANCE' ? 'INSUFFICIENT_BALANCE' : 'UNAVAILABLE',
+      currentBalance: roundUsd(Math.max(0, toNum(res.current_balance, 0))),
+    };
+  }
+
+  const parsedProfile = profileRowToQuotexUser(
+    res.profile as Record<string, unknown> | undefined
+  );
+  const newBalance = roundUsd(Math.max(0, toNum(res.new_balance, parsedProfile?.balance ?? 0)));
+
+  return {
+    ok: true,
+    newBalance,
+    nextUser: parsedProfile ?? {
+      uid: targetUserId,
+      ...(cleanEmail ? { email: cleanEmail, emailVerified: true } : {}),
+      displayName: params.displayName || 'Trader',
+      country: params.country || 'BD',
+      balance: newBalance,
+      totalProfit: 0,
+      totalTurnover: 0,
+      wins: 0,
+      losses: 0,
+      isPublicLeaderboard: true,
+      updatedAtMs: Date.now(),
+    },
+  };
+}
+
+export async function settleTradeAtomicallyInSupabase(
+  params: Omit<AtomicTradeComputationInput, 'existingUser' | 'existingDailyBalance'>
+): Promise<AtomicTradeComputationOutput | null> {
+  const client = getSupabaseClient();
+  if (!client || !params.uid.trim()) return null;
+
+  const tradeId = params.tradeId.trim();
+  if (!tradeId) return null;
+
+  const cleanEmail = normalizeEmail(params.email);
+  const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+  const targetUserId =
+    typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+  const settledAtMs =
+    typeof params.settledAtMs === 'number' && Number.isFinite(params.settledAtMs) && params.settledAtMs > 0
+      ? Math.floor(params.settledAtMs)
+      : Date.now();
+
+  const { data, error } = await client.rpc('settle_trade_atomic', {
+    p_user_id: targetUserId,
+    p_trade_id: tradeId,
+    p_email: cleanEmail ?? null,
+    p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
+    p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+    p_symbol: (params.symbol || 'EURUSD_OTC').slice(0, 24),
+    p_pair: (params.pair || 'EUR/USD (OTC)').slice(0, 40),
+    p_direction: params.direction === 'DOWN' || params.direction === 'SELL' ? 'SELL' : 'BUY',
+    p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
+    p_payout_percent: Number.isFinite(params.payoutPercent) ? params.payoutPercent : 85,
+    p_entry_price: Number(params.entryPrice),
+    p_exit_price: Number(params.exitPrice),
+    p_opened_at: params.openedAt ? Math.floor(params.openedAt) : null,
+    p_expires_at: params.expiresAt ? Math.floor(params.expiresAt) : null,
+    p_settled_at: settledAtMs,
+    p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+    p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
+  });
+
+  if (error || !data || typeof data !== 'object') {
+    return null;
+  }
+
+  const raw = data as Record<string, unknown>;
+  const nextUser = profileRowToQuotexUser(raw.profile as Record<string, unknown> | undefined);
+  const nextTrade = tradeRowToQuotexTradeDoc(raw.trade as Record<string, unknown> | undefined);
+  const nextDaily = dailyBalanceRowToDoc(raw.daily_balance as Record<string, unknown> | undefined);
+
+  const fallback = computeAtomicQuotexSettlement({
+    ...params,
+    uid: targetUserId,
+    tradeId,
+    settledAtMs,
+    existingUser: nextUser,
+    existingDailyBalance: nextDaily,
+  });
+
+  const dateKey =
+    typeof raw.date_key === 'string' && raw.date_key ? raw.date_key : getUtcDateKey(settledAtMs);
+  const result: QuotexTradeResult =
+    raw.result === 'WIN' ? 'WIN' : raw.result === 'LOSS' ? 'LOSS' : 'DRAW';
+  const pnl = roundUsd(toNum(raw.pnl, nextTrade?.pnl ?? fallback.pnl));
+  const newBalance = roundUsd(
+    Math.max(0, toNum(raw.new_balance, nextUser?.balance ?? fallback.newBalance))
+  );
+
+  return {
+    dateKey,
+    result,
+    pnl,
+    newBalance,
+    nextUser: nextUser ?? fallback.nextUser,
+    nextTrade: nextTrade ?? fallback.nextTrade,
+    nextDailyBalance: nextDaily ?? fallback.nextDailyBalance,
+  };
+}
+
+export async function applyWalletDeltaToSupabaseUser(params: {
+  uid: string;
+  email?: string;
+  deltaUsd: number;
+  displayName?: string;
+  country?: string;
+}): Promise<number | null> {
+  const client = getSupabaseClient();
+  if (!client || !params.uid.trim()) return null;
+
+  const delta = roundUsd(Number(params.deltaUsd) || 0);
+  const existing = await resolveProfileRow(client, { uid: params.uid, email: params.email });
+  const nowMs = Date.now();
+
+  if (!existing) {
+    if (delta <= 0) return null;
+    const nextBalance = roundUsd(Math.max(0, delta));
+    const { data, error } = await client
+      .from('profiles')
+      .upsert(
+        {
+          id: params.uid.trim(),
+          email: normalizeEmail(params.email) ?? null,
+          display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
+          country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+          active_mode: 'LIVE',
+          live_balance: nextBalance,
+          ledger_updated_at: nowMs,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+      .select('live_balance')
+      .maybeSingle();
+    if (error || !data) return null;
+    return roundUsd(Math.max(0, toNum((data as { live_balance?: unknown }).live_balance, nextBalance)));
+  }
+
+  const targetId = String(existing.id);
+  const baseBalance = roundUsd(Math.max(0, toNum(existing.live_balance, 0)));
+  const nextBalance = roundUsd(Math.max(0, baseBalance + delta));
+  const { error } = await client
+    .from('profiles')
+    .update({
+      live_balance: nextBalance,
+      ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), nowMs),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', targetId);
+
+  return error ? null : nextBalance;
+}
+
+export async function syncAuthoritativeBalanceToSupabaseUser(params: {
+  targetUid: string;
+  email?: string;
+  balance: number;
+}): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const existing = await resolveProfileRow(client, { uid: params.targetUid, email: params.email });
+  if (!existing) return false;
+
+  const nextBalance = roundUsd(Math.max(0, Number(params.balance) || 0));
+  const { error } = await client
+    .from('profiles')
+    .update({
+      live_balance: nextBalance,
+      ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), Date.now()),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', String(existing.id));
+  return !error;
+}
+
+// ============================================================================
+// User Account Persistence & Subcollection Hydration
+// ============================================================================
+
+export async function loadUserAccountFromSupabase(
+  uid?: string,
+  email?: string
+): Promise<CloudRestoredUserAccount | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const row = await resolveProfileRow(client, { uid, email });
+  return profileRowToUserAccount(row);
+}
+
+export async function saveUserAccountToSupabase(
+  input: UserAccountCloudInput
+): Promise<CloudRestoredUserAccount | null> {
+  const client = getSupabaseClient();
+  const cleanEmail = normalizeEmail(input.email);
+  const cleanUid = input.uid?.trim();
+  if (!client || !cleanUid || !cleanEmail) return null;
+
+  const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+  const existingItem = profileRowToUserAccount(existingRow);
+
+  const incomingLedgerAt =
+    typeof input.ledgerUpdatedAt === 'number' && Number.isFinite(input.ledgerUpdatedAt)
+      ? Math.floor(input.ledgerUpdatedAt)
+      : Date.now();
+
+  if (existingItem && existingItem.ledgerUpdatedAt > incomingLedgerAt) {
+    return existingItem;
+  }
+
+  let nextLive = roundUsd(Math.max(0, Number(input.liveBalance) || 0));
+  if (
+    existingItem &&
+    existingItem.liveBalance > 0 &&
+    nextLive === 0 &&
+    !input.allowZeroLiveOverwrite
+  ) {
+    nextLive = existingItem.liveBalance;
+  }
+
+  const nextDemo = roundUsd(Math.max(0, Number(input.demoBalance) || 10000));
+  const targetId = existingItem?.uid || cleanUid;
+  const pendingTrades = input.pendingLiveTradesJson
+    ? decodePendingTradesJson(input.pendingLiveTradesJson)
+    : undefined;
+  const depositedMethods = Array.isArray(input.depositedMethodIds)
+    ? Array.from(new Set(input.depositedMethodIds)).slice(0, 20)
+    : existingItem?.depositedMethodIds ?? [];
+
+  const updatePayload: Record<string, unknown> = {
+    id: targetId,
+    email: cleanEmail,
+    display_name: (input.fullName || existingItem?.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
+    active_mode: input.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
+    demo_balance: nextDemo,
+    live_balance: nextLive,
+    deposited_method_ids: depositedMethods,
+    ledger_updated_at: Math.max(existingItem?.ledgerUpdatedAt ?? 0, incomingLedgerAt),
+    updated_at: new Date().toISOString(),
+  };
+  if (pendingTrades !== undefined) {
+    updatePayload.pending_live_trades = pendingTrades;
+  }
+
+  const { data, error } = await client
+    .from('profiles')
+    .upsert(updatePayload, { onConflict: 'id' })
+    .select('*')
+    .maybeSingle();
+
+  if (error || !data) return existingItem;
+  return profileRowToUserAccount(data as Record<string, unknown>);
+}
+
+export async function loadUserSubcollectionsFromSupabase(
+  uid?: string,
+  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {}
+): Promise<LoadedUserSubcollections> {
+  const empty: LoadedUserSubcollections = {
+    deposits: [],
+    withdrawals: [],
+    transactions: [],
+    demoClosedTrades: [],
+    liveClosedTrades: [],
+  };
+  const client = getSupabaseClient();
+  if (!client) return empty;
+
+  const cleanUid = uid?.trim() || fallbackUser.userId?.trim() || '';
+  const cleanEmail = normalizeEmail(fallbackUser.userEmail);
+  if (!cleanUid && !cleanEmail) return empty;
+
+  const resolved = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+  const targetUid =
+    typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : cleanUid;
+
+  const walletFilters: string[] = [];
+  if (targetUid) walletFilters.push(`user_id.eq.${targetUid}`);
+  if (cleanUid && cleanUid !== targetUid) walletFilters.push(`user_id.eq.${cleanUid}`);
+  if (cleanEmail) walletFilters.push(`user_email.eq.${cleanEmail}`);
+
+  const tradeFilters: string[] = [];
+  if (targetUid) tradeFilters.push(`user_id.eq.${targetUid}`);
+  if (cleanUid && cleanUid !== targetUid) tradeFilters.push(`user_id.eq.${cleanUid}`);
+  if (cleanEmail) tradeFilters.push(`email.eq.${cleanEmail}`);
+
+  try {
+    const [walletRes, tradesRes] = await Promise.all([
+      walletFilters.length > 0
+        ? client
+            .from('wallet_requests')
+            .select('*')
+            .or(walletFilters.join(','))
+            .order('created_at_ms', { ascending: false })
+            .limit(120)
+        : Promise.resolve({ data: [], error: null }),
+      tradeFilters.length > 0
+        ? client
+            .from('trades')
+            .select('*')
+            .or(tradeFilters.join(','))
+            .order('settled_at', { ascending: false })
+            .limit(200)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const deposits: CryptoDepositRequest[] = [];
+    const withdrawals: CryptoWithdrawalRequest[] = [];
+    const transactions: WalletTransaction[] = [];
+
+    const resolvedLiveBalance = roundUsd(Math.max(0, toNum(resolved?.live_balance, 0)));
+    for (const row of (walletRes.data ?? []) as Record<string, unknown>[]) {
+      const item = walletRequestRowToItem(row);
+      if (!item) continue;
+      if (item.requestKind === 'DEPOSIT') {
+        deposits.push({
+          id: item.id,
+          userId: item.userId,
+          userName: item.userName,
+          userEmail: item.userEmail,
+          methodId: item.methodId,
+          network: item.network,
+          walletAddress: item.addressOrWallet,
+          amount: item.amount,
+          txHash: item.txHash || '',
+          promoCode: item.promoCode,
+          bonusPercent: item.bonusPercent,
+          bonusAmount: item.bonusAmount,
+          status: item.status,
+          createdAt: item.createdAt,
+          reviewedAt: item.reviewedAt,
+          reviewNote: item.reviewNote,
+        });
+        transactions.push({
+          id: `tx_${item.id}`,
+          type: 'DEPOSIT',
+          amount: item.amount,
+          balanceAfter: resolvedLiveBalance,
+          methodOrAsset: item.network,
+          status:
+            item.status === 'APPROVED'
+              ? 'COMPLETED'
+              : item.status === 'REJECTED'
+                ? 'REJECTED'
+                : 'PENDING',
+          timestamp: item.reviewedAt ?? item.createdAt,
+          note:
+            item.status === 'APPROVED'
+              ? `Approved ${item.network} deposit · TxID ${item.txHash || item.id}`
+              : item.status === 'REJECTED'
+                ? item.reviewNote || `Deposit rejected · TxID ${item.txHash || item.id}`
+                : `Pending verification · TxID ${item.txHash || item.id}`,
+          txHash: item.txHash,
+          network: item.network,
+          requestId: item.id,
+        });
+      } else {
+        withdrawals.push({
+          id: item.id,
+          userId: item.userId,
+          userName: item.userName,
+          userEmail: item.userEmail,
+          methodId: item.methodId,
+          network: item.network,
+          destinationAddress: item.addressOrWallet,
+          amount: item.amount,
+          status: item.status,
+          createdAt: item.createdAt,
+          reviewedAt: item.reviewedAt,
+          reviewNote: item.reviewNote,
+        });
+        transactions.push({
+          id: `tx_${item.id}`,
+          type: 'WITHDRAWAL',
+          amount: item.amount,
+          balanceAfter: resolvedLiveBalance,
+          methodOrAsset: item.network,
+          status:
+            item.status === 'APPROVED'
+              ? 'COMPLETED'
+              : item.status === 'REJECTED'
+                ? 'REJECTED'
+                : 'PENDING',
+          timestamp: item.reviewedAt ?? item.createdAt,
+          note:
+            item.status === 'APPROVED'
+              ? `Approved ${item.network} withdrawal · ${item.addressOrWallet}`
+              : item.status === 'REJECTED'
+                ? item.reviewNote || 'Withdrawal rejected & refunded'
+                : `Pending payout to ${item.addressOrWallet}`,
+          network: item.network,
+          requestId: item.id,
+        });
+      }
+    }
+
+    const liveClosedTrades: ClosedTrade[] = [];
+    for (const row of (tradesRes.data ?? []) as Record<string, unknown>[]) {
+      const q = tradeRowToQuotexTradeDoc(row);
+      if (!q) continue;
+      const settledAt = q.settledAt ?? q.createdAtMs;
+      const openedAt = q.openedAt ?? Math.max(0, settledAt - 60_000);
+      const expiresAt = q.expiresAt ?? settledAt;
+      const durationSec = Math.max(
+        30,
+        Math.round((expiresAt - openedAt) / 1000)
+      ) as ClosedTrade['durationSeconds'];
+      const symbol =
+        q.symbol && q.symbol in ASSET_MAP
+          ? (q.symbol as ClosedTrade['symbol'])
+          : 'EURUSD_OTC';
+      const totalReturn =
+        q.result === 'WIN'
+          ? roundUsd(q.amount + q.pnl)
+          : q.result === 'DRAW'
+            ? roundUsd(q.amount)
+            : 0;
+
+      liveClosedTrades.push({
+        id: q.id,
+        symbol,
+        pair: q.pair,
+        direction: q.direction === 'SELL' ? 'DOWN' : 'UP',
+        amount: q.amount,
+        payoutPercent: q.payoutPercent,
+        entryPrice: q.entryPrice,
+        openedAt,
+        expiresAt,
+        durationSeconds: durationSec,
+        closePrice: q.exitPrice,
+        settledAt,
+        outcome: q.result === 'WIN' ? 'WON' : q.result === 'LOSS' ? 'LOST' : 'TIE',
+        profitLoss: q.pnl,
+        totalReturn,
+      });
+    }
+
+    deposits.sort((a, b) => b.createdAt - a.createdAt);
+    withdrawals.sort((a, b) => b.createdAt - a.createdAt);
+    transactions.sort((a, b) => b.timestamp - a.timestamp);
+    liveClosedTrades.sort((a, b) => b.settledAt - a.settledAt);
+
+    return {
+      deposits,
+      withdrawals,
+      transactions,
+      demoClosedTrades: [],
+      liveClosedTrades,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export async function syncUserDepositsBatchToSupabase(
+  uid: string,
+  deposits: readonly CryptoDepositRequest[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || !uid.trim() || deposits.length === 0) return { syncedCount: 0 };
+
+  const rows = deposits.slice(0, 60).map((d) => ({
+    id: d.id,
+    request_kind: 'DEPOSIT',
+    user_id: d.userId || uid,
+    user_name: (d.userName || 'Trader').slice(0, 80),
+    user_email: (d.userEmail || '').trim().toLowerCase(),
+    method_id: d.methodId || 'usdt_trc20',
+    network: d.network || 'Crypto',
+    address_or_wallet: d.walletAddress || '',
+    amount: roundUsd(Math.max(0, d.amount)),
+    tx_hash: d.txHash || '',
+    promo_code: d.promoCode ?? null,
+    bonus_percent: d.bonusPercent ?? null,
+    bonus_amount: d.bonusAmount ?? null,
+    status: d.status || 'PENDING',
+    review_note: d.reviewNote ?? null,
+    created_at_ms: Math.floor(d.createdAt || Date.now()),
+    reviewed_at_ms: d.reviewedAt ? Math.floor(d.reviewedAt) : null,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+export async function syncUserWithdrawalsBatchToSupabase(
+  uid: string,
+  withdrawals: readonly CryptoWithdrawalRequest[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || !uid.trim() || withdrawals.length === 0) return { syncedCount: 0 };
+
+  const rows = withdrawals.slice(0, 60).map((w) => ({
+    id: w.id,
+    request_kind: 'WITHDRAWAL',
+    user_id: w.userId || uid,
+    user_name: (w.userName || 'Trader').slice(0, 80),
+    user_email: (w.userEmail || '').trim().toLowerCase(),
+    method_id: w.methodId || 'usdt_trc20',
+    network: w.network || 'Crypto',
+    address_or_wallet: w.destinationAddress || '',
+    amount: roundUsd(Math.max(0, w.amount)),
+    tx_hash: '',
+    promo_code: null,
+    bonus_percent: null,
+    bonus_amount: null,
+    status: w.status || 'PENDING',
+    review_note: w.reviewNote ?? null,
+    created_at_ms: Math.floor(w.createdAt || Date.now()),
+    reviewed_at_ms: w.reviewedAt ? Math.floor(w.reviewedAt) : null,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+// ============================================================================
+// Leaderboard Daily
+// ============================================================================
+
+export async function syncUserLiveLeaderboardDailyToSupabase(params: {
+  uid: string;
+  displayName: string;
+  country?: string;
+  liveClosedTrades: readonly ClosedTrade[];
+  nowMs?: number;
+}): Promise<CloudRestoredLeaderboardDailyEntry | null> {
+  const client = getSupabaseClient();
+  if (!client || !params.uid.trim()) return null;
+
+  const nowMs = params.nowMs ?? Date.now();
+  const bounds = getLeaderboardWindowBounds(nowMs);
+  const dayKey = getUtcDayKey(bounds.periodStartMs);
+  const todaysTrades = params.liveClosedTrades.filter(
+    (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
+  );
+  if (todaysTrades.length === 0) return null;
+
+  let netProfitUsd = 0;
+  let winCount = 0;
+  let turnoverUsd = 0;
+  for (const t of todaysTrades) {
+    netProfitUsd += t.profitLoss;
+    turnoverUsd += t.amount;
+    if (t.outcome === 'WON') winCount += 1;
+  }
+
+  const rowId = `${dayKey}_${params.uid.trim()}`;
+  const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
+  const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
+
+  const { error } = await client.from('leaderboard_daily').upsert(
+    {
+      id: rowId,
+      day_key: dayKey,
+      user_id: params.uid.trim(),
+      display_name: cleanName,
+      country: cleanCountry,
+      net_profit_usd: roundUsd(netProfitUsd),
+      trades_count: todaysTrades.length,
+      win_count: winCount,
+      turnover_usd: roundUsd(turnoverUsd),
+      is_public_leaderboard: true,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+
+  if (error) return null;
+  return {
+    uid: params.uid.trim(),
+    dayKey,
+    displayName: cleanName,
+    country: cleanCountry,
+    netProfitUsd: roundUsd(netProfitUsd),
+    tradesCount: todaysTrades.length,
+    winCount,
+    turnoverUsd: roundUsd(turnoverUsd),
+  };
+}
+
+export async function loadDailyLeaderboardFromSupabase(
+  dayKey: string = getUtcDayKey()
+): Promise<CloudRestoredLeaderboardDailyEntry[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('leaderboard_daily')
+    .select('*')
+    .eq('day_key', dayKey)
+    .eq('is_public_leaderboard', true)
+    .order('net_profit_usd', { ascending: false })
+    .limit(100);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: CloudRestoredLeaderboardDailyEntry[] = [];
+  for (const row of data as Record<string, unknown>[]) {
+    const uid = typeof row.user_id === 'string' ? row.user_id : '';
+    if (!uid) continue;
+    out.push({
+      uid,
+      dayKey: typeof row.day_key === 'string' ? row.day_key : dayKey,
+      displayName: typeof row.display_name === 'string' ? row.display_name : 'Trader',
+      country: typeof row.country === 'string' ? row.country : 'BD',
+      netProfitUsd: roundUsd(toNum(row.net_profit_usd, 0)),
+      tradesCount: Math.max(0, Math.floor(toNum(row.trades_count, 0))),
+      winCount: Math.max(0, Math.floor(toNum(row.win_count, 0))),
+      turnoverUsd: roundUsd(Math.max(0, toNum(row.turnover_usd, 0))),
+    });
+  }
+  return out;
+}
+
+// ============================================================================
+// Platform Settings & Admin Passcode Security
+// ============================================================================
+
+export async function loadPlatformSettingsFromSupabase(): Promise<{
+  payouts?: AssetPayoutMap;
+  otcControls?: OtcControlMap;
+  otpSettings?: OtpSecuritySettings;
+  settingsUpdatedAt?: number;
+} | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const { data, error } = await client
+    .from('platform_settings')
+    .select('*')
+    .eq('id', 'default')
+    .maybeSingle();
+
+  if (error || !data) return null;
+  const raw = data as Record<string, unknown>;
+  return {
+    payouts:
+      raw.payouts && typeof raw.payouts === 'object'
+        ? ({ ...DEFAULT_ASSET_PAYOUTS, ...(raw.payouts as AssetPayoutMap) })
+        : undefined,
+    otcControls:
+      raw.otc_controls && typeof raw.otc_controls === 'object'
+        ? ({ ...DEFAULT_OTC_CONTROLS, ...(raw.otc_controls as OtcControlMap) })
+        : undefined,
+    otpSettings:
+      raw.otp_settings && typeof raw.otp_settings === 'object' && Object.keys(raw.otp_settings as object).length > 0
+        ? (raw.otp_settings as OtpSecuritySettings)
+        : undefined,
+    settingsUpdatedAt: toNum(raw.settings_updated_at, 0) || undefined,
+  };
+}
+
+export async function savePlatformSettingsToSupabase(
+  payouts: AssetPayoutMap,
+  otcControls: OtcControlMap,
+  settingsUpdatedAt?: number
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  const existing = await client
+    .from('platform_settings')
+    .select('settings_updated_at')
+    .eq('id', 'default')
+    .maybeSingle();
+
+  const existingUpdatedAt = toNum(
+    (existing.data as { settings_updated_at?: unknown } | null)?.settings_updated_at,
+    0
+  );
+  const nextUpdatedAt = Math.floor(settingsUpdatedAt ?? Date.now());
+  if (existingUpdatedAt > 0 && nextUpdatedAt > 0 && existingUpdatedAt > nextUpdatedAt) {
+    return;
+  }
+
+  await client.from('platform_settings').upsert(
+    {
+      id: 'default',
+      payouts,
+      otc_controls: otcControls,
+      settings_updated_at: nextUpdatedAt,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+}
+
+export async function loadAdminSecurityFromSupabase(): Promise<{ passcodeHash: string } | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('platform_settings')
+    .select('admin_passcode_hash')
+    .eq('id', 'default')
+    .maybeSingle();
+  if (error || !data) return null;
+  const hash = (data as { admin_passcode_hash?: unknown }).admin_passcode_hash;
+  if (typeof hash === 'string' && hash.trim().length >= 10) {
+    return { passcodeHash: hash.trim() };
+  }
+  return null;
+}
+
+export async function saveAdminSecurityToSupabase(
+  passcodeHash: string
+): Promise<'saved' | 'already_exists' | 'failed'> {
+  const client = getSupabaseClient();
+  const cleanHash = passcodeHash.trim();
+  if (!client || cleanHash.length < 10) return 'failed';
+
+  const existing = await loadAdminSecurityFromSupabase();
+  if (existing) return 'already_exists';
+
+  const { error } = await client.from('platform_settings').upsert(
+    {
+      id: 'default',
+      admin_passcode_hash: cleanHash,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+  return error ? 'failed' : 'saved';
+}
+
+// ============================================================================
+// Payment Methods
+// ============================================================================
+
+export async function loadPaymentMethodsFromSupabase(): Promise<
+  Array<PaymentMethodConfig & { sortOrder?: number }>
+> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('payment_methods')
+    .select('*')
+    .order('sort_order', { ascending: true })
+    .limit(100);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: Array<PaymentMethodConfig & { sortOrder?: number }> = [];
+  for (const row of data as Record<string, unknown>[]) {
+    const parsed = paymentMethodRowToConfig(row);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export async function savePaymentMethodToSupabase(
+  method: PaymentMethodConfig,
+  sortOrder = 0
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  await client.from('payment_methods').upsert(
+    {
+      id: method.id,
+      label: method.label,
+      network_name: method.networkName,
+      address: method.address,
+      min_amount: roundUsd(Math.max(1, method.minAmount)),
+      confirmations: method.confirmations,
+      enabled: method.enabled,
+      allow_deposit: method.allowDeposit,
+      allow_withdraw: method.allowWithdraw,
+      kind: method.kind,
+      has_custom_scanner: Boolean(method.hasCustomScanner),
+      scanner_updated_at: method.scannerUpdatedAt ? Math.floor(method.scannerUpdatedAt) : null,
+      category: inferPaymentMethodCategory(method),
+      popular: Boolean(method.popular),
+      icon_key: method.iconKey ?? null,
+      sort_order: sortOrder,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+}
+
+export async function syncAllPaymentMethodsToSupabase(
+  methods: PaymentMethodConfig[]
+): Promise<{ uploadedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || methods.length === 0) return { uploadedCount: 0 };
+
+  const rows = methods.map((m, idx) => ({
+    id: m.id,
+    label: m.label,
+    network_name: m.networkName,
+    address: m.address,
+    min_amount: roundUsd(Math.max(1, m.minAmount)),
+    confirmations: m.confirmations,
+    enabled: m.enabled,
+    allow_deposit: m.allowDeposit,
+    allow_withdraw: m.allowWithdraw,
+    kind: m.kind,
+    has_custom_scanner: Boolean(m.hasCustomScanner),
+    scanner_updated_at: m.scannerUpdatedAt ? Math.floor(m.scannerUpdatedAt) : null,
+    category: inferPaymentMethodCategory(m),
+    popular: Boolean(m.popular),
+    icon_key: m.iconKey ?? null,
+    sort_order: idx,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('payment_methods').upsert(rows, { onConflict: 'id' });
+  return { uploadedCount: error ? 0 : rows.length };
+}
+
+export async function deletePaymentMethodFromSupabase(methodId: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client || !methodId) return;
+  await client.from('payment_methods').delete().eq('id', methodId);
+}
+
+// ============================================================================
+// Notifications
+// ============================================================================
+
+export async function loadNotificationsFromSupabase(): Promise<AdminBroadcastNotification[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('notifications')
+    .select('*')
+    .order('created_at_ms', { ascending: false })
+    .limit(50);
+
+  if (error || !Array.isArray(data)) return [];
+  return (data as Record<string, unknown>[])
+    .filter((r) => typeof r.id === 'string' && typeof r.title === 'string')
+    .map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      message: String(r.message ?? ''),
+      category:
+        r.category === 'IMPORTANT' || r.category === 'PROMO' ? r.category : 'INFO',
+      createdAt: parseTimestampMs(r.created_at_ms) ?? Date.now(),
+    }));
+}
+
+export async function saveNotificationToSupabase(
+  notif: AdminBroadcastNotification
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+  await client.from('notifications').upsert(
+    {
+      id: notif.id,
+      title: notif.title,
+      message: notif.message,
+      category: notif.category,
+      created_at_ms: Math.floor(notif.createdAt || Date.now()),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+}
+
+export async function deleteNotificationFromSupabase(notifId: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client || !notifId) return;
+  await client.from('notifications').delete().eq('id', notifId);
+}
+
+export async function syncAllNotificationsToSupabase(
+  notifications: AdminBroadcastNotification[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || notifications.length === 0) return { syncedCount: 0 };
+
+  const rows = notifications.slice(0, 50).map((n) => ({
+    id: n.id,
+    title: n.title,
+    message: n.message,
+    category: n.category,
+    created_at_ms: Math.floor(n.createdAt || Date.now()),
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('notifications').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+// ============================================================================
+// Bonus Codes
+// ============================================================================
+
+export async function loadBonusCodesFromSupabase(): Promise<BonusPromoCode[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('bonus_codes')
+    .select('*')
+    .order('created_at_ms', { ascending: false })
+    .limit(100);
+
+  if (error || !Array.isArray(data)) return [];
+  return (data as Record<string, unknown>[])
+    .filter((r) => typeof r.id === 'string' && typeof r.code === 'string')
+    .map((r) => ({
+      id: String(r.id),
+      code: String(r.code).toUpperCase(),
+      bonusPercent: toNum(r.bonus_percent, 10),
+      minDeposit: roundUsd(Math.max(1, toNum(r.min_deposit, 10))),
+      enabled: r.enabled !== false,
+      createdAt: parseTimestampMs(r.created_at_ms) ?? Date.now(),
+      updatedAt: parseTimestampMs(r.updated_at_ms) ?? Date.now(),
+    }));
+}
+
+export async function saveBonusCodeToSupabase(promo: BonusPromoCode): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  await client.from('bonus_codes').upsert(
+    {
+      id: promo.id,
+      code: promo.code.toUpperCase(),
+      bonus_percent: promo.bonusPercent,
+      min_deposit: roundUsd(Math.max(1, promo.minDeposit)),
+      enabled: promo.enabled,
+      created_at_ms: Math.floor(promo.createdAt || Date.now()),
+      updated_at_ms: Math.floor(promo.updatedAt || Date.now()),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+}
+
+export async function deleteBonusCodeFromSupabase(codeId: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client || !codeId) return;
+  await client.from('bonus_codes').delete().eq('id', codeId);
+}
+
+export async function syncAllBonusCodesToSupabase(
+  codes: BonusPromoCode[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || codes.length === 0) return { syncedCount: 0 };
+
+  const rows = codes.slice(0, 100).map((promo) => ({
+    id: promo.id,
+    code: promo.code.toUpperCase(),
+    bonus_percent: promo.bonusPercent,
+    min_deposit: roundUsd(Math.max(1, promo.minDeposit)),
+    enabled: promo.enabled,
+    created_at_ms: Math.floor(promo.createdAt || Date.now()),
+    updated_at_ms: Math.floor(promo.updatedAt || Date.now()),
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('bonus_codes').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+// ============================================================================
+// Admin Users, Profiles, KYC & Wallet Requests
+// ============================================================================
+
+export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('profiles')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(250);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: CloudRestoredUser[] = [];
+  for (const row of data as Record<string, unknown>[]) {
+    const parsed = profileRowToCloudRestoredUser(row);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserAccount[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('profiles')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(250);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: CloudRestoredUserAccount[] = [];
+  for (const row of data as Record<string, unknown>[]) {
+    const parsed = profileRowToUserAccount(row);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export async function loadAdminQuotexUsersFromSupabase(): Promise<QuotexUserDoc[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('profiles')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(250);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: QuotexUserDoc[] = [];
+  for (const row of data as Record<string, unknown>[]) {
+    const parsed = profileRowToQuotexUser(row);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+export async function syncAdminUsersToSupabase(
+  traders: AdminUserBackupInput[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || traders.length === 0) return { syncedCount: 0 };
+
+  const existing = await loadUserAccountsFromSupabase();
+  const byId = new Map(existing.map((u) => [u.uid, u]));
+  const byEmail = new Map(existing.map((u) => [canonicalizeEmail(u.email), u]));
+
+  let syncedCount = 0;
+  for (const trader of traders.slice(0, 250)) {
+    const cleanEmail = normalizeEmail(trader.email);
+    if (!cleanEmail) continue;
+    const prev = byId.get(trader.id) ?? byEmail.get(canonicalizeEmail(cleanEmail));
+    const targetId = prev?.uid || trader.id;
+
+    let liveBalance = roundUsd(Math.max(0, Number(trader.liveBalance) || 0));
+    if (
+      prev &&
+      prev.liveBalance > 0 &&
+      liveBalance === 0 &&
+      trader.hasLiveDebitActivity !== true
+    ) {
+      liveBalance = prev.liveBalance;
+    }
+
+    const ledgerUpdatedAt = Math.max(
+      prev?.ledgerUpdatedAt ?? 0,
+      Math.floor(trader.ledgerUpdatedAt ?? 0)
+    );
+    const depositedMethods = Array.isArray(trader.depositedMethodIds)
+      ? Array.from(new Set([...(prev?.depositedMethodIds ?? []), ...trader.depositedMethodIds])).slice(0, 20)
+      : prev?.depositedMethodIds ?? [];
+
+    const { error } = await client.from('profiles').upsert(
+      {
+        id: targetId,
+        email: cleanEmail,
+        display_name: (trader.fullName || prev?.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
+        country: (trader.country || 'BD').trim().slice(0, 60) || 'BD',
+        phone: trader.phone || '',
+        date_of_birth: trader.dateOfBirth || '',
+        kyc_status: trader.kycStatus || 'UNVERIFIED',
+        kyc_submission: trader.kycSubmission ?? null,
+        active_mode: trader.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
+        demo_balance: roundUsd(Math.max(0, Number(trader.demoBalance) || 10000)),
+        live_balance: liveBalance,
+        deposited_method_ids: depositedMethods,
+        ledger_updated_at: ledgerUpdatedAt,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+    if (!error) syncedCount += 1;
+  }
+
+  return { syncedCount };
+}
+
+export async function saveKycRegistryToSupabase(params: {
+  email: string;
+  kycStatus: 'VERIFIED' | 'UNVERIFIED';
+  documentType?: IdDocumentType;
+  maskedDocumentNumber?: string;
+  issuingCountry?: string;
+  verifiedAt?: number;
+}): Promise<void> {
+  const client = getSupabaseClient();
+  const cleanEmail = normalizeEmail(params.email);
+  if (!client || !cleanEmail) return;
+
+  const existing = await resolveProfileRow(client, { email: cleanEmail });
+  if (!existing) return;
+
+  const prevSub =
+    existing.kyc_submission && typeof existing.kyc_submission === 'object'
+      ? (existing.kyc_submission as Record<string, unknown>)
+      : {};
+
+  await client
+    .from('profiles')
+    .update({
+      kyc_status: params.kycStatus,
+      kyc_submission: {
+        ...prevSub,
+        ...(params.documentType ? { documentType: params.documentType } : {}),
+        ...(params.maskedDocumentNumber
+          ? { maskedDocumentNumber: params.maskedDocumentNumber }
+          : {}),
+        ...(params.issuingCountry ? { issuingCountry: params.issuingCountry } : {}),
+        submittedAt:
+          typeof prevSub.submittedAt === 'number'
+            ? prevSub.submittedAt
+            : params.verifiedAt ?? Date.now(),
+      },
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', String(existing.id));
+}
+
+export async function loadWalletRequestsFromSupabase(): Promise<CloudRestoredWalletRequest[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('wallet_requests')
+    .select('*')
+    .order('created_at_ms', { ascending: false })
+    .limit(250);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: CloudRestoredWalletRequest[] = [];
+  for (const row of data as Record<string, unknown>[]) {
+    const item = walletRequestRowToItem(row);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+export async function syncWalletRequestsToSupabase(
+  requests: AdminWalletRequestBackupInput[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || requests.length === 0) return { syncedCount: 0 };
+
+  const rows = requests.slice(0, 200).map((item) => ({
+    id: item.id,
+    request_kind: item.requestKind,
+    user_id: item.userId,
+    user_name: (item.userName || 'Trader').slice(0, 80),
+    user_email: (item.userEmail || '').trim().toLowerCase(),
+    method_id: item.methodId || 'usdt_trc20',
+    network: item.network || 'Crypto',
+    address_or_wallet: item.addressOrWallet || '',
+    amount: roundUsd(Math.max(0, item.amount)),
+    tx_hash: item.txHash ?? '',
+    promo_code: item.promoCode ?? null,
+    bonus_percent: item.bonusPercent ?? null,
+    bonus_amount: item.bonusAmount ?? null,
+    status: item.status || 'PENDING',
+    review_note: item.reviewNote ?? null,
+    created_at_ms: Math.floor(item.createdAt || Date.now()),
+    reviewed_at_ms: item.reviewedAt ? Math.floor(item.reviewedAt) : null,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+export async function syncAdminWalletReviewToUserAccountSupabase(params: {
+  userEmail: string;
+  liveBalance: number;
+  ledgerUpdatedAt: number;
+  depositedMethodIds?: string[];
+  depositRequest?: CryptoDepositRequest;
+  withdrawalRequest?: CryptoWithdrawalRequest;
+}): Promise<void> {
+  const client = getSupabaseClient();
+  const cleanEmail = normalizeEmail(params.userEmail);
+  if (!client || !cleanEmail) return;
+
+  const existing = await resolveProfileRow(client, { email: cleanEmail });
+  if (existing) {
+    const nextLive = roundUsd(Math.max(0, Number(params.liveBalance) || 0));
+    const prevMethods = Array.isArray(existing.deposited_method_ids)
+      ? existing.deposited_method_ids.filter((m): m is string => typeof m === 'string')
+      : [];
+    const nextMethods = Array.isArray(params.depositedMethodIds)
+      ? Array.from(new Set([...prevMethods, ...params.depositedMethodIds])).slice(0, 20)
+      : prevMethods;
+
+    await client
+      .from('profiles')
+      .update({
+        live_balance: nextLive,
+        deposited_method_ids: nextMethods,
+        ledger_updated_at: Math.max(
+          toNum(existing.ledger_updated_at, 0),
+          Math.floor(params.ledgerUpdatedAt || Date.now())
+        ),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', String(existing.id));
+  }
+
+  if (params.depositRequest) {
+    await syncUserDepositsBatchToSupabase(params.depositRequest.userId, [params.depositRequest]);
+  }
+  if (params.withdrawalRequest) {
+    await syncUserWithdrawalsBatchToSupabase(params.withdrawalRequest.userId, [
+      params.withdrawalRequest,
+    ]);
+  }
+}
+
+// ============================================================================
+// Affiliate Program Tables
+// ============================================================================
+
+export async function loadAffiliateProgramConfigFromSupabase(): Promise<AffiliateProgramSettings | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const { data, error } = await client
+    .from('affiliates')
+    .select('data')
+    .eq('id', AFFILIATE_PROGRAM_ROW_ID)
+    .maybeSingle();
+
+  if (error || !data) return null;
+  const raw = (data as { data?: unknown }).data;
+  if (!raw || typeof raw !== 'object') return null;
+  return (
+    cloudAffiliateProgramConfigDocToItem(raw as Record<string, unknown>) ??
+    DEFAULT_AFFILIATE_PROGRAM_SETTINGS
+  );
+}
+
+export async function saveAffiliateProgramConfigToSupabase(
+  settings: AffiliateProgramSettings
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  await client.from('affiliates').upsert(
+    {
+      id: AFFILIATE_PROGRAM_ROW_ID,
+      data: settings,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+}
+
+export async function loadAffiliatesFromSupabase(): Promise<AffiliatePartner[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('affiliates')
+    .select('id, data')
+    .neq('id', AFFILIATE_PROGRAM_ROW_ID)
+    .limit(200);
+
+  if (error || !Array.isArray(data)) return [];
+  const out: AffiliatePartner[] = [];
+  for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
+    if (!row.data) continue;
+    const item = cloudAdminAffiliateDocToItem(row.data);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+export async function syncAllAffiliatesToSupabase(
+  partners: AffiliatePartner[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || partners.length === 0) return { syncedCount: 0 };
+
+  const rows = partners.slice(0, 150).map((partner) => ({
+    id: partner.id,
+    data: partner,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('affiliates').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+export async function loadAffiliatePayoutsFromSupabase(): Promise<AffiliatePayoutRequest[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client.from('affiliate_payouts').select('id, data').limit(200);
+  if (error || !Array.isArray(data)) return [];
+  const out: AffiliatePayoutRequest[] = [];
+  for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
+    if (!row.data) continue;
+    const item = cloudAdminAffiliatePayoutDocToItem(row.data);
+    if (item) out.push(item);
+  }
+  out.sort((a, b) => b.createdAt - a.createdAt);
+  return out;
+}
+
+export async function syncAllAffiliatePayoutsToSupabase(
+  payouts: AffiliatePayoutRequest[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || payouts.length === 0) return { syncedCount: 0 };
+
+  const rows = payouts.slice(0, 150).map((payout) => ({
+    id: payout.id,
+    data: payout,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client.from('affiliate_payouts').upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+export async function loadAffiliateAttributionsFromSupabase(): Promise<
+  AffiliateReferralAttribution[]
+> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+
+  const { data, error } = await client
+    .from('affiliate_attributions')
+    .select('id, data')
+    .limit(250);
+  if (error || !Array.isArray(data)) return [];
+  const out: AffiliateReferralAttribution[] = [];
+  for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
+    if (!row.data) continue;
+    const item = cloudAdminAffiliateAttributionDocToItem(row.data);
+    if (item) out.push(item);
+  }
+  out.sort((a, b) => b.registeredAt - a.registeredAt);
+  return out;
+}
+
+export async function syncAllAffiliateAttributionsToSupabase(
+  attributions: AffiliateReferralAttribution[]
+): Promise<{ syncedCount: number }> {
+  const client = getSupabaseClient();
+  if (!client || attributions.length === 0) return { syncedCount: 0 };
+
+  const rows = attributions.slice(0, 200).map((attr) => ({
+    id: attr.traderUserId,
+    data: attr,
+    updated_at: new Date().toISOString(),
+  }));
+
+  const { error } = await client
+    .from('affiliate_attributions')
+    .upsert(rows, { onConflict: 'id' });
+  return { syncedCount: error ? 0 : rows.length };
+}
+
+// ============================================================================
+// Root Supabase Realtime Subscriptions
+// ============================================================================
+
+export function subscribeSupabaseUserRealtime(
+  params: { uid: string; email?: string },
+  onDoc: (userDoc: QuotexUserDoc) => void,
+  onAccount?: (account: CloudRestoredUserAccount) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client || (!params.uid.trim() && !normalizeEmail(params.email))) return () => {};
+
+  const refresh = async () => {
+    const row = await resolveProfileRow(client, { uid: params.uid, email: params.email });
+    if (!row) return;
+    const qUser = profileRowToQuotexUser(row);
+    if (qUser) onDoc(qUser);
+    const acc = profileRowToUserAccount(row);
+    if (acc && onAccount) onAccount(acc);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'profiles', () => {
+    void refresh();
+  });
+}
+
+export function subscribeSupabaseTradesRealtime(
+  params: { uid: string; email?: string },
+  onTrades: (trades: QuotexTradeDoc[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  const cleanUid = params.uid.trim();
+  const cleanEmail = normalizeEmail(params.email);
+  if (!client || (!cleanUid && !cleanEmail)) return () => {};
+
+  const refresh = async () => {
+    const resolved = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+    const targetUid =
+      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : cleanUid;
+    const filters: string[] = [];
+    if (targetUid) filters.push(`user_id.eq.${targetUid}`);
+    if (cleanUid && cleanUid !== targetUid) filters.push(`user_id.eq.${cleanUid}`);
+    if (cleanEmail) filters.push(`email.eq.${cleanEmail}`);
+    if (filters.length === 0) return;
+
+    const { data, error } = await client
+      .from('trades')
+      .select('*')
+      .or(filters.join(','))
+      .order('settled_at', { ascending: false })
+      .limit(120);
+    if (error || !Array.isArray(data)) return;
+
+    const out: QuotexTradeDoc[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = tradeRowToQuotexTradeDoc(row);
+      if (parsed) out.push(parsed);
+    }
+    out.sort((a, b) => (b.settledAt ?? b.createdAtMs) - (a.settledAt ?? a.createdAtMs));
+    onTrades(out);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'trades', () => {
+    void refresh();
+  });
+}
+
+export function subscribeSupabaseDailyBalancesRealtime(
+  params: { uid: string; email?: string },
+  onDailyBalances: (rows: DailyBalanceDoc[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  const cleanUid = params.uid.trim();
+  const cleanEmail = normalizeEmail(params.email);
+  if (!client || (!cleanUid && !cleanEmail)) return () => {};
+
+  const refresh = async () => {
+    const resolved = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+    const targetUid =
+      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : cleanUid;
+    if (!targetUid) return;
+
+    const { data, error } = await client
+      .from('daily_balances')
+      .select('*')
+      .eq('user_id', targetUid)
+      .order('date_key', { ascending: false })
+      .limit(60);
+    if (error || !Array.isArray(data)) return;
+
+    const out: DailyBalanceDoc[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = dailyBalanceRowToDoc(row);
+      if (parsed) out.push(parsed);
+    }
+    onDailyBalances(out);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'daily_balances', () => {
+    void refresh();
+  });
+}
+
+export function subscribeDailyLeaderboardFromSupabase(
+  onEntries: (entries: CloudRestoredLeaderboardDailyEntry[]) => void,
+  dayKey: string = getUtcDayKey()
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const entries = await loadDailyLeaderboardFromSupabase(dayKey);
+    onEntries(entries);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'leaderboard_daily', () => {
+    void refresh();
+  });
+}
+
+export function subscribeSupabaseLeaderboardUsersRealtime(
+  onUsers: (users: QuotexUserDoc[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .eq('is_public_leaderboard', true)
+      .order('total_profit', { ascending: false })
+      .limit(50);
+    if (error || !Array.isArray(data)) return;
+    const out: QuotexUserDoc[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = profileRowToQuotexUser(row);
+      if (parsed) out.push(parsed);
+    }
+    onUsers(out);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'profiles', () => {
+    void refresh();
+  });
+}
+
+export function subscribePlatformSettingsFromSupabase(
+  onData: (data: {
+    payouts?: AssetPayoutMap;
+    otcControls?: OtcControlMap;
+    settingsUpdatedAt?: number;
+  }) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const settings = await loadPlatformSettingsFromSupabase();
+    if (settings) onData(settings);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'platform_settings', () => {
+    void refresh();
+  });
+}
+
+export function subscribePaymentMethodsFromSupabase(
+  onMethods: (methods: Array<PaymentMethodConfig & { sortOrder?: number }>) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const methods = await loadPaymentMethodsFromSupabase();
+    if (methods.length > 0) onMethods(methods);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'payment_methods', () => {
+    void refresh();
+  });
+}
+
+export function subscribeNotificationsFromSupabase(
+  onNotifications: (items: AdminBroadcastNotification[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const items = await loadNotificationsFromSupabase();
+    onNotifications(items);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'notifications', () => {
+    void refresh();
+  });
+}
+
+export function subscribeBonusCodesFromSupabase(
+  onCodes: (codes: BonusPromoCode[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const codes = await loadBonusCodesFromSupabase();
+    onCodes(codes);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'bonus_codes', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAffiliateProgramConfigFromSupabase(
+  onConfig: (settings: AffiliateProgramSettings) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const cfg = await loadAffiliateProgramConfigFromSupabase();
+    if (cfg) onConfig(cfg);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'affiliates', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAdminUsersFromSupabase(
+  onUsers: (users: CloudRestoredUser[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const users = await loadAdminUsersFromSupabase();
+    onUsers(users);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'profiles', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAdminUserAccountsFromSupabase(
+  onAccounts: (accounts: CloudRestoredUserAccount[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const accounts = await loadUserAccountsFromSupabase();
+    onAccounts(accounts);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'profiles', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAdminQuotexUsersRealtimeFromSupabase(
+  onUsers: (users: QuotexUserDoc[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const users = await loadAdminQuotexUsersFromSupabase();
+    onUsers(users);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'profiles', () => {
+    void refresh();
+  });
+}
+
+export function subscribeWalletRequestsFromSupabase(
+  onRequests: (items: CloudRestoredWalletRequest[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const items = await loadWalletRequestsFromSupabase();
+    onRequests(items);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'wallet_requests', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAdminAffiliatesFromSupabase(
+  onPartners: (partners: AffiliatePartner[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const partners = await loadAffiliatesFromSupabase();
+    onPartners(partners);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'affiliates', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAdminAffiliatePayoutsFromSupabase(
+  onPayouts: (payouts: AffiliatePayoutRequest[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const payouts = await loadAffiliatePayoutsFromSupabase();
+    onPayouts(payouts);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'affiliate_payouts', () => {
+    void refresh();
+  });
+}
+
+export function subscribeAdminAffiliateAttributionsFromSupabase(
+  onAttributions: (attributions: AffiliateReferralAttribution[]) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const refresh = async () => {
+    const attributions = await loadAffiliateAttributionsFromSupabase();
+    onAttributions(attributions);
+  };
+
+  void refresh();
+  return subscribeTableChanges(client, 'affiliate_attributions', () => {
+    void refresh();
+  });
+}

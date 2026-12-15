@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   auth,
-  getCloudDatabaseInfo,
-  isFirestoreQuotaPaused,
+  signInAdminWithGoogle,
+  signOutAdminFirebase,
 } from '../firebase';
 import {
   Activity,
+  AlertTriangle,
   ArrowDownToLine,
   ArrowLeft,
   ArrowUpFromLine,
@@ -16,8 +17,10 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  Code2,
   Copy,
   CreditCard,
+  Database,
   ExternalLink,
   Eye,
   FileCheck2,
@@ -102,40 +105,48 @@ import {
   buildFirebaseAuthorizedDomainsUrl,
 } from '../shared/firebaseAuthHelpers';
 import {
-  deleteBonusCodeFromCloud,
-  deleteNotificationFromCloud,
-  deletePaymentMethodFromCloud,
-  loadAdminSecurityFromCloud,
-  loadAdminUsersFromCloud,
-  loadAffiliateAttributionsFromCloud,
-  loadAffiliatePayoutsFromCloud,
-  loadAffiliateProgramConfigFromCloud,
-  loadAffiliatesFromCloud,
-  loadBonusCodesFromCloud,
-  loadNotificationsFromCloud,
-  loadPaymentMethodsFromCloud,
-  loadPlatformSettingsFromCloud,
-  loadUserAccountsFromCloud,
-  loadWalletRequestsFromCloud,
-  saveAffiliateProgramConfigToCloud,
-  saveBonusCodeToCloud,
-  saveKycRegistryToCloud,
-  saveNotificationToCloud,
-  savePaymentMethodToCloud,
-  savePlatformSettingsToCloud,
-  signInAdminWithGoogle,
-  signOutAdminFirebase,
-  syncAdminUsersToCloud,
-  syncAdminWalletReviewToUserAccountCloud,
-  syncAllAffiliateAttributionsToCloud,
-  syncAllAffiliatePayoutsToCloud,
-  syncAllAffiliatesToCloud,
-  syncAllBonusCodesToCloud,
-  syncAllNotificationsToCloud,
-  syncAllPaymentMethodsToCloud,
-  syncWalletRequestsToCloud,
-} from '../utils/firebaseConfigStore';
-import { loadAdminQuotexUsersFromCloud } from '../utils/quotexFirestore';
+  ALL_SUPABASE_TABLES,
+  clearSupabaseCredentials,
+  getSupabaseConfig,
+  REQUIRED_CORE_TABLES,
+  saveSupabaseCredentials,
+  SUPABASE_SETUP_SQL,
+  testSupabaseConnection,
+  type SupabaseConnectionCheckResult,
+} from '../lib/supabase';
+import {
+  deleteBonusCodeFromSupabase,
+  deleteNotificationFromSupabase,
+  deletePaymentMethodFromSupabase,
+  loadAdminQuotexUsersFromSupabase,
+  loadAdminSecurityFromSupabase,
+  loadAdminUsersFromSupabase,
+  loadAffiliateAttributionsFromSupabase,
+  loadAffiliatePayoutsFromSupabase,
+  loadAffiliateProgramConfigFromSupabase,
+  loadAffiliatesFromSupabase,
+  loadBonusCodesFromSupabase,
+  loadNotificationsFromSupabase,
+  loadPaymentMethodsFromSupabase,
+  loadPlatformSettingsFromSupabase,
+  loadUserAccountsFromSupabase,
+  loadWalletRequestsFromSupabase,
+  saveAffiliateProgramConfigToSupabase,
+  saveBonusCodeToSupabase,
+  saveKycRegistryToSupabase,
+  saveNotificationToSupabase,
+  savePaymentMethodToSupabase,
+  savePlatformSettingsToSupabase,
+  syncAdminUsersToSupabase,
+  syncAdminWalletReviewToUserAccountSupabase,
+  syncAllAffiliateAttributionsToSupabase,
+  syncAllAffiliatePayoutsToSupabase,
+  syncAllAffiliatesToSupabase,
+  syncAllBonusCodesToSupabase,
+  syncAllNotificationsToSupabase,
+  syncAllPaymentMethodsToSupabase,
+  syncWalletRequestsToSupabase,
+} from '../lib/supabaseStore';
 import {
   ADMIN_PERSISTED_SNAPSHOT_KEY,
   clearPersistedAdminSnapshot,
@@ -311,6 +322,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCloudLastSyncedAt,
     firebaseIdToken,
     firebaseUid,
+    supabaseStatus: sharedSupabaseStatus,
+    setSupabaseStatus: setSharedSupabaseStatus,
+    supabaseConfigVersion,
   } = sharedStore;
 
   activeUserSessionToken = userSessionToken ?? null;
@@ -325,7 +339,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [configured, setConfigured] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [restoringCloudPasscode, setRestoringCloudPasscode] = useState(false);
-  const cloudDbInfo = getCloudDatabaseInfo();
+
+  // Supabase connection & SQL setup modal state
+  const [localSupabaseStatus, setLocalSupabaseStatus] =
+    useState<SupabaseConnectionCheckResult | null>(null);
+  const effectiveSupabaseStatus = sharedSupabaseStatus ?? localSupabaseStatus;
+  const currentSupabaseCfg = getSupabaseConfig();
+  const supabaseHostLabel = (() => {
+    if (!currentSupabaseCfg.url) return 'Not configured';
+    try {
+      return new URL(currentSupabaseCfg.url).host;
+    } catch {
+      return currentSupabaseCfg.url;
+    }
+  })();
+  const [dbModalOpen, setDbModalOpen] = useState(false);
+  const [supabaseUrlInput, setSupabaseUrlInput] = useState(() => getSupabaseConfig().url);
+  const [supabaseKeyInput, setSupabaseKeyInput] = useState(() => getSupabaseConfig().anonKey);
+  const [dbSetupBusy, setDbSetupBusy] = useState(false);
+  const [dbSetupErr, setDbSetupErr] = useState<string | null>(null);
+  const [dbSetupMsg, setDbSetupMsg] = useState<string | null>(null);
+  const [copiedSql, setCopiedSql] = useState(false);
+  const [showSqlPreview, setShowSqlPreview] = useState(false);
+
+  const applySupabaseCheckResult = useCallback(
+    (result: SupabaseConnectionCheckResult) => {
+      setLocalSupabaseStatus(result);
+      setSharedSupabaseStatus?.(result);
+      setCloudDbConnected(result.connected);
+    },
+    [setCloudDbConnected, setSharedSupabaseStatus]
+  );
 
   // Auth form state
   const [passcode, setPasscode] = useState('');
@@ -695,9 +739,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const data = parsed.data;
         setConfigured(Boolean(data.configured));
         setStatusError(null);
-        if (data.cloudDatabase?.connected || data.cloudDatabase?.configured) {
-          setCloudDbConnected(Boolean(data.cloudDatabase.connected ?? cloudDbInfo.configured));
-        }
         if (typeof data.idleTimeoutMs === 'number' && data.idleTimeoutMs > 0) {
           setIdleTimeoutMs(data.idleTimeoutMs);
         }
@@ -726,7 +767,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         void checkAdminStatusRef.current();
       }
     }
-  }, [clearAllOnUnauthorized, cloudDbInfo.configured, lockSessionPreservingData]);
+  }, [clearAllOnUnauthorized, lockSessionPreservingData]);
   checkAdminStatusRef.current = checkAdminStatus;
 
   useEffect(() => {
@@ -959,13 +1000,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const runBidirectionalCloudSync = useCallback(
     async (token: string, silent = false) => {
-      if (!isCloudAdmin || cloudSyncBusyRef.current) return;
-      if (isFirestoreQuotaPaused()) {
+      const cfg = getSupabaseConfig();
+      if (!cfg.configured) {
         if (!silent) {
-          setActionErr('Cloud Firestore daily quota cooldown active. Try syncing again shortly.');
+          setActionErr('Supabase is not configured yet. Click "Database Setup" to connect your project.');
         }
         return;
       }
+      if ((!isCloudAdmin && !cloudDbConnected) || cloudSyncBusyRef.current) return;
       cloudSyncBusyRef.current = true;
       setCloudSyncBusy(true);
       if (!silent) {
@@ -986,18 +1028,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudAffiliatePayouts,
           cloudAffiliateAttributions,
         ] = await Promise.all([
-          loadPaymentMethodsFromCloud(),
-          loadPlatformSettingsFromCloud(),
-          loadAdminUsersFromCloud(),
-          loadUserAccountsFromCloud().catch(() => []),
-          loadAdminQuotexUsersFromCloud().catch(() => []),
-          loadWalletRequestsFromCloud(),
-          loadNotificationsFromCloud(),
-          loadBonusCodesFromCloud(),
-          loadAffiliateProgramConfigFromCloud(),
-          loadAffiliatesFromCloud(),
-          loadAffiliatePayoutsFromCloud(),
-          loadAffiliateAttributionsFromCloud(),
+          loadPaymentMethodsFromSupabase(),
+          loadPlatformSettingsFromSupabase(),
+          loadAdminUsersFromSupabase(),
+          loadUserAccountsFromSupabase().catch(() => []),
+          loadAdminQuotexUsersFromSupabase().catch(() => []),
+          loadWalletRequestsFromSupabase(),
+          loadNotificationsFromSupabase(),
+          loadBonusCodesFromSupabase(),
+          loadAffiliateProgramConfigFromSupabase(),
+          loadAffiliatesFromSupabase(),
+          loadAffiliatePayoutsFromSupabase(),
+          loadAffiliateAttributionsFromSupabase(),
         ]);
 
         const importRes = await adminFetch('/api/admin/cloud-sync/import', {
@@ -1036,30 +1078,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           bonusCodes?: BonusPromoCode[];
           affiliates?: AdminAffiliateOverviewData;
           volumeStats?: PlatformVolumeStats;
-        }>(importRes, 'Failed to merge Cloud Firestore data with local server.');
+        }>(importRes, 'Failed to merge Supabase Cloud data with local server.');
 
         const exported = await fetchServerCloudExport(token);
         await Promise.all([
-          syncAllPaymentMethodsToCloud(exported.paymentMethods),
-          savePlatformSettingsToCloud(
+          syncAllPaymentMethodsToSupabase(exported.paymentMethods),
+          savePlatformSettingsToSupabase(
             exported.payouts,
             exported.otcControls,
             exported.settingsUpdatedAt
           ),
-          syncAdminUsersToCloud(exported.traders),
-          syncWalletRequestsToCloud(exported.walletRequests ?? []),
-          syncAllNotificationsToCloud(exported.notifications ?? []),
-          syncAllBonusCodesToCloud(exported.bonusCodes ?? []),
-          saveAffiliateProgramConfigToCloud(exported.affiliateProgramSettings),
-          syncAllAffiliatesToCloud(exported.affiliatePartners ?? []),
-          syncAllAffiliatePayoutsToCloud(exported.affiliatePayouts ?? []),
-          syncAllAffiliateAttributionsToCloud(exported.affiliateAttributions ?? []),
+          syncAdminUsersToSupabase(exported.traders),
+          syncWalletRequestsToSupabase(exported.walletRequests ?? []),
+          syncAllNotificationsToSupabase(exported.notifications ?? []),
+          syncAllBonusCodesToSupabase(exported.bonusCodes ?? []),
+          saveAffiliateProgramConfigToSupabase(exported.affiliateProgramSettings),
+          syncAllAffiliatesToSupabase(exported.affiliatePartners ?? []),
+          syncAllAffiliatePayoutsToSupabase(exported.affiliatePayouts ?? []),
+          syncAllAffiliateAttributionsToSupabase(exported.affiliateAttributions ?? []),
         ]);
 
-        // Ensure every VERIFIED user is also recorded in public-lookup kycRegistry
+        // Ensure every VERIFIED user is also recorded in Supabase KYC status
         for (const t of exported.traders) {
           if (t.kycStatus === 'VERIFIED') {
-            await saveKycRegistryToCloud({
+            await saveKycRegistryToSupabase({
               email: t.email,
               kycStatus: 'VERIFIED',
               documentType: t.kycSubmission?.documentType,
@@ -1116,13 +1158,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         await onWalletUpdatedRef.current();
         if (!silent) {
           setActionMsg(
-            'Cloud Firestore sync completed — balances, deposits, withdrawals, affiliates, payment channels, and verified accounts are safely backed up.'
+            'Supabase sync completed — balances, deposits, withdrawals, affiliates, payment channels, and verified accounts are safely backed up.'
           );
         }
       } catch (err) {
         if (!silent) {
           setActionErr(
-            err instanceof Error ? err.message : 'Unable to sync data with Cloud Firestore.'
+            err instanceof Error ? err.message : 'Unable to sync data with Supabase.'
           );
         }
       } finally {
@@ -1132,13 +1174,154 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     },
     [
       applyAffiliateOverview,
+      cloudDbConnected,
       fetchServerCloudExport,
       isCloudAdmin,
       markServerCloudSynced,
+      setBonusCodes,
+      setCloudLastSyncedAt,
+      setDeposits,
+      setNotifications,
+      setOtcControls,
+      setStats,
+      setTraders,
+      setWithdrawals,
       syncMethodDrafts,
       syncPayoutInputs,
     ]
   );
+
+  const openDbSetupModal = useCallback(() => {
+    const cfg = getSupabaseConfig();
+    setSupabaseUrlInput(cfg.url);
+    setSupabaseKeyInput(cfg.anonKey);
+    setDbSetupErr(null);
+    setDbSetupMsg(null);
+    setDbModalOpen(true);
+    if (cfg.configured) {
+      setDbSetupBusy(true);
+      void testSupabaseConnection()
+        .then((res) => {
+          applySupabaseCheckResult(res);
+        })
+        .finally(() => setDbSetupBusy(false));
+    }
+  }, [applySupabaseCheckResult]);
+
+  const handleSaveAndConnectSupabase = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setDbSetupBusy(true);
+    setDbSetupErr(null);
+    setDbSetupMsg(null);
+    try {
+      saveSupabaseCredentials(supabaseUrlInput, supabaseKeyInput);
+      const res = await testSupabaseConnection();
+      applySupabaseCheckResult(res);
+      if (res.connected && res.missingTables.length === 0 && res.rpcSettleReady) {
+        setDbSetupMsg(
+          'Connected to Supabase! All 12 tables and settle_trade_atomic RPC are live.'
+        );
+        if (adminTokenRef.current) {
+          void runBidirectionalCloudSync(adminTokenRef.current, true);
+        }
+      } else if (res.connected) {
+        setDbSetupMsg(
+          'Credentials saved & connected, but some SQL tables or RPC functions are missing. Click "Copy SQL Setup Script" and run it in your Supabase SQL Editor, then click Test Connection.'
+        );
+      } else {
+        setDbSetupErr(
+          res.error ||
+            'Credentials saved, but could not reach Supabase. Verify Project URL, Anon Key, and run the SQL script.'
+        );
+      }
+    } catch (err) {
+      setDbSetupErr(
+        err instanceof Error ? err.message : 'Unable to save Supabase credentials.'
+      );
+    } finally {
+      setDbSetupBusy(false);
+    }
+  };
+
+  const handleTestSupabaseConnection = async () => {
+    setDbSetupBusy(true);
+    setDbSetupErr(null);
+    setDbSetupMsg(null);
+    try {
+      const res = await testSupabaseConnection();
+      applySupabaseCheckResult(res);
+      if (res.connected && res.missingTables.length === 0 && res.rpcSettleReady) {
+        setDbSetupMsg('All 12 tables and atomic RPC verified ready.');
+        if (adminTokenRef.current) {
+          void runBidirectionalCloudSync(adminTokenRef.current, true);
+        }
+      } else if (res.connected) {
+        setDbSetupMsg(
+          `Supabase reachable, ${res.missingTables.length} table(s) still missing${
+            res.rpcSettleReady ? '' : ' and settle_trade_atomic RPC missing'
+          }. Run the SQL Setup Script in Supabase SQL Editor.`
+        );
+      } else {
+        setDbSetupErr(res.error || 'Could not verify Supabase connection.');
+      }
+    } catch (err) {
+      setDbSetupErr(
+        err instanceof Error ? err.message : 'Supabase connection test failed.'
+      );
+    } finally {
+      setDbSetupBusy(false);
+    }
+  };
+
+  const handleClearSupabaseCredentials = async () => {
+    setDbSetupBusy(true);
+    setDbSetupErr(null);
+    setDbSetupMsg(null);
+    try {
+      const nextCfg = clearSupabaseCredentials();
+      setSupabaseUrlInput(nextCfg.url);
+      setSupabaseKeyInput(nextCfg.anonKey);
+      const res = await testSupabaseConnection();
+      applySupabaseCheckResult(res);
+      setDbSetupMsg(
+        nextCfg.configured
+          ? 'Cleared custom browser credentials; reverted to environment Supabase config.'
+          : 'Cleared saved Supabase credentials from this browser.'
+      );
+    } finally {
+      setDbSetupBusy(false);
+    }
+  };
+
+  const handleCopySqlScript = async () => {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+      setCopiedSql(true);
+      window.setTimeout(() => setCopiedSql(false), 2500);
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = SUPABASE_SETUP_SQL;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        setCopiedSql(true);
+        window.setTimeout(() => setCopiedSql(false), 2500);
+      } catch {
+        setShowSqlPreview(true);
+        setDbSetupErr('Clipboard unavailable — copy the SQL script manually from the preview below.');
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (getSupabaseConfig().configured) {
+      void testSupabaseConnection().then(applySupabaseCheckResult).catch(() => undefined);
+    }
+  }, [applySupabaseCheckResult, supabaseConfigVersion]);
 
   const handleConnectGoogleCloudSync = async () => {
     setActionErr(null);
@@ -1156,7 +1339,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
       const message =
-        err instanceof Error ? err.message : 'Failed to connect Google Cloud Sync.';
+        err instanceof Error ? err.message : 'Failed to connect Google Admin Auth.';
       if (message.toLowerCase().includes('unauthorized-domain')) {
         const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
         setUnauthorizedDomainInfo({
@@ -1215,7 +1398,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onNotificationsUpdatedRef.current?.(data.notifications);
       }
       if (isCloudAdmin && data.notification) {
-        await saveNotificationToCloud(data.notification);
+        await saveNotificationToSupabase(data.notification);
         setCloudLastSyncedAt(Date.now());
       }
       setNotifTitle('');
@@ -1251,7 +1434,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onNotificationsUpdatedRef.current?.(data.notifications);
       }
       if (isCloudAdmin) {
-        await deleteNotificationFromCloud(notifId);
+        await deleteNotificationFromSupabase(notifId);
         setCloudLastSyncedAt(Date.now());
       }
       setActionMsg('Notification removed from user feeds.');
@@ -1296,7 +1479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setBonusCodes(data.bonusCodes);
       }
       if (isCloudAdmin) {
-        await saveBonusCodeToCloud(data.bonusCode);
+        await saveBonusCodeToSupabase(data.bonusCode);
         setCloudLastSyncedAt(Date.now());
       }
       setPromoCodeInput('');
@@ -1339,7 +1522,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setBonusCodes(data.bonusCodes);
       }
       if (isCloudAdmin) {
-        await saveBonusCodeToCloud(data.bonusCode);
+        await saveBonusCodeToSupabase(data.bonusCode);
         setCloudLastSyncedAt(Date.now());
       }
       setActionMsg(
@@ -1375,7 +1558,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setBonusCodes(data.bonusCodes);
       }
       if (isCloudAdmin) {
-        await deleteBonusCodeFromCloud(item.id);
+        await deleteBonusCodeFromSupabase(item.id);
         setCloudLastSyncedAt(Date.now());
       }
       setActionMsg(`Deleted promo code ${item.code}.`);
@@ -1419,7 +1602,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       applyAffiliateOverview(data.affiliates);
       if (isCloudAdmin && data.settings) {
-        await saveAffiliateProgramConfigToCloud(data.settings);
+        await saveAffiliateProgramConfigToSupabase(data.settings);
         setCloudLastSyncedAt(Date.now());
       }
       setActionMsg('Affiliate program commission rules saved.');
@@ -1463,7 +1646,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       applyAffiliateOverview(data.affiliates);
       if (isCloudAdmin && data.partner) {
-        await syncAllAffiliatesToCloud([data.partner]);
+        await syncAllAffiliatesToSupabase([data.partner]);
         setCloudLastSyncedAt(Date.now());
       }
       setPromoteUserId('');
@@ -1541,7 +1724,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       applyAffiliateOverview(data.affiliates);
       if (isCloudAdmin && data.partner) {
-        await syncAllAffiliatesToCloud([data.partner]);
+        await syncAllAffiliatesToSupabase([data.partner]);
         setCloudLastSyncedAt(Date.now());
       }
       setEditingPartner(null);
@@ -1586,13 +1769,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (isCloudAdmin) {
         const tasks: Promise<unknown>[] = [];
         if (data.payout) {
-          tasks.push(syncAllAffiliatePayoutsToCloud([data.payout]));
+          tasks.push(syncAllAffiliatePayoutsToSupabase([data.payout]));
         }
         const partnerRow = data.payout
           ? data.affiliates.partners.find((p) => p.id === data.payout?.partnerId)
           : undefined;
         if (partnerRow) {
-          tasks.push(syncAllAffiliatesToCloud([partnerRow]));
+          tasks.push(syncAllAffiliatesToSupabase([partnerRow]));
         }
         if (tasks.length > 0) {
           await Promise.all(tasks);
@@ -1639,7 +1822,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setInspectingTrader(data.trader);
       }
       if (isCloudAdmin && data.trader) {
-        await saveKycRegistryToCloud({
+        await saveKycRegistryToSupabase({
           email: data.trader.email,
           kycStatus: decision,
           documentType: data.trader.kycSubmission?.documentType,
@@ -1649,15 +1832,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const exported = await fetchServerCloudExport(adminToken);
         const match = exported.traders.find((u) => u.id === traderId);
         if (match) {
-          await syncAdminUsersToCloud([match]);
+          await syncAdminUsersToSupabase([match]);
         }
         setCloudLastSyncedAt(Date.now());
       }
       setActionMsg(
         decision === 'VERIFIED'
           ? isCloudAdmin
-            ? 'Trader KYC verification approved & permanently backed up to Cloud.'
-            : 'Trader KYC approved locally. Connect Google Cloud Sync to make it permanent across updates.'
+            ? 'Trader KYC verification approved & permanently backed up to Supabase.'
+            : 'Trader KYC approved locally. Connect Supabase Database to keep it across updates.'
           : 'Trader KYC status reset to unverified.'
       );
     } catch (err) {
@@ -1708,9 +1891,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     if (adminToken && isCloudAdmin && !autoSyncedCloudSessionRef.current) {
       autoSyncedCloudSessionRef.current = true;
-      if (!isFirestoreQuotaPaused()) {
-        void runBidirectionalCloudSync(adminToken, true);
-      }
+      void runBidirectionalCloudSync(adminToken, true);
     }
   }, [adminToken, isCloudAdmin, runBidirectionalCloudSync]);
 
@@ -1781,16 +1962,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (data.otcExposures) setOtcExposures(data.otcExposures);
       onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
       if (isCloudAdmin) {
-        await savePlatformSettingsToCloud(
+        await savePlatformSettingsToSupabase(
           payoutsFromDraft(payoutDraft),
           data.otcControls,
           data.settingsUpdatedAt
         );
         await markServerCloudSynced(adminToken, { settings: true });
         setCloudLastSyncedAt(Date.now());
-        setActionMsg(`${msg} (Synced to Cloud Firestore)`);
+        setActionMsg(`${msg} (Synced to Supabase)`);
       } else {
-        setActionMsg(`${msg} (Saved locally — connect Google Cloud Sync to push across all browsers)`);
+        setActionMsg(`${msg} (Saved locally — connect Supabase DB to push across all browsers)`);
       }
       await onWalletUpdated();
     } catch (err) {
@@ -1835,16 +2016,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (data.otcExposures) setOtcExposures(data.otcExposures);
       onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
       if (isCloudAdmin) {
-        await savePlatformSettingsToCloud(
+        await savePlatformSettingsToSupabase(
           payoutsFromDraft(payoutDraft),
           data.otcControls,
           data.settingsUpdatedAt
         );
         await markServerCloudSynced(adminToken, { settings: true });
         setCloudLastSyncedAt(Date.now());
-        setActionMsg(`${msg} (Synced to Cloud Firestore)`);
+        setActionMsg(`${msg} (Synced to Supabase)`);
       } else {
-        setActionMsg(`${msg} (Saved locally — connect Google Cloud Sync to push across all browsers)`);
+        setActionMsg(`${msg} (Saved locally — connect Supabase DB to push across all browsers)`);
       }
       await onWalletUpdated();
     } catch (err) {
@@ -1870,7 +2051,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           activeAdminFirebaseUid = currentFb.uid;
         }
       }
-      await loadAdminSecurityFromCloud().catch(() => null);
+      await loadAdminSecurityFromSupabase().catch(() => null);
       const res = await adminFetch('/api/admin/cloud-sync/security', {
         method: 'POST',
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -2115,12 +2296,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (isCloudAdmin) {
         const cloudTasks: Promise<unknown>[] = [];
         if (data.exportWalletRequest) {
-          cloudTasks.push(syncWalletRequestsToCloud([data.exportWalletRequest]));
+          cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
         }
         if (data.exportTrader) {
-          cloudTasks.push(syncAdminUsersToCloud([data.exportTrader]));
+          cloudTasks.push(syncAdminUsersToSupabase([data.exportTrader]));
           cloudTasks.push(
-            syncAdminWalletReviewToUserAccountCloud({
+            syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
               liveBalance: data.exportTrader.liveBalance,
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
@@ -2130,8 +2311,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           );
         }
         if (data.affiliates) {
-          cloudTasks.push(syncAllAffiliatesToCloud(data.affiliates.partners));
-          cloudTasks.push(syncAllAffiliateAttributionsToCloud(data.affiliates.attributions));
+          cloudTasks.push(syncAllAffiliatesToSupabase(data.affiliates.partners));
+          cloudTasks.push(syncAllAffiliateAttributionsToSupabase(data.affiliates.attributions));
         }
         if (cloudTasks.length > 0) {
           await Promise.all(cloudTasks);
@@ -2192,12 +2373,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (isCloudAdmin) {
         const cloudTasks: Promise<unknown>[] = [];
         if (data.exportWalletRequest) {
-          cloudTasks.push(syncWalletRequestsToCloud([data.exportWalletRequest]));
+          cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
         }
         if (data.exportTrader) {
-          cloudTasks.push(syncAdminUsersToCloud([data.exportTrader]));
+          cloudTasks.push(syncAdminUsersToSupabase([data.exportTrader]));
           cloudTasks.push(
-            syncAdminWalletReviewToUserAccountCloud({
+            syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
               liveBalance: data.exportTrader.liveBalance,
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
@@ -2260,7 +2441,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (isCloudAdmin) {
         const idx = data.paymentMethods.findIndex((m) => m.id === id);
         if (idx >= 0) {
-          await savePaymentMethodToCloud(data.paymentMethods[idx], idx);
+          await savePaymentMethodToSupabase(data.paymentMethods[idx], idx);
           await markServerCloudSynced(adminToken, { payment: true });
           setCloudLastSyncedAt(Date.now());
         }
@@ -2268,8 +2449,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await onWalletUpdated();
       setActionMsg(
         isCloudAdmin
-          ? `${successMessage} (Synced to Cloud)`
-          : `${successMessage} Click "Connect Google Cloud Sync" to keep changes across updates.`
+          ? `${successMessage} (Synced to Supabase)`
+          : `${successMessage} Connect Supabase DB to keep changes across updates.`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to update payment method.');
@@ -2345,15 +2526,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       syncMethodDrafts(latestMethods, savedIds);
       onPaymentMethodsUpdatedRef.current(latestMethods);
       if (isCloudAdmin) {
-        await syncAllPaymentMethodsToCloud(latestMethods);
+        await syncAllPaymentMethodsToSupabase(latestMethods);
         await markServerCloudSynced(adminToken, { payment: true });
         setCloudLastSyncedAt(Date.now());
       }
       await onWalletUpdated();
       setActionMsg(
         isCloudAdmin
-          ? `Saved & synced updated deposit addresses for ${savedIds.length} payment method(s) to Cloud.`
-          : `Saved updated deposit addresses for ${savedIds.length} payment method(s). Connect Google Cloud Sync to keep them across updates.`
+          ? `Saved & synced updated deposit addresses for ${savedIds.length} payment method(s) to Supabase.`
+          : `Saved updated deposit addresses for ${savedIds.length} payment method(s). Connect Supabase DB to keep them across updates.`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to save all modified methods.');
@@ -2414,7 +2595,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       syncMethodDrafts(data.paymentMethods, data.method ? [data.method.id] : []);
       onPaymentMethodsUpdatedRef.current(data.paymentMethods);
       if (isCloudAdmin && data.method) {
-        await savePaymentMethodToCloud(data.method, data.paymentMethods.length - 1);
+        await savePaymentMethodToSupabase(data.method, data.paymentMethods.length - 1);
         await markServerCloudSynced(adminToken, { payment: true });
         setCloudLastSyncedAt(Date.now());
       }
@@ -2432,8 +2613,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setMethodSearch('');
       setActionMsg(
         isCloudAdmin
-          ? `Added & synced new payment method "${data.method?.label ?? 'Custom'}" to Cloud.`
-          : `Added new payment method "${data.method?.label ?? 'Custom'}". Connect Google Cloud Sync to keep it across updates.`
+          ? `Added & synced new payment method "${data.method?.label ?? 'Custom'}" to Supabase.`
+          : `Added new payment method "${data.method?.label ?? 'Custom'}". Connect Supabase DB to keep it across updates.`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to create payment method.');
@@ -2465,7 +2646,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       syncMethodDrafts(data.paymentMethods);
       onPaymentMethodsUpdatedRef.current(data.paymentMethods);
       if (isCloudAdmin && method.kind === 'CUSTOM') {
-        await deletePaymentMethodFromCloud(method.id);
+        await deletePaymentMethodFromSupabase(method.id);
         await markServerCloudSynced(adminToken, { payment: true });
         setCloudLastSyncedAt(Date.now());
       }
@@ -2520,15 +2701,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       syncPayoutInputs(data.payouts);
       onPayoutsUpdatedRef.current(data.payouts, data.settingsUpdatedAt);
       if (isCloudAdmin) {
-        await savePlatformSettingsToCloud(data.payouts, otcControls, data.settingsUpdatedAt);
+        await savePlatformSettingsToSupabase(data.payouts, otcControls, data.settingsUpdatedAt);
         await markServerCloudSynced(adminToken, { settings: true });
         setCloudLastSyncedAt(Date.now());
       }
       await onWalletUpdated();
       setActionMsg(
         isCloudAdmin
-          ? 'All market payout percentages updated & synced to Cloud.'
-          : 'All market payout percentages updated locally (connect Google Cloud Sync to push across browsers).'
+          ? 'All market payout percentages updated & synced to Supabase.'
+          : 'All market payout percentages updated locally (connect Supabase DB to push across browsers).'
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Could not update asset payouts.');
@@ -2599,19 +2780,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             >
               <div className="flex items-center gap-2 min-w-0">
                 {cloudDbConnected ? (
-                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                  <Database className="w-3.5 h-3.5 shrink-0" />
                 ) : (
                   <CloudOff className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span className="font-semibold truncate">
-                  {cloudDbConnected ? 'Cloud Database Connected' : 'Connecting Cloud Database...'}
+                  {cloudDbConnected
+                    ? 'Supabase Database Connected'
+                    : currentSupabaseCfg.configured
+                      ? 'Verifying Supabase Connection...'
+                      : 'Supabase Setup Needed (Configure Inside)'}
                 </span>
               </div>
-              {cloudDbInfo.projectId && (
-                <span className="text-[10px] font-mono text-slate-400 truncate">
-                  {cloudDbInfo.projectId}
-                </span>
-              )}
+              <span className="text-[10px] font-mono text-slate-400 truncate max-w-[140px]">
+                {supabaseHostLabel}
+              </span>
             </div>
 
             {lockNotice && !authError && (
@@ -2780,17 +2963,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
-          {cloudDbConnected && (
+          {cloudDbConnected ? (
             <span
               data-testid="admin-header-cloud-db-badge"
               className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-[#00c853]/15 border border-[#00c853]/35 text-xs font-semibold text-[#00c853]"
-              title={`Firestore Database Connected (${cloudDbInfo.projectId})`}
+              title={`Supabase Connected (${supabaseHostLabel})`}
             >
-              <Cloud className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Cloud Database Connected</span>
-              <span className="lg:hidden">Cloud DB</span>
+              <Database className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Supabase Connected</span>
+              <span className="lg:hidden">Supabase</span>
+            </span>
+          ) : (
+            <span
+              data-testid="admin-header-cloud-db-badge"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-xs font-semibold text-amber-200"
+              title="Connect your Supabase Project URL & Anon Key"
+            >
+              <CloudOff className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Supabase Disconnected</span>
+              <span className="lg:hidden">No DB</span>
             </span>
           )}
+
+          <button
+            type="button"
+            data-testid="admin-database-setup-btn"
+            onClick={openDbSetupModal}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0284c7]/20 hover:bg-[#0284c7]/35 border border-[#38bdf8]/40 text-xs font-semibold text-[#7dd3fc] cursor-pointer"
+            title="Configure Supabase URL, Anon Key & SQL Setup Script"
+          >
+            <Database className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Database Setup</span>
+            <span className="sm:hidden">DB Setup</span>
+          </button>
+
           {isCloudAdmin ? (
             <div className="inline-flex items-center gap-1">
               <button
@@ -2806,14 +3012,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {cloudSyncBusy ? 'Syncing...' : 'Cloud Synced'}
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => void handleDisconnectGoogleCloudSync()}
-                title="Disconnect Google Cloud Sync"
-                className="p-1.5 rounded-lg bg-[#0b0e11] hover:bg-white/[0.06] border border-white/[0.09] text-slate-400 hover:text-white cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-              </button>
+              {cloudUser && (
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnectGoogleCloudSync()}
+                  title="Disconnect Google Admin Auth"
+                  className="p-1.5 rounded-lg bg-[#0b0e11] hover:bg-white/[0.06] border border-white/[0.09] text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           ) : (
             <button
@@ -2951,42 +3159,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <div
             data-testid="cloud-sync-banner"
-            className="bg-[#00c853]/10 border border-[#00c853]/30 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            className={`${
+              cloudDbConnected
+                ? 'bg-[#00c853]/10 border-[#00c853]/30'
+                : 'bg-amber-500/10 border-amber-400/35'
+            } border rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3`}
           >
             <div className="flex items-center gap-2.5 text-xs text-slate-200">
-              <Cloud className="w-4 h-4 text-[#00c853] shrink-0" />
+              <Database
+                className={`w-4 h-4 shrink-0 ${
+                  cloudDbConnected ? 'text-[#00c853]' : 'text-amber-300'
+                }`}
+              />
               <span>
                 <span className="font-semibold text-white">
-                  {cloudDbConnected ? 'Cloud Database Connected' : 'Connecting Cloud Database...'}
+                  {cloudDbConnected
+                    ? 'Supabase Database Connected'
+                    : currentSupabaseCfg.configured
+                      ? 'Supabase Schema Check Required'
+                      : 'Supabase Not Connected Yet'}
                 </span>{' '}
-                ({cloudUser?.email ?? cloudDbInfo.projectId})
-                {isCloudAdmin
-                  ? cloudLastSyncedAt
-                    ? ` · Synced ${new Date(cloudLastSyncedAt).toLocaleTimeString()}`
-                    : ' · Auto-syncing changes'
-                  : ' · Live database active (optional Google admin backup ready)'}
+                ({supabaseHostLabel}
+                {cloudUser?.email ? ` · ${cloudUser.email}` : ''})
+                {effectiveSupabaseStatus?.configured
+                  ? ` · ${
+                      ALL_SUPABASE_TABLES.length - effectiveSupabaseStatus.missingTables.length
+                    }/${ALL_SUPABASE_TABLES.length} tables${
+                      effectiveSupabaseStatus.rpcSettleReady ? ' · Atomic RPC ready' : ' · RPC needed'
+                    }`
+                  : ' · Click Database Setup to connect & copy SQL'}
+                {cloudLastSyncedAt
+                  ? ` · Synced ${new Date(cloudLastSyncedAt).toLocaleTimeString()}`
+                  : ''}
               </span>
             </div>
-            {isCloudAdmin ? (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={cloudSyncBusy}
-                data-testid="cloud-sync-banner-btn"
-                onClick={() => void runBidirectionalCloudSync(adminToken, false)}
-                className="px-3.5 py-1.5 rounded-lg bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-xs font-semibold text-[#00c853] cursor-pointer"
+                data-testid="cloud-sync-banner-setup-btn"
+                onClick={openDbSetupModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0284c7]/20 hover:bg-[#0284c7]/35 border border-[#38bdf8]/40 text-xs font-semibold text-[#7dd3fc] cursor-pointer"
               >
-                {cloudSyncBusy ? 'Syncing...' : 'Sync Cloud Now'}
+                <Database className="w-3.5 h-3.5" />
+                <span>Database Setup</span>
               </button>
-            ) : (
-              <button
-                type="button"
-                data-testid="cloud-sync-banner-btn"
-                onClick={() => void handleConnectGoogleCloudSync()}
-                className="px-3.5 py-1.5 rounded-lg bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-xs font-semibold text-[#00c853] cursor-pointer"
-              >
-                Enable Full Backup Sync
-              </button>
-            )}
+              {isCloudAdmin || cloudDbConnected ? (
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy}
+                  data-testid="cloud-sync-banner-btn"
+                  onClick={() => void runBidirectionalCloudSync(adminToken, false)}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-xs font-semibold text-[#00c853] cursor-pointer"
+                >
+                  {cloudSyncBusy ? 'Syncing...' : 'Sync Cloud Now'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="cloud-sync-banner-btn"
+                  onClick={() => void handleConnectGoogleCloudSync()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-xs font-semibold text-[#00c853] cursor-pointer"
+                >
+                  Enable Google Admin Auth
+                </button>
+              )}
+            </div>
           </div>
 
           {actionMsg && (
@@ -6494,6 +6731,260 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Supabase Connection & SQL Setup Modal */}
+      {dbModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/75 backdrop-blur-xs"
+            onClick={() => setDbModalOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            data-testid="admin-supabase-setup-modal"
+            className="relative z-10 w-full max-w-2xl bg-[#151a21] border border-white/[0.1] rounded-2xl shadow-2xl p-6 flex flex-col gap-5 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#0284c7]/20 border border-[#38bdf8]/40 flex items-center justify-center text-[#7dd3fc] shrink-0">
+                  <Database className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-white">
+                    Supabase Connection &amp; SQL Setup
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Connect your Supabase project right here without editing code or .env files. Credentials save securely in your browser.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDbModalOpen(false)}
+                aria-label="Close database setup modal"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.06] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSaveAndConnectSupabase(e)}
+              className="flex flex-col gap-4 bg-[#0b0e11] border border-white/[0.08] rounded-xl p-4"
+            >
+              <div>
+                <label
+                  htmlFor="supabase-url-input"
+                  className="block text-xs font-semibold text-slate-300 mb-1.5"
+                >
+                  Supabase Project URL
+                </label>
+                <input
+                  id="supabase-url-input"
+                  data-testid="supabase-url-input"
+                  type="url"
+                  required
+                  value={supabaseUrlInput}
+                  onChange={(e) => setSupabaseUrlInput(e.target.value)}
+                  placeholder="https://your-project-id.supabase.co"
+                  className="w-full h-10 bg-[#151a21] border border-white/[0.1] focus:border-[#38bdf8] rounded-xl px-3.5 text-xs font-mono text-white placeholder:text-slate-500 outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="supabase-key-input"
+                  className="block text-xs font-semibold text-slate-300 mb-1.5"
+                >
+                  Supabase Anon Public Key
+                </label>
+                <input
+                  id="supabase-key-input"
+                  data-testid="supabase-key-input"
+                  type="password"
+                  required
+                  value={supabaseKeyInput}
+                  onChange={(e) => setSupabaseKeyInput(e.target.value)}
+                  placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                  className="w-full h-10 bg-[#151a21] border border-white/[0.1] focus:border-[#38bdf8] rounded-xl px-3.5 text-xs font-mono text-white placeholder:text-slate-500 outline-none"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Active source:{' '}
+                  <span className="font-mono text-slate-300">
+                    {currentSupabaseCfg.source === 'localStorage'
+                      ? 'Saved Browser Setup (localStorage)'
+                      : currentSupabaseCfg.source === 'env'
+                        ? 'Environment (VITE_SUPABASE_*)'
+                        : 'Not set'}
+                  </span>
+                </p>
+              </div>
+
+              {dbSetupMsg && (
+                <div
+                  role="status"
+                  data-testid="supabase-setup-status"
+                  className="flex items-start gap-2 text-xs text-[#00c853] bg-[#00c853]/10 border border-[#00c853]/30 rounded-xl px-3.5 py-2.5"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{dbSetupMsg}</span>
+                </div>
+              )}
+
+              {dbSetupErr && (
+                <div
+                  role="alert"
+                  data-testid="supabase-setup-error"
+                  className="flex items-start gap-2 text-xs text-[#ff6b81] bg-[#ff1744]/10 border border-[#ff1744]/30 rounded-xl px-3.5 py-2.5"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{dbSetupErr}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={dbSetupBusy}
+                  data-testid="supabase-save-connect-btn"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#00c853] hover:bg-[#00e676] disabled:opacity-50 text-[#04140a] text-xs font-bold cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>{dbSetupBusy ? 'Connecting...' : 'Save & Connect'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={dbSetupBusy}
+                  data-testid="supabase-test-btn"
+                  onClick={() => void handleTestSupabaseConnection()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${dbSetupBusy ? 'animate-spin' : ''}`} />
+                  <span>Test Connection</span>
+                </button>
+
+                {currentSupabaseCfg.source === 'localStorage' && (
+                  <button
+                    type="button"
+                    disabled={dbSetupBusy}
+                    data-testid="supabase-clear-btn"
+                    onClick={() => void handleClearSupabaseCredentials()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#ff1744]/15 hover:bg-[#ff1744]/25 border border-[#ff1744]/35 text-[#ff6b81] text-xs font-semibold cursor-pointer ml-auto"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear Saved Keys</span>
+                  </button>
+                )}
+              </div>
+            </form>
+
+            {/* One-Click SQL Setup Script */}
+            <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-4 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Code2 className="w-4 h-4 text-[#38bdf8]" />
+                    <span>Step 2: Initialize Tables, Atomic RPC &amp; Realtime</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Copy this SQL script and paste it into Supabase Dashboard → SQL Editor → Run.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowSqlPreview((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-slate-200 cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{showSqlPreview ? 'Hide SQL' : 'Preview SQL'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="copy-supabase-sql-btn"
+                    onClick={() => void handleCopySqlScript()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold cursor-pointer"
+                  >
+                    {copiedSql ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#a7f3d0]" />
+                        <span>Copied SQL!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy SQL Setup Script</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {showSqlPreview && (
+                <pre className="w-full max-h-56 overflow-auto bg-[#151a21] border border-white/[0.08] rounded-lg p-3 text-[11px] font-mono text-slate-300 leading-relaxed select-all">
+                  {SUPABASE_SETUP_SQL}
+                </pre>
+              )}
+
+              {/* Schema verification checklist */}
+              {effectiveSupabaseStatus && (
+                <div className="pt-2 border-t border-white/[0.07] flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-300">
+                      Schema Verification Checklist
+                    </span>
+                    <span className="font-mono text-slate-400">
+                      Core:{' '}
+                      {REQUIRED_CORE_TABLES.filter((t) => effectiveSupabaseStatus.tables[t]?.exists).length}
+                      /{REQUIRED_CORE_TABLES.length} · All:{' '}
+                      {ALL_SUPABASE_TABLES.length - effectiveSupabaseStatus.missingTables.length}/
+                      {ALL_SUPABASE_TABLES.length}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                    {ALL_SUPABASE_TABLES.map((table) => {
+                      const ok = Boolean(effectiveSupabaseStatus.tables[table]?.exists);
+                      return (
+                        <div
+                          key={table}
+                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-mono ${
+                            ok
+                              ? 'bg-[#00c853]/10 border-[#00c853]/30 text-[#00c853]'
+                              : 'bg-white/[0.03] border-white/[0.08] text-slate-400'
+                          }`}
+                        >
+                          {ok ? (
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3 h-3 shrink-0 text-amber-400" />
+                          )}
+                          <span className="truncate">{table}</span>
+                        </div>
+                      );
+                    })}
+                    <div
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-mono col-span-2 sm:col-span-3 ${
+                        effectiveSupabaseStatus.rpcSettleReady
+                          ? 'bg-[#00c853]/10 border-[#00c853]/30 text-[#00c853]'
+                          : 'bg-white/[0.03] border-white/[0.08] text-slate-400'
+                      }`}
+                    >
+                      {effectiveSupabaseStatus.rpcSettleReady ? (
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3 h-3 shrink-0 text-amber-400" />
+                      )}
+                      <span>RPC: settle_trade_atomic &amp; open_live_trade_atomic</span>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

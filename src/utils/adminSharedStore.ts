@@ -1,5 +1,6 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
+import type { SupabaseConnectionCheckResult } from '../lib/supabase';
 import type {
   AdminBroadcastNotification,
   AssetPayoutMap,
@@ -138,6 +139,9 @@ export interface AdminSharedStore {
   setCloudLastSyncedAt: Dispatch<SetStateAction<number | null>>;
   firebaseIdToken: string | null;
   firebaseUid: string | null;
+  supabaseStatus?: SupabaseConnectionCheckResult | null;
+  setSupabaseStatus?: Dispatch<SetStateAction<SupabaseConnectionCheckResult | null>>;
+  supabaseConfigVersion?: number;
 }
 
 export type AffiliateCommissionModelAlias = AffiliateCommissionModel;

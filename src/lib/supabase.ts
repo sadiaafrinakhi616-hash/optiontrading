@@ -1,0 +1,859 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+
+export const CUSTOM_SUPABASE_URL_KEY = 'custom_supabase_url';
+export const CUSTOM_SUPABASE_KEY_KEY = 'custom_supabase_key';
+
+export const REQUIRED_CORE_TABLES = ['profiles', 'trades', 'daily_balances'] as const;
+export const REQUIRED_PLATFORM_TABLES = [
+  'leaderboard_daily',
+  'platform_settings',
+  'payment_methods',
+  'wallet_requests',
+  'notifications',
+  'bonus_codes',
+  'affiliates',
+  'affiliate_payouts',
+  'affiliate_attributions',
+] as const;
+
+export const ALL_SUPABASE_TABLES = [
+  ...REQUIRED_CORE_TABLES,
+  ...REQUIRED_PLATFORM_TABLES,
+] as const;
+
+export type SupabaseCredentialSource = 'localStorage' | 'env' | 'none';
+
+export interface SupabaseConfigState {
+  url: string;
+  anonKey: string;
+  source: SupabaseCredentialSource;
+  configured: boolean;
+}
+
+export interface SupabaseTableStatus {
+  exists: boolean;
+  error?: string;
+}
+
+export interface SupabaseConnectionCheckResult {
+  configured: boolean;
+  connected: boolean;
+  url: string;
+  source: SupabaseCredentialSource;
+  tables: Record<string, SupabaseTableStatus>;
+  missingTables: string[];
+  missingCoreTables: string[];
+  rpcSettleReady: boolean;
+  error?: string;
+  checkedAt: number;
+}
+
+export const SUPABASE_SETUP_SQL = `-- Option Trading — Complete Supabase Schema, Atomic RPC & Realtime Setup
+-- Paste this entire script into your Supabase Dashboard -> SQL Editor and click RUN.
+
+-- 1. Trader Profiles & Balances
+CREATE TABLE IF NOT EXISTS public.profiles (
+  id text PRIMARY KEY,
+  email text UNIQUE,
+  display_name text NOT NULL DEFAULT 'Trader',
+  country text NOT NULL DEFAULT 'BD',
+  phone text NOT NULL DEFAULT '',
+  date_of_birth text NOT NULL DEFAULT '',
+  kyc_status text NOT NULL DEFAULT 'UNVERIFIED',
+  kyc_submission jsonb,
+  active_mode text NOT NULL DEFAULT 'DEMO',
+  demo_balance numeric NOT NULL DEFAULT 10000,
+  live_balance numeric NOT NULL DEFAULT 0,
+  total_profit numeric NOT NULL DEFAULT 0,
+  total_turnover numeric NOT NULL DEFAULT 0,
+  wins integer NOT NULL DEFAULT 0,
+  losses integer NOT NULL DEFAULT 0,
+  pending_live_trades jsonb NOT NULL DEFAULT '[]'::jsonb,
+  deposited_method_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  is_public_leaderboard boolean NOT NULL DEFAULT true,
+  ledger_updated_at bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_profiles_email ON public.profiles (email);
+CREATE INDEX IF NOT EXISTS idx_profiles_updated_at ON public.profiles (updated_at DESC);
+
+-- 2. Immutable Settled Trades
+CREATE TABLE IF NOT EXISTS public.trades (
+  id text PRIMARY KEY,
+  user_id text NOT NULL,
+  email text,
+  symbol text NOT NULL,
+  pair text NOT NULL,
+  direction text NOT NULL CHECK (direction IN ('BUY', 'SELL')),
+  amount numeric NOT NULL,
+  payout_percent numeric NOT NULL,
+  entry_price numeric NOT NULL,
+  exit_price numeric NOT NULL,
+  result text NOT NULL CHECK (result IN ('WIN', 'LOSS', 'DRAW')),
+  pnl numeric NOT NULL,
+  balance_after numeric NOT NULL,
+  opened_at bigint,
+  expires_at bigint,
+  settled_at bigint NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_trades_user_settled ON public.trades (user_id, settled_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trades_email ON public.trades (email);
+
+-- 3. UTC Daily Balances Summary
+CREATE TABLE IF NOT EXISTS public.daily_balances (
+  id text PRIMARY KEY,
+  user_id text NOT NULL,
+  date_key text NOT NULL,
+  opening_balance numeric NOT NULL DEFAULT 0,
+  closing_balance numeric NOT NULL DEFAULT 0,
+  net_pnl numeric NOT NULL DEFAULT 0,
+  trades_count integer NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, date_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_balances_user_date ON public.daily_balances (user_id, date_key DESC);
+
+-- 4. Public Daily UTC Leaderboard
+CREATE TABLE IF NOT EXISTS public.leaderboard_daily (
+  id text PRIMARY KEY,
+  day_key text NOT NULL,
+  user_id text NOT NULL,
+  display_name text NOT NULL,
+  country text NOT NULL DEFAULT 'BD',
+  net_profit_usd numeric NOT NULL DEFAULT 0,
+  trades_count integer NOT NULL DEFAULT 0,
+  win_count integer NOT NULL DEFAULT 0,
+  turnover_usd numeric NOT NULL DEFAULT 0,
+  is_public_leaderboard boolean NOT NULL DEFAULT true,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (day_key, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_leaderboard_daily_day ON public.leaderboard_daily (day_key, net_profit_usd DESC);
+
+-- 5. Platform Settings (Payouts, OTC Controls, OTP Settings)
+CREATE TABLE IF NOT EXISTS public.platform_settings (
+  id text PRIMARY KEY,
+  payouts jsonb NOT NULL DEFAULT '{}'::jsonb,
+  otc_controls jsonb NOT NULL DEFAULT '{}'::jsonb,
+  otp_settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+  admin_passcode_hash text,
+  settings_updated_at bigint NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 6. Deposit & Withdrawal Payment Channels
+CREATE TABLE IF NOT EXISTS public.payment_methods (
+  id text PRIMARY KEY,
+  label text NOT NULL,
+  network_name text NOT NULL,
+  address text NOT NULL,
+  min_amount numeric NOT NULL DEFAULT 10,
+  confirmations text NOT NULL DEFAULT '1 confirmation',
+  enabled boolean NOT NULL DEFAULT true,
+  allow_deposit boolean NOT NULL DEFAULT true,
+  allow_withdraw boolean NOT NULL DEFAULT true,
+  kind text NOT NULL DEFAULT 'CUSTOM',
+  has_custom_scanner boolean NOT NULL DEFAULT false,
+  scanner_updated_at bigint,
+  category text NOT NULL DEFAULT 'CRYPTO',
+  popular boolean NOT NULL DEFAULT false,
+  icon_key text,
+  sort_order integer NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 7. Deposit & Withdrawal Requests
+CREATE TABLE IF NOT EXISTS public.wallet_requests (
+  id text PRIMARY KEY,
+  request_kind text NOT NULL CHECK (request_kind IN ('DEPOSIT', 'WITHDRAWAL')),
+  user_id text NOT NULL,
+  user_name text NOT NULL,
+  user_email text NOT NULL,
+  method_id text NOT NULL,
+  network text NOT NULL,
+  address_or_wallet text NOT NULL,
+  amount numeric NOT NULL,
+  tx_hash text NOT NULL DEFAULT '',
+  promo_code text,
+  bonus_percent numeric,
+  bonus_amount numeric,
+  status text NOT NULL DEFAULT 'PENDING',
+  review_note text,
+  created_at_ms bigint NOT NULL,
+  reviewed_at_ms bigint,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wallet_requests_user ON public.wallet_requests (user_id, created_at_ms DESC);
+
+-- 8. Broadcast Notifications & Promo Codes
+CREATE TABLE IF NOT EXISTS public.notifications (
+  id text PRIMARY KEY,
+  title text NOT NULL,
+  message text NOT NULL,
+  category text NOT NULL DEFAULT 'INFO',
+  created_at_ms bigint NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.bonus_codes (
+  id text PRIMARY KEY,
+  code text NOT NULL UNIQUE,
+  bonus_percent numeric NOT NULL,
+  min_deposit numeric NOT NULL DEFAULT 10,
+  enabled boolean NOT NULL DEFAULT true,
+  usage_count integer NOT NULL DEFAULT 0,
+  created_at_ms bigint NOT NULL,
+  updated_at_ms bigint NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 9. Affiliate Program Tables
+CREATE TABLE IF NOT EXISTS public.affiliates (
+  id text PRIMARY KEY,
+  data jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.affiliate_payouts (
+  id text PRIMARY KEY,
+  data jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.affiliate_attributions (
+  id text PRIMARY KEY,
+  data jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 10. Atomic Live Trade Open & Settlement RPC Functions
+CREATE OR REPLACE FUNCTION public.open_live_trade_atomic(
+  p_user_id text,
+  p_amount numeric,
+  p_display_name text DEFAULT 'Trader',
+  p_country text DEFAULT 'BD',
+  p_email text DEFAULT NULL,
+  p_seed_balance numeric DEFAULT 0
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_profile public.profiles%ROWTYPE;
+  v_safe_amount numeric;
+  v_current_balance numeric;
+  v_new_balance numeric;
+  v_now_ms bigint;
+BEGIN
+  v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
+  v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
+
+  INSERT INTO public.profiles (
+    id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+  )
+  VALUES (
+    p_user_id,
+    NULLIF(lower(trim(coalesce(p_email, ''))), ''),
+    coalesce(NULLIF(trim(p_display_name), ''), 'Trader'),
+    coalesce(NULLIF(trim(p_country), ''), 'BD'),
+    'LIVE',
+    round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
+    v_now_ms
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = p_user_id FOR UPDATE;
+
+  IF v_profile.live_balance = 0
+     AND v_profile.wins = 0
+     AND v_profile.losses = 0
+     AND v_profile.total_turnover = 0
+     AND coalesce(p_seed_balance, 0) > 0 THEN
+    v_current_balance := round(p_seed_balance::numeric, 2);
+  ELSE
+    v_current_balance := round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2);
+  END IF;
+
+  IF v_current_balance < v_safe_amount THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'INSUFFICIENT_BALANCE',
+      'current_balance', v_current_balance
+    );
+  END IF;
+
+  v_new_balance := round(greatest(0, v_current_balance - v_safe_amount)::numeric, 2);
+
+  UPDATE public.profiles
+  SET
+    email = coalesce(NULLIF(lower(trim(coalesce(p_email, ''))), ''), email),
+    display_name = coalesce(NULLIF(trim(p_display_name), ''), display_name),
+    country = coalesce(NULLIF(trim(p_country), ''), country),
+    live_balance = v_new_balance,
+    ledger_updated_at = greatest(ledger_updated_at, v_now_ms),
+    updated_at = now()
+  WHERE id = p_user_id
+  RETURNING * INTO v_profile;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'new_balance', v_new_balance,
+    'profile', to_jsonb(v_profile)
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.settle_trade_atomic(
+  p_user_id text,
+  p_trade_id text,
+  p_email text DEFAULT NULL,
+  p_display_name text DEFAULT 'Trader',
+  p_country text DEFAULT 'BD',
+  p_symbol text DEFAULT 'EURUSD_OTC',
+  p_pair text DEFAULT 'EUR/USD (OTC)',
+  p_direction text DEFAULT 'BUY',
+  p_amount numeric DEFAULT 1,
+  p_payout_percent numeric DEFAULT 85,
+  p_entry_price numeric DEFAULT 1,
+  p_exit_price numeric DEFAULT 1,
+  p_opened_at bigint DEFAULT NULL,
+  p_expires_at bigint DEFAULT NULL,
+  p_settled_at bigint DEFAULT NULL,
+  p_seed_balance numeric DEFAULT 0,
+  p_stake_already_deducted boolean DEFAULT true
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_existing_trade public.trades%ROWTYPE;
+  v_profile public.profiles%ROWTYPE;
+  v_daily public.daily_balances%ROWTYPE;
+  v_safe_amount numeric;
+  v_safe_payout numeric;
+  v_direction text;
+  v_result text;
+  v_pnl numeric;
+  v_balance_delta numeric;
+  v_base_balance numeric;
+  v_new_balance numeric;
+  v_opening_balance numeric;
+  v_settled_ms bigint;
+  v_date_key text;
+  v_daily_id text;
+  v_lb_id text;
+  v_clean_name text;
+  v_clean_country text;
+  v_clean_email text;
+BEGIN
+  v_settled_ms := coalesce(NULLIF(p_settled_at, 0), floor(extract(epoch FROM now()) * 1000)::bigint);
+  v_date_key := to_char((to_timestamp(v_settled_ms / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD');
+  v_daily_id := p_user_id || '_' || v_date_key;
+  v_lb_id := v_date_key || '_' || p_user_id;
+  v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
+  v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
+  v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
+
+  -- Idempotency check
+  SELECT * INTO v_existing_trade FROM public.trades WHERE id = p_trade_id;
+  IF FOUND THEN
+    SELECT * INTO v_profile FROM public.profiles WHERE id = p_user_id;
+    SELECT * INTO v_daily FROM public.daily_balances WHERE id = v_daily_id;
+    RETURN jsonb_build_object(
+      'already_settled', true,
+      'date_key', v_date_key,
+      'result', v_existing_trade.result,
+      'pnl', v_existing_trade.pnl,
+      'new_balance', coalesce(v_profile.live_balance, v_existing_trade.balance_after),
+      'profile', to_jsonb(v_profile),
+      'trade', to_jsonb(v_existing_trade),
+      'daily_balance', to_jsonb(v_daily)
+    );
+  END IF;
+
+  INSERT INTO public.profiles (
+    id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+  )
+  VALUES (
+    p_user_id,
+    v_clean_email,
+    v_clean_name,
+    v_clean_country,
+    'LIVE',
+    round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
+    v_settled_ms
+  )
+  ON CONFLICT (id) DO NOTHING;
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = p_user_id FOR UPDATE;
+
+  v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
+  v_safe_payout := CASE WHEN coalesce(p_payout_percent, 0) > 0 THEN p_payout_percent ELSE 85 END;
+  v_direction := CASE WHEN upper(coalesce(p_direction, 'BUY')) IN ('SELL', 'DOWN') THEN 'SELL' ELSE 'BUY' END;
+
+  IF p_exit_price = p_entry_price THEN
+    v_result := 'DRAW';
+    v_pnl := 0;
+  ELSIF (v_direction = 'BUY' AND p_exit_price > p_entry_price)
+     OR (v_direction = 'SELL' AND p_exit_price < p_entry_price) THEN
+    v_result := 'WIN';
+    v_pnl := round((v_safe_amount * (v_safe_payout / 100.0))::numeric, 2);
+  ELSE
+    v_result := 'LOSS';
+    v_pnl := -v_safe_amount;
+  END IF;
+
+  IF v_profile.live_balance = 0
+     AND v_profile.wins = 0
+     AND v_profile.losses = 0
+     AND v_profile.total_turnover = 0
+     AND coalesce(p_seed_balance, 0) > 0 THEN
+    v_base_balance := round(p_seed_balance::numeric, 2);
+  ELSE
+    v_base_balance := round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2);
+  END IF;
+
+  IF coalesce(p_stake_already_deducted, true) THEN
+    v_balance_delta := CASE
+      WHEN v_result = 'WIN' THEN round((v_safe_amount + v_pnl)::numeric, 2)
+      WHEN v_result = 'DRAW' THEN v_safe_amount
+      ELSE 0
+    END;
+    v_opening_balance := round((v_base_balance + v_safe_amount)::numeric, 2);
+  ELSE
+    v_balance_delta := v_pnl;
+    v_opening_balance := v_base_balance;
+  END IF;
+
+  v_new_balance := round(greatest(0, v_base_balance + v_balance_delta)::numeric, 2);
+
+  UPDATE public.profiles
+  SET
+    email = coalesce(v_clean_email, email),
+    display_name = v_clean_name,
+    country = v_clean_country,
+    live_balance = v_new_balance,
+    total_profit = round((coalesce(total_profit, 0) + v_pnl)::numeric, 2),
+    total_turnover = round((coalesce(total_turnover, 0) + v_safe_amount)::numeric, 2),
+    wins = coalesce(wins, 0) + CASE WHEN v_result = 'WIN' THEN 1 ELSE 0 END,
+    losses = coalesce(losses, 0) + CASE WHEN v_result = 'LOSS' THEN 1 ELSE 0 END,
+    is_public_leaderboard = true,
+    ledger_updated_at = greatest(ledger_updated_at, v_settled_ms),
+    updated_at = now()
+  WHERE id = p_user_id
+  RETURNING * INTO v_profile;
+
+  INSERT INTO public.trades (
+    id, user_id, email, symbol, pair, direction, amount, payout_percent,
+    entry_price, exit_price, result, pnl, balance_after, opened_at, expires_at, settled_at
+  )
+  VALUES (
+    p_trade_id,
+    p_user_id,
+    v_clean_email,
+    coalesce(NULLIF(trim(p_symbol), ''), 'EURUSD_OTC'),
+    coalesce(NULLIF(trim(p_pair), ''), 'EUR/USD (OTC)'),
+    v_direction,
+    v_safe_amount,
+    v_safe_payout,
+    p_entry_price,
+    p_exit_price,
+    v_result,
+    v_pnl,
+    v_new_balance,
+    p_opened_at,
+    p_expires_at,
+    v_settled_ms
+  )
+  RETURNING * INTO v_existing_trade;
+
+  INSERT INTO public.daily_balances (
+    id, user_id, date_key, opening_balance, closing_balance, net_pnl, trades_count
+  )
+  VALUES (
+    v_daily_id,
+    p_user_id,
+    v_date_key,
+    v_opening_balance,
+    v_new_balance,
+    v_pnl,
+    1
+  )
+  ON CONFLICT (id) DO UPDATE SET
+    closing_balance = EXCLUDED.closing_balance,
+    net_pnl = round((public.daily_balances.net_pnl + EXCLUDED.net_pnl)::numeric, 2),
+    trades_count = public.daily_balances.trades_count + 1,
+    updated_at = now()
+  RETURNING * INTO v_daily;
+
+  INSERT INTO public.leaderboard_daily (
+    id, day_key, user_id, display_name, country, net_profit_usd, trades_count, win_count, turnover_usd, is_public_leaderboard
+  )
+  VALUES (
+    v_lb_id,
+    v_date_key,
+    p_user_id,
+    v_clean_name,
+    v_clean_country,
+    v_pnl,
+    1,
+    CASE WHEN v_result = 'WIN' THEN 1 ELSE 0 END,
+    v_safe_amount,
+    true
+  )
+  ON CONFLICT (id) DO UPDATE SET
+    display_name = EXCLUDED.display_name,
+    country = EXCLUDED.country,
+    net_profit_usd = round((public.leaderboard_daily.net_profit_usd + EXCLUDED.net_profit_usd)::numeric, 2),
+    trades_count = public.leaderboard_daily.trades_count + 1,
+    win_count = public.leaderboard_daily.win_count + EXCLUDED.win_count,
+    turnover_usd = round((public.leaderboard_daily.turnover_usd + EXCLUDED.turnover_usd)::numeric, 2),
+    is_public_leaderboard = true,
+    updated_at = now();
+
+  RETURN jsonb_build_object(
+    'already_settled', false,
+    'date_key', v_date_key,
+    'result', v_result,
+    'pnl', v_pnl,
+    'new_balance', v_new_balance,
+    'profile', to_jsonb(v_profile),
+    'trade', to_jsonb(v_existing_trade),
+    'daily_balance', to_jsonb(v_daily)
+  );
+END;
+$$;
+
+-- 11. Disable RLS for seamless client + admin operation
+ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.trades DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_balances DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.leaderboard_daily DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.platform_settings DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.payment_methods DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_requests DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notifications DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bonus_codes DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.affiliates DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.affiliate_payouts DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.affiliate_attributions DISABLE ROW LEVEL SECURITY;
+
+-- 12. Enable Supabase Realtime Publication
+DO $$
+DECLARE
+  tbl text;
+  tbls text[] := ARRAY[
+    'profiles',
+    'trades',
+    'daily_balances',
+    'leaderboard_daily',
+    'platform_settings',
+    'payment_methods',
+    'wallet_requests',
+    'notifications',
+    'bonus_codes',
+    'affiliates',
+    'affiliate_payouts',
+    'affiliate_attributions'
+  ];
+BEGIN
+  FOREACH tbl IN ARRAY tbls LOOP
+    BEGIN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+    EXCEPTION
+      WHEN duplicate_object THEN NULL;
+      WHEN undefined_object THEN NULL;
+    END;
+  END LOOP;
+END $$;
+`;
+
+let cachedClient: SupabaseClient | null = null;
+let cachedConfigSig = '';
+let configVersion = 0;
+const configListeners = new Set<() => void>();
+
+function readEnvValue(key: 'VITE_SUPABASE_URL' | 'VITE_SUPABASE_ANON_KEY'): string {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, unknown> }).env;
+    const raw = metaEnv?.[key];
+    return typeof raw === 'string' ? raw.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function readLocalStorageValue(key: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(key) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getSupabaseConfig(): SupabaseConfigState {
+  const customUrl = readLocalStorageValue(CUSTOM_SUPABASE_URL_KEY).replace(/\/+$/, '');
+  const customKey = readLocalStorageValue(CUSTOM_SUPABASE_KEY_KEY);
+  if (customUrl && customKey) {
+    return {
+      url: customUrl,
+      anonKey: customKey,
+      source: 'localStorage',
+      configured: true,
+    };
+  }
+
+  const envUrl = readEnvValue('VITE_SUPABASE_URL').replace(/\/+$/, '');
+  const envKey = readEnvValue('VITE_SUPABASE_ANON_KEY');
+  if (envUrl && envKey) {
+    return {
+      url: envUrl,
+      anonKey: envKey,
+      source: 'env',
+      configured: true,
+    };
+  }
+
+  return {
+    url: customUrl || envUrl,
+    anonKey: customKey || envKey,
+    source: 'none',
+    configured: false,
+  };
+}
+
+export function getSupabaseClient(): SupabaseClient | null {
+  const cfg = getSupabaseConfig();
+  if (!cfg.configured) {
+    cachedClient = null;
+    cachedConfigSig = '';
+    return null;
+  }
+  const sig = `${cfg.url}::${cfg.anonKey}`;
+  if (cachedClient && cachedConfigSig === sig) {
+    return cachedClient;
+  }
+  cachedClient = createClient(cfg.url, cfg.anonKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+    },
+    realtime: {
+      params: {
+        eventsPerSecond: 10,
+      },
+    },
+  });
+  cachedConfigSig = sig;
+  return cachedClient;
+}
+
+export function getSupabaseConfigVersion(): number {
+  return configVersion;
+}
+
+function notifySupabaseConfigChanged(): void {
+  configVersion += 1;
+  for (const listener of configListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeSupabaseConfigChange(listener: () => void): () => void {
+  configListeners.add(listener);
+  return () => {
+    configListeners.delete(listener);
+  };
+}
+
+export function saveSupabaseCredentials(url: string, anonKey: string): SupabaseConfigState {
+  const cleanUrl = url.trim().replace(/\/+$/, '');
+  const cleanKey = anonKey.trim();
+
+  if (!cleanUrl || !/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(cleanUrl)) {
+    throw new Error('Enter a valid Supabase Project URL (e.g., https://your-project.supabase.co).');
+  }
+  if (!cleanKey || cleanKey.length < 20) {
+    throw new Error('Enter a valid Supabase Anon Public Key.');
+  }
+
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(CUSTOM_SUPABASE_URL_KEY, cleanUrl);
+    window.localStorage.setItem(CUSTOM_SUPABASE_KEY_KEY, cleanKey);
+  }
+
+  cachedClient = null;
+  cachedConfigSig = '';
+  getSupabaseClient();
+  notifySupabaseConfigChanged();
+  return getSupabaseConfig();
+}
+
+export function clearSupabaseCredentials(): SupabaseConfigState {
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem(CUSTOM_SUPABASE_URL_KEY);
+    window.localStorage.removeItem(CUSTOM_SUPABASE_KEY_KEY);
+  }
+  cachedClient = null;
+  cachedConfigSig = '';
+  getSupabaseClient();
+  notifySupabaseConfigChanged();
+  return getSupabaseConfig();
+}
+
+export async function testSupabaseConnection(): Promise<SupabaseConnectionCheckResult> {
+  const cfg = getSupabaseConfig();
+  const checkedAt = Date.now();
+  const emptyTables: Record<string, SupabaseTableStatus> = {};
+  for (const t of ALL_SUPABASE_TABLES) {
+    emptyTables[t] = { exists: false };
+  }
+
+  if (!cfg.configured) {
+    return {
+      configured: false,
+      connected: false,
+      url: cfg.url,
+      source: cfg.source,
+      tables: emptyTables,
+      missingTables: [...ALL_SUPABASE_TABLES],
+      missingCoreTables: [...REQUIRED_CORE_TABLES],
+      rpcSettleReady: false,
+      error: 'Supabase URL and Anon Key are not configured yet.',
+      checkedAt,
+    };
+  }
+
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      configured: false,
+      connected: false,
+      url: cfg.url,
+      source: cfg.source,
+      tables: emptyTables,
+      missingTables: [...ALL_SUPABASE_TABLES],
+      missingCoreTables: [...REQUIRED_CORE_TABLES],
+      rpcSettleReady: false,
+      error: 'Could not initialize Supabase client.',
+      checkedAt,
+    };
+  }
+
+  try {
+    const tableResults = await Promise.all(
+      ALL_SUPABASE_TABLES.map(async (tableName) => {
+        try {
+          const { error } = await client
+            .from(tableName)
+            .select('*', { head: true, count: 'exact' })
+            .limit(1);
+          if (!error) {
+            return [tableName, { exists: true }] as const;
+          }
+          const msg = error.message || 'Table check failed';
+          const isMissing =
+            error.code === '42P01' ||
+            error.code === 'PGRST205' ||
+            msg.toLowerCase().includes('could not find the table') ||
+            msg.toLowerCase().includes('does not exist');
+          return [tableName, { exists: !isMissing, error: msg }] as const;
+        } catch (err) {
+          return [
+            tableName,
+            { exists: false, error: err instanceof Error ? err.message : 'Network error' },
+          ] as const;
+        }
+      })
+    );
+
+    const tables: Record<string, SupabaseTableStatus> = {};
+    const missingTables: string[] = [];
+    for (const [name, status] of tableResults) {
+      tables[name] = status;
+      if (!status.exists) {
+        missingTables.push(name);
+      }
+    }
+
+    const missingCoreTables = REQUIRED_CORE_TABLES.filter((t) => !tables[t]?.exists);
+
+    let rpcSettleReady = false;
+    try {
+      const { error: rpcErr } = await client.rpc('settle_trade_atomic', {
+        p_user_id: '__connection_probe__',
+        p_trade_id: '__probe__',
+      });
+      if (!rpcErr) {
+        rpcSettleReady = true;
+      } else {
+        const msg = (rpcErr.message || '').toLowerCase();
+        const missingFn =
+          rpcErr.code === 'PGRST202' ||
+          rpcErr.code === '42883' ||
+          msg.includes('could not find the function') ||
+          msg.includes('does not exist');
+        rpcSettleReady = !missingFn;
+      }
+    } catch {
+      rpcSettleReady = false;
+    }
+
+    const networkFailed = tableResults.every(
+      ([, st]) =>
+        !st.exists &&
+        Boolean(st.error) &&
+        (st.error!.toLowerCase().includes('fetch') ||
+          st.error!.toLowerCase().includes('network') ||
+          st.error!.toLowerCase().includes('invalid api key') ||
+          st.error!.toLowerCase().includes('jwt'))
+    );
+
+    const anyTableSucceeded = tableResults.some(([, st]) => st.exists);
+    const connected = anyTableSucceeded || (!networkFailed && missingTables.length < ALL_SUPABASE_TABLES.length);
+    const firstErrorEntry = tableResults.find(([, st]) => 'error' in st && Boolean(st.error));
+    const firstError =
+      firstErrorEntry && 'error' in firstErrorEntry[1] ? firstErrorEntry[1].error : undefined;
+
+    return {
+      configured: true,
+      connected: connected || (missingCoreTables.length === 0),
+      url: cfg.url,
+      source: cfg.source,
+      tables,
+      missingTables,
+      missingCoreTables,
+      rpcSettleReady,
+      error: !anyTableSucceeded && firstError ? firstError : undefined,
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      connected: false,
+      url: cfg.url,
+      source: cfg.source,
+      tables: emptyTables,
+      missingTables: [...ALL_SUPABASE_TABLES],
+      missingCoreTables: [...REQUIRED_CORE_TABLES],
+      rpcSettleReady: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Supabase.',
+      checkedAt,
+    };
+  }
+}
