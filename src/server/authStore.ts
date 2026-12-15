@@ -851,7 +851,9 @@ export function mergeCloudUserAccountIntoLocal(
     if (typeof rawPendingJson !== 'string') return;
     if (cloudUpdatedAt <= localUpdatedAt && !allowAdoptWhenLocalEmpty) return;
     const closedIds = new Set(ledger.closedTrades.map((t) => t.id));
-    const decoded = decodePendingTradesJson(rawPendingJson).filter((t) => !closedIds.has(t.id));
+    const decoded = decodePendingTradesJson(rawPendingJson)
+      .filter((t) => !closedIds.has(t.id))
+      .map((t) => ({ ...t, stakeDeducted: true as const }));
     const curIds = ledger.activeTrades.map((t) => t.id).join('|');
     const nextIds = decoded.map((t) => t.id).join('|');
     if (curIds !== nextIds) {

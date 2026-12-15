@@ -439,6 +439,7 @@ export interface OtcMarketControl {
   marketPattern: OtcMarketPattern;
   smoothnessMode: OtcSmoothnessMode;
   candleSizeMode: OtcCandleSizeMode;
+  srtrMode?: boolean;
   controlUpdatedAt?: number;
 }
 
@@ -455,6 +456,7 @@ export const DEFAULT_OTC_CONTROLS: OtcControlMap = Object.fromEntries(
       marketPattern: 'AUTO_MIXED',
       smoothnessMode: 'ULTRA_SLOW',
       candleSizeMode: 'MEDIUM',
+      srtrMode: false,
     },
   ])
 ) as OtcControlMap;
@@ -2097,12 +2099,14 @@ export function applyOptimisticTradeToState(
     state.accountMode === 'LIVE'
       ? Math.max(0, Math.round((state.liveBalance - amount) * 100) / 100)
       : state.liveBalance;
+  const storedTrade: ActiveTrade =
+    trade.stakeDeducted === true ? trade : { ...trade, stakeDeducted: true };
   return {
     ...state,
     demoBalance: nextDemo,
     liveBalance: nextLive,
     balance: state.accountMode === 'DEMO' ? nextDemo : nextLive,
-    activeTrades: [trade, ...state.activeTrades],
+    activeTrades: [storedTrade, ...state.activeTrades],
     ledgerUpdatedAt:
       typeof ledgerUpdatedAt === 'number' && Number.isFinite(ledgerUpdatedAt)
         ? Math.max(state.ledgerUpdatedAt ?? 0, ledgerUpdatedAt)

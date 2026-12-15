@@ -524,6 +524,7 @@ export function sanitizePlatformSettingsForCloud(params: {
           candleSizeMode: isValidOtcCandleSizeMode(src.candleSizeMode)
             ? src.candleSizeMode
             : 'MEDIUM',
+          ...(typeof src.srtrMode === 'boolean' ? { srtrMode: src.srtrMode } : {}),
           ...(controlUpdatedAt !== undefined ? { controlUpdatedAt } : {}),
         },
       ];

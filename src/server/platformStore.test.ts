@@ -590,6 +590,20 @@ test('reconcileMissingApprovedDepositBalances, poisoned ledger guard, and userAc
       exportedTraders.filter((t) => t.email.toLowerCase() === 'recovery.trader@gmail.com').length,
       1
     );
+
+    // 6. SR/TR Mode persists per-symbol and globally across reload
+    const allSrtrOn = platformStore.updateAllOtcControls({ srtrMode: true });
+    assert.equal(allSrtrOn.ok, true);
+    if (allSrtrOn.ok) {
+      assert.equal(allSrtrOn.otcControls.EURUSD_OTC.srtrMode, true);
+      assert.equal(allSrtrOn.otcControls.GBPUSD_OTC.srtrMode, true);
+    }
+    const singleSrtrOff = platformStore.updateOtcControl('EURUSD_OTC', { srtrMode: false });
+    assert.equal(singleSrtrOff.ok, true);
+    platformStore.reloadPlatformDataFromDisk();
+    const reloadedControls = platformStore.getOtcControls();
+    assert.equal(reloadedControls.EURUSD_OTC.srtrMode, false);
+    assert.equal(reloadedControls.GBPUSD_OTC.srtrMode, true);
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;

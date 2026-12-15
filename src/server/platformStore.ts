@@ -214,6 +214,7 @@ function normalizeOtcControls(raw: unknown): OtcControlMap {
         candleSizeMode: isValidOtcCandleSizeMode(item.candleSizeMode)
           ? item.candleSizeMode
           : 'MEDIUM',
+        srtrMode: typeof item.srtrMode === 'boolean' ? item.srtrMode : false,
         ...(typeof item.controlUpdatedAt === 'number' &&
         Number.isFinite(item.controlUpdatedAt) &&
         item.controlUpdatedAt >= 0
@@ -754,6 +755,7 @@ export function updateOtcControl(
     marketPattern?: unknown;
     smoothnessMode?: unknown;
     candleSizeMode?: unknown;
+    srtrMode?: unknown;
   },
   overrideTimestamp?: number
 ):
@@ -802,6 +804,12 @@ export function updateOtcControl(
     }
     next.candleSizeMode = updates.candleSizeMode;
   }
+  if (updates.srtrMode !== undefined) {
+    if (typeof updates.srtrMode !== 'boolean') {
+      return { ok: false, status: 400, error: 'SR/TR mode must be boolean.' };
+    }
+    next.srtrMode = updates.srtrMode;
+  }
 
   const now = typeof overrideTimestamp === 'number' && overrideTimestamp > 0 ? overrideTimestamp : Date.now();
   next.controlUpdatedAt = now;
@@ -823,6 +831,7 @@ export function updateAllOtcControls(updates: {
   marketPattern?: unknown;
   smoothnessMode?: unknown;
   candleSizeMode?: unknown;
+  srtrMode?: unknown;
 }):
   | { ok: true; otcControls: OtcControlMap; settingsUpdatedAt: number }
   | { ok: false; status: number; error: string } {

@@ -2587,6 +2587,7 @@ export async function createBrokerApp(
       openedAt,
       expiresAt: openedAt + durationSeconds * 1000,
       durationSeconds,
+      stakeDeducted: true,
     };
 
     ctx.ledger.balance = Math.round((ctx.ledger.balance - parsedAmount) * 100) / 100;

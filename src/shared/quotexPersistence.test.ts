@@ -9,6 +9,7 @@ import {
   quotexUsersToLeaderboardEntries,
   reconcileDailyBalancesFromClosedTrades,
 } from './quotexPersistence.ts';
+import { applyOptimisticTradeToState, type AccountState } from './trading.ts';
 
 describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
   it('computes exact WIN, LOSS, and DRAW PnL', () => {
@@ -573,6 +574,36 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
       tradesCount: 1,
     });
   });
+
+  it('marks optimistic live trades as stakeDeducted=true so computeAvailableLiveBalance never double-deducts', () => {
+    const initial: AccountState = {
+      accountMode: 'LIVE',
+      balance: 9205.46,
+      demoBalance: 10000,
+      liveBalance: 9205.46,
+      activeTrades: [],
+      closedTrades: [],
+      transactions: [],
+      leaderboard: [],
+      serverTime: 1_776_000_000_000,
+    };
+    const next = applyOptimisticTradeToState(initial, {
+      id: 'tr_single_deduct',
+      symbol: 'GBPUSD_OTC',
+      pair: 'GBP/USD (OTC)',
+      direction: 'DOWN',
+      amount: 100,
+      payoutPercent: 90,
+      entryPrice: 1.30832,
+      openedAt: 1_776_000_000_000,
+      expiresAt: 1_776_000_060_000,
+      durationSeconds: 60,
+    });
+    assert.equal(next.liveBalance, 9105.46);
+    assert.equal(next.activeTrades[0]?.stakeDeducted, true);
+    assert.equal(computeAvailableLiveBalance(next.liveBalance, next.activeTrades), 9105.46);
+  });
 });
+
 
 

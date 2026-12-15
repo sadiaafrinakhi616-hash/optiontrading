@@ -45,6 +45,7 @@ import {
   ASSET_MAP,
   DEFAULT_ASSET_PAYOUTS,
   DEFAULT_OTC_CONTROLS,
+  OTC_SYMBOLS,
   inferPaymentMethodCategory,
   type AccountMode,
   type AdminBroadcastNotification,
@@ -131,12 +132,25 @@ function subscribeTableChanges(
   client: SupabaseClient,
   table: string,
   onChange: () => void,
-  filter?: string
+  filter?: string,
+  shouldTrigger?: (payload: {
+    new?: Record<string, unknown>;
+    old?: Record<string, unknown>;
+  }) => boolean
 ): () => void {
   let active = true;
   let timer: number | null = null;
-  const trigger = () => {
+  const trigger = (payload?: unknown) => {
     if (!active) return;
+    if (shouldTrigger && payload && typeof payload === 'object') {
+      const p = payload as {
+        new?: Record<string, unknown>;
+        old?: Record<string, unknown>;
+      };
+      if (!shouldTrigger(p)) {
+        return;
+      }
+    }
     if (timer !== null) window.clearTimeout(timer);
     timer = window.setTimeout(() => {
       timer = null;
@@ -230,11 +244,17 @@ export function profileRowToUserAccount(
 
   let pendingLiveTradesJson: string | undefined;
   if (Array.isArray(raw.pending_live_trades)) {
-    pendingLiveTradesJson = encodePendingTradesJson(
-      decodePendingTradesJson(JSON.stringify(raw.pending_live_trades))
-    );
+    const decoded = decodePendingTradesJson(JSON.stringify(raw.pending_live_trades)).map((t) => ({
+      ...t,
+      stakeDeducted: true,
+    }));
+    pendingLiveTradesJson = encodePendingTradesJson(decoded);
   } else if (typeof raw.pending_live_trades === 'string') {
-    pendingLiveTradesJson = raw.pending_live_trades;
+    const decoded = decodePendingTradesJson(raw.pending_live_trades).map((t) => ({
+      ...t,
+      stakeDeducted: true,
+    }));
+    pendingLiveTradesJson = encodePendingTradesJson(decoded);
   }
 
   return {
@@ -459,54 +479,161 @@ function paymentMethodRowToConfig(
 }
 
 // ============================================================================
-// Profile Resolution (matches by id OR email so relogin never loses balance)
+// Profile Resolution (canonical email + deterministic multi-row resolution)
 // ============================================================================
+
+export function pickAuthoritativeProfileRow(
+  rows: readonly Record<string, unknown>[]
+): Record<string, unknown> | null {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  if (rows.length === 1) return rows[0];
+
+  const scored = rows.map((row) => {
+    const wins = Math.max(0, Math.floor(toNum(row.wins, 0)));
+    const losses = Math.max(0, Math.floor(toNum(row.losses, 0)));
+    const turnover = Math.max(0, toNum(row.total_turnover, 0));
+    const liveBalance = Math.max(0, toNum(row.live_balance, 0));
+    const kycVerified = row.kyc_status === 'VERIFIED';
+    const pendingCount = Array.isArray(row.pending_live_trades)
+      ? row.pending_live_trades.length
+      : 0;
+    const hasTrades = wins + losses > 0 || turnover > 0 ? 1 : 0;
+    const hasActivity =
+      hasTrades || liveBalance > 0 || kycVerified || pendingCount > 0 ? 1 : 0;
+    const ledgerAt =
+      Math.max(0, Math.floor(toNum(row.ledger_updated_at, 0))) ||
+      parseTimestampMs(row.updated_at) ||
+      0;
+    const id = typeof row.id === 'string' ? row.id : '';
+    return {
+      row,
+      hasActivity,
+      hasTrades,
+      kycScore: kycVerified ? 1 : 0,
+      ledgerAt,
+      liveBalance,
+      id,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (b.hasActivity !== a.hasActivity) return b.hasActivity - a.hasActivity;
+    if (b.hasTrades !== a.hasTrades) return b.hasTrades - a.hasTrades;
+    if (b.ledgerAt !== a.ledgerAt) return b.ledgerAt - a.ledgerAt;
+    if (b.liveBalance !== a.liveBalance) return b.liveBalance - a.liveBalance;
+    if (b.kycScore !== a.kycScore) return b.kycScore - a.kycScore;
+    return a.id.localeCompare(b.id);
+  });
+
+  return scored[0]?.row ?? rows[0];
+}
+
+async function resolveProfileRows(
+  client: SupabaseClient,
+  params: { uid?: string | null; email?: string | null }
+): Promise<{
+  primary: Record<string, unknown> | null;
+  allRows: Record<string, unknown>[];
+  allIds: string[];
+  allEmails: string[];
+}> {
+  const cleanId = typeof params.uid === 'string' ? params.uid.trim() : '';
+  const cleanEmail = normalizeEmail(params.email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+
+  const queries: Promise<unknown>[] = [];
+  if (cleanId) {
+    queries.push(
+      Promise.resolve(client.from('profiles').select('*').eq('id', cleanId).limit(5))
+    );
+  }
+  if (cleanEmail) {
+    const candidateEmails = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+    queries.push(
+      Promise.resolve(client.from('profiles').select('*').in('email', candidateEmails).limit(10))
+    );
+  }
+
+  const byId = new Map<string, Record<string, unknown>>();
+  const results = await Promise.all(queries);
+  for (const res of results) {
+    const typed = res as { data?: unknown; error?: unknown } | null;
+    if (typed && !typed.error && Array.isArray(typed.data)) {
+      for (const raw of typed.data as Record<string, unknown>[]) {
+        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+        if (id) byId.set(id, raw);
+      }
+    }
+  }
+
+  // Fallback Gmail dot-variant check if exact/canonical missed
+  if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
+    const { data: gmailRows, error: gmailErr } = await client
+      .from('profiles')
+      .select('*')
+      .ilike('email', '%@gmail.com')
+      .limit(250);
+    if (!gmailErr && Array.isArray(gmailRows)) {
+      for (const raw of gmailRows as Record<string, unknown>[]) {
+        const rowEmail = normalizeEmail(raw.email as string | undefined);
+        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+        if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+          byId.set(id, raw);
+        }
+      }
+    }
+  }
+
+  // If we initially only had cleanId and found an email on that row, check sibling rows for that email
+  if (!cleanEmail && byId.size > 0) {
+    const firstRow = Array.from(byId.values())[0];
+    const discoveredEmail = normalizeEmail(firstRow.email as string | undefined);
+    if (discoveredEmail) {
+      const discoveredCanon = canonicalizeEmail(discoveredEmail);
+      const candidates = Array.from(new Set([discoveredEmail, discoveredCanon].filter(Boolean)));
+      const { data: siblingRows } = await client
+        .from('profiles')
+        .select('*')
+        .in('email', candidates)
+        .limit(10);
+      if (Array.isArray(siblingRows)) {
+        for (const raw of siblingRows as Record<string, unknown>[]) {
+          const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+          if (id) byId.set(id, raw);
+        }
+      }
+    }
+  }
+
+  const allRows = Array.from(byId.values());
+  const primary = pickAuthoritativeProfileRow(allRows);
+  const allIds = Array.from(
+    new Set([
+      ...(cleanId ? [cleanId] : []),
+      ...allRows
+        .map((r) => (typeof r.id === 'string' ? r.id.trim() : ''))
+        .filter((id) => id.length > 0),
+    ])
+  );
+  const allEmails = Array.from(
+    new Set([
+      ...(cleanEmail ? [cleanEmail] : []),
+      ...(canonEmail ? [canonEmail] : []),
+      ...allRows
+        .map((r) => normalizeEmail(r.email as string | undefined))
+        .filter((em): em is string => Boolean(em)),
+    ])
+  );
+
+  return { primary, allRows, allIds, allEmails };
+}
 
 async function resolveProfileRow(
   client: SupabaseClient,
   params: { uid?: string | null; email?: string | null }
 ): Promise<Record<string, unknown> | null> {
-  const cleanId = typeof params.uid === 'string' ? params.uid.trim() : '';
-  const cleanEmail = normalizeEmail(params.email);
-
-  if (cleanId) {
-    const { data, error } = await client
-      .from('profiles')
-      .select('*')
-      .eq('id', cleanId)
-      .maybeSingle();
-    if (!error && data) {
-      return data as Record<string, unknown>;
-    }
-  }
-
-  if (cleanEmail) {
-    const { data, error } = await client
-      .from('profiles')
-      .select('*')
-      .eq('email', cleanEmail)
-      .order('ledger_updated_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (!error && data) {
-      return data as Record<string, unknown>;
-    }
-    const canonical = canonicalizeEmail(cleanEmail);
-    if (canonical && canonical !== cleanEmail) {
-      const { data: canonData } = await client
-        .from('profiles')
-        .select('*')
-        .ilike('email', canonical)
-        .order('ledger_updated_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (canonData) {
-        return canonData as Record<string, unknown>;
-      }
-    }
-  }
-
-  return null;
+  const { primary } = await resolveProfileRows(client, params);
+  return primary;
 }
 
 // ============================================================================
@@ -800,8 +927,29 @@ export async function loadUserAccountFromSupabase(
   return profileRowToUserAccount(row);
 }
 
+export async function loadUserProfileFromSupabase(
+  uid?: string,
+  email?: string
+): Promise<CloudRestoredUser | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { primary, allRows } = await resolveProfileRows(client, { uid, email });
+  const user = profileRowToCloudRestoredUser(primary);
+  if (!user) return null;
+  const verifiedSibling = allRows
+    .map((r) => profileRowToCloudRestoredUser(r))
+    .find((u) => u && u.kycStatus === 'VERIFIED');
+  if (verifiedSibling && user.kycStatus !== 'VERIFIED') {
+    user.kycStatus = 'VERIFIED';
+    if (!user.kycSubmission && verifiedSibling.kycSubmission) {
+      user.kycSubmission = verifiedSibling.kycSubmission;
+    }
+  }
+  return user;
+}
+
 export async function saveUserAccountToSupabase(
-  input: UserAccountCloudInput
+  input: UserAccountCloudInput & { skipLiveBalanceOverwrite?: boolean }
 ): Promise<CloudRestoredUserAccount | null> {
   const client = getSupabaseClient();
   const cleanEmail = normalizeEmail(input.email);
@@ -821,7 +969,9 @@ export async function saveUserAccountToSupabase(
   }
 
   let nextLive = roundUsd(Math.max(0, Number(input.liveBalance) || 0));
-  if (
+  if (input.skipLiveBalanceOverwrite && existingItem) {
+    nextLive = existingItem.liveBalance;
+  } else if (
     existingItem &&
     existingItem.liveBalance > 0 &&
     nextLive === 0 &&
@@ -833,7 +983,10 @@ export async function saveUserAccountToSupabase(
   const nextDemo = roundUsd(Math.max(0, Number(input.demoBalance) || 10000));
   const targetId = existingItem?.uid || cleanUid;
   const pendingTrades = input.pendingLiveTradesJson
-    ? decodePendingTradesJson(input.pendingLiveTradesJson)
+    ? decodePendingTradesJson(input.pendingLiveTradesJson).map((t) => ({
+        ...t,
+        stakeDeducted: true,
+      }))
     : undefined;
   const depositedMethods = Array.isArray(input.depositedMethodIds)
     ? Array.from(new Set(input.depositedMethodIds)).slice(0, 20)
@@ -882,19 +1035,18 @@ export async function loadUserSubcollectionsFromSupabase(
   const cleanEmail = normalizeEmail(fallbackUser.userEmail);
   if (!cleanUid && !cleanEmail) return empty;
 
-  const resolved = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
-  const targetUid =
-    typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : cleanUid;
+  const { primary: resolved, allIds, allEmails } = await resolveProfileRows(client, {
+    uid: cleanUid,
+    email: cleanEmail,
+  });
 
   const walletFilters: string[] = [];
-  if (targetUid) walletFilters.push(`user_id.eq.${targetUid}`);
-  if (cleanUid && cleanUid !== targetUid) walletFilters.push(`user_id.eq.${cleanUid}`);
-  if (cleanEmail) walletFilters.push(`user_email.eq.${cleanEmail}`);
+  if (allIds.length > 0) walletFilters.push(`user_id.in.(${allIds.join(',')})`);
+  if (allEmails.length > 0) walletFilters.push(`user_email.in.(${allEmails.join(',')})`);
 
   const tradeFilters: string[] = [];
-  if (targetUid) tradeFilters.push(`user_id.eq.${targetUid}`);
-  if (cleanUid && cleanUid !== targetUid) tradeFilters.push(`user_id.eq.${cleanUid}`);
-  if (cleanEmail) tradeFilters.push(`email.eq.${cleanEmail}`);
+  if (allIds.length > 0) tradeFilters.push(`user_id.in.(${allIds.join(',')})`);
+  if (allEmails.length > 0) tradeFilters.push(`email.in.(${allEmails.join(',')})`);
 
   try {
     const [walletRes, tradesRes] = await Promise.all([
@@ -1247,15 +1399,34 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
 
   if (error || !data) return null;
   const raw = data as Record<string, unknown>;
+  const normalizedOtcControls =
+    raw.otc_controls && typeof raw.otc_controls === 'object'
+      ? (Object.fromEntries(
+          OTC_SYMBOLS.map((sym) => {
+            const rawEntry = (raw.otc_controls as Record<string, unknown>)[sym];
+            const entry =
+              rawEntry && typeof rawEntry === 'object'
+                ? (rawEntry as Partial<OtcControlMap[typeof sym]>)
+                : {};
+            return [
+              sym,
+              {
+                ...DEFAULT_OTC_CONTROLS[sym],
+                ...entry,
+                symbol: sym,
+                srtrMode: typeof entry.srtrMode === 'boolean' ? entry.srtrMode : false,
+              },
+            ];
+          })
+        ) as OtcControlMap)
+      : undefined;
+
   return {
     payouts:
       raw.payouts && typeof raw.payouts === 'object'
         ? ({ ...DEFAULT_ASSET_PAYOUTS, ...(raw.payouts as AssetPayoutMap) })
         : undefined,
-    otcControls:
-      raw.otc_controls && typeof raw.otc_controls === 'object'
-        ? ({ ...DEFAULT_OTC_CONTROLS, ...(raw.otc_controls as OtcControlMap) })
-        : undefined,
+    otcControls: normalizedOtcControls,
     otpSettings:
       raw.otp_settings && typeof raw.otp_settings === 'object' && Object.keys(raw.otp_settings as object).length > 0
         ? (raw.otp_settings as OtpSecuritySettings)
@@ -1980,16 +2151,50 @@ export async function syncAllAffiliateAttributionsToSupabase(
 // Root Supabase Realtime Subscriptions
 // ============================================================================
 
+function matchesRealtimeRow(
+  payload: { new?: Record<string, unknown>; old?: Record<string, unknown> },
+  matchIds: ReadonlySet<string>,
+  matchCanonEmail: string
+): boolean {
+  const row = payload.new && Object.keys(payload.new).length > 0 ? payload.new : payload.old;
+  if (!row || typeof row !== 'object') return true;
+  const rowUid =
+    typeof row.user_id === 'string'
+      ? row.user_id.trim()
+      : typeof row.id === 'string'
+        ? row.id.trim()
+        : '';
+  const rowEmail =
+    typeof row.email === 'string'
+      ? row.email
+      : typeof row.user_email === 'string'
+        ? row.user_email
+        : '';
+  if (!rowUid && !rowEmail) return true;
+  if (rowUid && matchIds.has(rowUid)) return true;
+  if (matchCanonEmail && rowEmail && canonicalizeEmail(rowEmail) === matchCanonEmail) return true;
+  return false;
+}
+
 export function subscribeSupabaseUserRealtime(
   params: { uid: string; email?: string },
   onDoc: (userDoc: QuotexUserDoc) => void,
   onAccount?: (account: CloudRestoredUserAccount) => void
 ): () => void {
   const client = getSupabaseClient();
-  if (!client || (!params.uid.trim() && !normalizeEmail(params.email))) return () => {};
+  const cleanUid = params.uid.trim();
+  const cleanEmail = normalizeEmail(params.email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+  if (!client || (!cleanUid && !cleanEmail)) return () => {};
+
+  const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
 
   const refresh = async () => {
-    const row = await resolveProfileRow(client, { uid: params.uid, email: params.email });
+    const { primary: row, allIds } = await resolveProfileRows(client, {
+      uid: params.uid,
+      email: params.email,
+    });
+    for (const id of allIds) knownIds.add(id);
     if (!row) return;
     const qUser = profileRowToQuotexUser(row);
     if (qUser) onDoc(qUser);
@@ -1998,9 +2203,15 @@ export function subscribeSupabaseUserRealtime(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'profiles', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'profiles',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail)
+  );
 }
 
 export function subscribeSupabaseTradesRealtime(
@@ -2010,16 +2221,20 @@ export function subscribeSupabaseTradesRealtime(
   const client = getSupabaseClient();
   const cleanUid = params.uid.trim();
   const cleanEmail = normalizeEmail(params.email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
   if (!client || (!cleanUid && !cleanEmail)) return () => {};
 
+  const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
+
   const refresh = async () => {
-    const resolved = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
-    const targetUid =
-      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : cleanUid;
+    const { allIds, allEmails } = await resolveProfileRows(client, {
+      uid: cleanUid,
+      email: cleanEmail,
+    });
+    for (const id of allIds) knownIds.add(id);
     const filters: string[] = [];
-    if (targetUid) filters.push(`user_id.eq.${targetUid}`);
-    if (cleanUid && cleanUid !== targetUid) filters.push(`user_id.eq.${cleanUid}`);
-    if (cleanEmail) filters.push(`email.eq.${cleanEmail}`);
+    if (allIds.length > 0) filters.push(`user_id.in.(${allIds.join(',')})`);
+    if (allEmails.length > 0) filters.push(`email.in.(${allEmails.join(',')})`);
     if (filters.length === 0) return;
 
     const { data, error } = await client
@@ -2040,9 +2255,15 @@ export function subscribeSupabaseTradesRealtime(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'trades', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'trades',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail)
+  );
 }
 
 export function subscribeSupabaseDailyBalancesRealtime(
@@ -2052,18 +2273,20 @@ export function subscribeSupabaseDailyBalancesRealtime(
   const client = getSupabaseClient();
   const cleanUid = params.uid.trim();
   const cleanEmail = normalizeEmail(params.email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
   if (!client || (!cleanUid && !cleanEmail)) return () => {};
 
+  const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
+
   const refresh = async () => {
-    const resolved = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
-    const targetUid =
-      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : cleanUid;
-    if (!targetUid) return;
+    const { allIds } = await resolveProfileRows(client, { uid: cleanUid, email: cleanEmail });
+    for (const id of allIds) knownIds.add(id);
+    if (allIds.length === 0) return;
 
     const { data, error } = await client
       .from('daily_balances')
       .select('*')
-      .eq('user_id', targetUid)
+      .in('user_id', allIds)
       .order('date_key', { ascending: false })
       .limit(60);
     if (error || !Array.isArray(data)) return;
@@ -2077,9 +2300,15 @@ export function subscribeSupabaseDailyBalancesRealtime(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'daily_balances', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'daily_balances',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail)
+  );
 }
 
 export function subscribeDailyLeaderboardFromSupabase(

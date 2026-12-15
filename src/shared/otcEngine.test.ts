@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SmoothOTCEngine,
+  buildDeterministicOtcCandles,
   clampCandleWicks,
   clampTickDelta,
+  computeDeterministicOtcPrice,
   computeNextOtcPrice,
   getQuotexTickBounds,
+  inspectSrtrStructureAtMs,
   resolveActiveRegimePhase,
   resolveLedgerSettlementPrice,
   resolveOtcSettlementPrice,
@@ -556,5 +559,92 @@ test('300-tick live 1m OTC candle stays compact without mega-bars in Simple Mode
   );
   assert.ok(price < open, `Expected minor side DOWN settlement steering (${price}) < entry ${open}`);
 });
+
+test('SR/TR mode respects Support/Resistance and Trendlines with 3-4 touches before breakout and zero jump at control toggle', () => {
+  const seenKinds = new Set<string>();
+  const seenTouchCounts = new Set<number>();
+  const cycleMs = 1080 * 1000;
+  const baseEpoch = 1_776_000_000_000; // aligned cleanly
+
+  for (let c = 0; c < 12; c += 1) {
+    const cycleStartMs = Math.floor(baseEpoch / cycleMs) * cycleMs + c * cycleMs;
+    const sampleStart = inspectSrtrStructureAtMs('EURUSD_OTC', cycleStartMs);
+    seenKinds.add(sampleStart.kind);
+    seenTouchCounts.add(sampleStart.touchCount);
+    assert.ok(sampleStart.touchCount === 3 || sampleStart.touchCount === 4);
+
+    // Count exact resistance & support boundary touches during the pre-breakout phase
+    let resTouches = 0;
+    let supTouches = 0;
+    let prevNearRes = false;
+    let prevNearSup = false;
+    let maxBreakExcursion = 0;
+
+    for (let sec = 0; sec < 1080; sec += 3) {
+      const snap = inspectSrtrStructureAtMs('EURUSD_OTC', cycleStartMs + sec * 1000);
+      const bandSpan = Math.max(1e-9, snap.resistanceLevel - snap.supportLevel);
+      if (!snap.inBreakoutPhase) {
+        const norm = (snap.offset - snap.supportLevel) / bandSpan;
+        const nearRes = norm >= 0.96;
+        const nearSup = norm <= 0.04;
+        if (nearRes && !prevNearRes) resTouches += 1;
+        if (nearSup && !prevNearSup) supTouches += 1;
+        prevNearRes = nearRes;
+        prevNearSup = nearSup;
+      } else {
+        const exc =
+          snap.breakoutDir > 0
+            ? snap.offset - snap.resistanceLevel
+            : snap.supportLevel - snap.offset;
+        if (exc > maxBreakExcursion) maxBreakExcursion = exc;
+      }
+    }
+
+    assert.equal(resTouches, sampleStart.touchCount, `Cycle ${c}: expected ${sampleStart.touchCount} resistance touches`);
+    assert.equal(supTouches, sampleStart.touchCount, `Cycle ${c}: expected ${sampleStart.touchCount} support touches`);
+    assert.ok(maxBreakExcursion > 0.00015, `Cycle ${c}: expected decisive breakout beyond S/R boundary`);
+
+    // Cycle boundary continuity (end of cycle c matches start of cycle c+1)
+    const endSnap = inspectSrtrStructureAtMs('EURUSD_OTC', cycleStartMs + cycleMs - 500);
+    const nextStartSnap = inspectSrtrStructureAtMs('EURUSD_OTC', cycleStartMs + cycleMs);
+    assert.ok(
+      Math.abs(endSnap.offset - nextStartSnap.offset) < 0.00004,
+      `Expected smooth cycle continuity between ${c} and ${c + 1}`
+    );
+  }
+
+  assert.ok(seenKinds.has('HORIZ_SR'));
+  assert.ok(seenKinds.has('ASC_TR'));
+  assert.ok(seenKinds.has('DESC_TR'));
+  assert.ok(seenTouchCounts.has(3) && seenTouchCounts.has(4));
+
+  // Enabling srtrMode at t0 must produce deterministic candles with zero sudden jump at t0
+  const t0 = baseEpoch + 45_000;
+  const ctrlOff = { ...DEFAULT_OTC_CONTROLS.GBPUSD_OTC, srtrMode: false, controlUpdatedAt: t0 };
+  const ctrlOn = { ...DEFAULT_OTC_CONTROLS.GBPUSD_OTC, srtrMode: true, controlUpdatedAt: t0 };
+  const pAtT0Off = computeDeterministicOtcPrice({ symbol: 'GBPUSD_OTC', nowMs: t0, control: ctrlOff });
+  const pAtT0On = computeDeterministicOtcPrice({ symbol: 'GBPUSD_OTC', nowMs: t0, control: ctrlOn });
+  assert.ok(
+    Math.abs(pAtT0On - pAtT0Off) <= 0.00004,
+    `Expected seamless price continuity when toggling srtrMode at t0: off=${pAtT0Off}, on=${pAtT0On}`
+  );
+
+  const candlesA = buildDeterministicOtcCandles({
+    symbol: 'GBPUSD_OTC',
+    timeframe: '1m',
+    count: 40,
+    nowMs: t0 + 900_000,
+    control: ctrlOn,
+  });
+  const candlesB = buildDeterministicOtcCandles({
+    symbol: 'GBPUSD_OTC',
+    timeframe: '1m',
+    count: 40,
+    nowMs: t0 + 900_000,
+    control: ctrlOn,
+  });
+  assert.deepEqual(candlesA, candlesB);
+});
+
 
 

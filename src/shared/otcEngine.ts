@@ -549,6 +549,13 @@ export class SmoothOTCEngine {
         const dir = wave >= 0 ? 1 : -1;
         step = dir * tickSize * 0.12 * (0.5 + smoothCfg.speedScale * 0.8);
       }
+
+      if (control.srtrMode) {
+        const srtrNow = inspectSrtrStructureAtMs(symbol, nowMs);
+        const srtrPrev = inspectSrtrStructureAtMs(symbol, nowMs - 500);
+        const srtrImpulse = srtrNow.offset - srtrPrev.offset;
+        step = srtrImpulse * (0.85 + smoothCfg.speedScale * 0.35) + step * 0.32;
+      }
       return step;
     };
 
@@ -893,7 +900,137 @@ function computeForwardControlDelta(
   return offset;
 }
 
-function getBase15sEndpointWithControl(
+const SRTR_CYCLE_SEC = 1080; // 18-minute S/R & Trendline structure cycle
+const SRTR_BREAK_U = 0.72;
+
+export type SrtrStructureKind = 'HORIZ_SR' | 'ASC_TR' | 'DESC_TR';
+
+export interface SrtrCycleSnapshot {
+  cycleIndex: number;
+  kind: SrtrStructureKind;
+  touchCount: 3 | 4;
+  breakoutDir: 1 | -1;
+  cycleProgress: number;
+  inBreakoutPhase: boolean;
+  offset: number;
+  supportLevel: number;
+  resistanceLevel: number;
+}
+
+function getSrtrCycleBoundaryOffset(symbol: AssetSymbol, cycleIdx: number): number {
+  const asset = ASSET_MAP[symbol];
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const tickSize = Math.pow(10, -asset.decimals);
+  const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+  return (hashUnit(symSeed, 1109, cycleIdx) * 2 - 1) * unitVol * 5.5;
+}
+
+function cosineEase(a: number, b: number, t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  const mu = (1 - Math.cos(clamped * Math.PI)) * 0.5;
+  return a + (b - a) * mu;
+}
+
+export function inspectSrtrStructureAtMs(
+  symbol: AssetSymbol,
+  evalMs: number
+): SrtrCycleSnapshot {
+  const asset = ASSET_MAP[symbol];
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const tickSize = Math.pow(10, -asset.decimals);
+  const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+
+  const evalSec = evalMs / 1000;
+  const cycleIndex = Math.floor(evalSec / SRTR_CYCLE_SEC);
+  const u = Math.max(0, Math.min(0.999999, (evalSec - cycleIndex * SRTR_CYCLE_SEC) / SRTR_CYCLE_SEC));
+
+  const amp = unitVol * (5.2 + hashUnit(symSeed, 1104, cycleIndex) * 2.4);
+  const kindHash = hashUnit(symSeed, 1101, cycleIndex);
+  const kind: SrtrStructureKind =
+    kindHash < 0.36 ? 'HORIZ_SR' : kindHash < 0.68 ? 'ASC_TR' : 'DESC_TR';
+  const touchCount: 3 | 4 = hashUnit(symSeed, 1102, cycleIndex) < 0.5 ? 3 : 4;
+
+  const startOff = getSrtrCycleBoundaryOffset(symbol, cycleIndex);
+  const endOff = getSrtrCycleBoundaryOffset(symbol, cycleIndex + 1);
+  const boundaryDelta = endOff - startOff;
+  const breakoutDir: 1 | -1 =
+    Math.abs(boundaryDelta) > unitVol * 0.75
+      ? boundaryDelta >= 0
+        ? 1
+        : -1
+      : hashUnit(symSeed, 1103, cycleIndex) < 0.5
+        ? 1
+        : -1;
+
+  const evalBounds = (uNorm: number): { sup: number; res: number } => {
+    if (kind === 'ASC_TR') {
+      return {
+        sup: startOff - amp * (0.95 - 0.85 * uNorm),
+        res: startOff + amp * (0.95 + 0.15 * uNorm),
+      };
+    }
+    if (kind === 'DESC_TR') {
+      return {
+        sup: startOff - amp * (0.95 + 0.15 * uNorm),
+        res: startOff + amp * (0.95 - 0.85 * uNorm),
+      };
+    }
+    return {
+      sup: startOff - amp,
+      res: startOff + amp,
+    };
+  };
+
+  if (u < SRTR_BREAK_U) {
+    const uNorm = u / SRTR_BREAK_U;
+    const { sup, res } = evalBounds(uNorm);
+    const phase = uNorm * touchCount * 2 * Math.PI;
+    const wave = breakoutDir * (0.88 * Math.sin(phase) - 0.12 * Math.sin(3 * phase));
+    const normY = 0.5 + 0.5 * wave;
+    const offset = sup + (res - sup) * normY;
+    return {
+      cycleIndex,
+      kind,
+      touchCount,
+      breakoutDir,
+      cycleProgress: u,
+      inBreakoutPhase: false,
+      offset,
+      supportLevel: sup,
+      resistanceLevel: res,
+    };
+  }
+
+  const endBounds = evalBounds(1);
+  const midEnd = 0.5 * (endBounds.sup + endBounds.res);
+  const breakLevel = breakoutDir > 0 ? endBounds.res : endBounds.sup;
+  const extLevel = breakLevel + breakoutDir * amp * 1.1;
+  const retestLevel = breakLevel + breakoutDir * amp * 0.16;
+
+  const v = (u - SRTR_BREAK_U) / (1 - SRTR_BREAK_U);
+  let offset: number;
+  if (v < 0.38) {
+    offset = cosineEase(midEnd, extLevel, v / 0.38);
+  } else if (v < 0.72) {
+    offset = cosineEase(extLevel, retestLevel, (v - 0.38) / 0.34);
+  } else {
+    offset = cosineEase(retestLevel, endOff, (v - 0.72) / 0.28);
+  }
+
+  return {
+    cycleIndex,
+    kind,
+    touchCount,
+    breakoutDir,
+    cycleProgress: u,
+    inBreakoutPhase: true,
+    offset,
+    supportLevel: endBounds.sup,
+    resistanceLevel: endBounds.res,
+  };
+}
+
+function getRawAdjusted15sEndpoint(
   symbol: AssetSymbol,
   bar15sIdx: number,
   control: OtcMarketControl
@@ -924,6 +1061,56 @@ function getBase15sEndpointWithControl(
     adjusted += computeForwardControlDelta(symbol, barMs, control);
   }
   return adjusted;
+}
+
+function getInterpolatedRawAtMs(
+  symbol: AssetSymbol,
+  ms: number,
+  control: OtcMarketControl
+): number {
+  const barIdx = Math.floor(ms / (SEC_15S * 1000));
+  const startMs = barIdx * SEC_15S * 1000;
+  const frac = Math.max(0, Math.min(1, (ms - startMs) / (SEC_15S * 1000)));
+  const p0 = getRawAdjusted15sEndpoint(symbol, barIdx, control);
+  const p1 = getRawAdjusted15sEndpoint(symbol, barIdx + 1, control);
+  return p0 + (p1 - p0) * frac;
+}
+
+function getBase15sEndpointWithControl(
+  symbol: AssetSymbol,
+  bar15sIdx: number,
+  control: OtcMarketControl
+): number {
+  const rawAdjusted = getRawAdjusted15sEndpoint(symbol, bar15sIdx, control);
+  if (control.srtrMode !== true) {
+    return rawAdjusted;
+  }
+
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  const barMs = bar15sIdx * SEC_15S * 1000;
+
+  if (t0 > 0) {
+    if (barMs < t0) {
+      return rawAdjusted;
+    }
+    const anchorAtT0 = getInterpolatedRawAtMs(symbol, t0, control);
+    const dtMs = Math.max(0, barMs - t0);
+    const ramp = Math.min(1, dtMs / 8000);
+    const macroWeight = 1 - 0.72 * ramp;
+    const dampedRaw = anchorAtT0 + (rawAdjusted - anchorAtT0) * macroWeight;
+    const srtrDelta =
+      (inspectSrtrStructureAtMs(symbol, barMs).offset -
+        inspectSrtrStructureAtMs(symbol, t0).offset) *
+      ramp;
+    return dampedRaw + srtrDelta;
+  }
+
+  const basePrice = ASSET_MAP[symbol].basePrice;
+  const dampedRaw = basePrice + (rawAdjusted - basePrice) * 0.35;
+  return dampedRaw + inspectSrtrStructureAtMs(symbol, barMs).offset;
 }
 
 function getIntrabarSubPoints15s(

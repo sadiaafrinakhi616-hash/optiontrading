@@ -1932,6 +1932,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       marketPattern?: OtcMarketPattern;
       smoothnessMode?: OtcSmoothnessMode;
       candleSizeMode?: OtcCandleSizeMode;
+      srtrMode?: boolean;
     },
     msg: string
   ) => {
@@ -1986,6 +1987,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       controlMode?: OtcControlMode;
       smoothnessMode?: OtcSmoothnessMode;
       candleSizeMode?: OtcCandleSizeMode;
+      srtrMode?: boolean;
     },
     msg: string
   ) => {
@@ -4528,6 +4530,86 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Global SR/TR Mode Toggle Bar */}
+                {(() => {
+                  const srtrStates = OTC_SYMBOLS.map((sym) =>
+                    Boolean((otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).srtrMode)
+                  );
+                  const allSrtrOn = srtrStates.every(Boolean);
+                  const someSrtrOn = srtrStates.some(Boolean);
+                  return (
+                    <div
+                      className={`border rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+                        allSrtrOn
+                          ? 'bg-[#00c853]/10 border-[#00c853]/45'
+                          : someSrtrOn
+                            ? 'bg-amber-500/10 border-amber-400/40'
+                            : 'bg-[#0b0e11] border-white/[0.08]'
+                      }`}
+                    >
+                      <div className="space-y-0.5 max-w-2xl">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-white">
+                            All Markets SR/TR Mode (Support/Resistance &amp; Trendline)
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                              allSrtrOn
+                                ? 'bg-[#00c853]/20 text-[#00c853]'
+                                : someSrtrOn
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-white/[0.07] text-slate-400'
+                            }`}
+                          >
+                            {allSrtrOn ? 'ON' : someSrtrOn ? 'CUSTOM' : 'OFF'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          When ON, all OTC markets follow horizontal Support/Resistance levels and Trendlines, bouncing on 3–4 touches before breaking out cleanly.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={otcBusySymbol !== null}
+                          data-testid="otc-all-srtr-ON"
+                          onClick={() =>
+                            void handlePatchAllOtcControls(
+                              { srtrMode: true },
+                              'SR/TR Mode enabled for all OTC markets (S/R + Trendline 3–4 touch breakouts).'
+                            )
+                          }
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                            allSrtrOn
+                              ? 'bg-[#00c853] border-[#00c853] text-[#04140a]'
+                              : 'bg-[#151a21] border-white/[0.1] text-slate-200 hover:border-[#00c853]/60'
+                          }`}
+                        >
+                          SR/TR ON
+                        </button>
+                        <button
+                          type="button"
+                          disabled={otcBusySymbol !== null}
+                          data-testid="otc-all-srtr-OFF"
+                          onClick={() =>
+                            void handlePatchAllOtcControls(
+                              { srtrMode: false },
+                              'SR/TR Mode disabled for all OTC markets.'
+                            )
+                          }
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                            !someSrtrOn
+                              ? 'bg-white/[0.12] border-white/25 text-white'
+                              : 'bg-[#151a21] border-white/[0.1] text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          SR/TR OFF
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -4837,34 +4919,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      {/* Bias Strength */}
-                      <div className="flex items-center justify-between gap-3 pt-1">
-                        <span className="text-[11px] font-medium text-slate-400">
-                          Steering Strength:
-                        </span>
-                        <div className="flex items-center gap-1">
-                          {[1, 2, 3, 4, 5].map((lvl) => (
-                            <button
-                              key={lvl}
-                              type="button"
-                              disabled={busy}
-                              data-testid={`otc-strength-${sym}-${lvl}`}
-                              onClick={() =>
-                                void handlePatchOtcControl(
-                                  sym,
-                                  { biasStrength: lvl },
-                                  `${asset.pair} steering strength set to Level ${lvl}.`
-                                )
-                              }
-                              className={`w-7 h-7 rounded-md text-xs font-mono font-bold border cursor-pointer ${
-                                ctrl.biasStrength === lvl
-                                  ? 'bg-[#00c853] border-[#00c853] text-[#04140a]'
-                                  : 'bg-[#0b0e11] border-white/[0.09] text-slate-300 hover:text-white'
-                              }`}
-                            >
-                              {lvl}
-                            </button>
-                          ))}
+                      {/* Bias Strength & SR/TR Mode */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-[11px] font-medium text-slate-400">
+                            Steering Strength:
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {[1, 2, 3, 4, 5].map((lvl) => (
+                              <button
+                                key={lvl}
+                                type="button"
+                                disabled={busy}
+                                data-testid={`otc-strength-${sym}-${lvl}`}
+                                onClick={() =>
+                                  void handlePatchOtcControl(
+                                    sym,
+                                    { biasStrength: lvl },
+                                    `${asset.pair} steering strength set to Level ${lvl}.`
+                                  )
+                                }
+                                className={`w-7 h-7 rounded-md text-xs font-mono font-bold border cursor-pointer ${
+                                  ctrl.biasStrength === lvl
+                                    ? 'bg-[#00c853] border-[#00c853] text-[#04140a]'
+                                    : 'bg-[#0b0e11] border-white/[0.09] text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                {lvl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-medium text-slate-400">
+                            SR/TR Mode:
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            data-testid={`otc-srtr-${sym}`}
+                            onClick={() =>
+                              void handlePatchOtcControl(
+                                sym,
+                                { srtrMode: !Boolean(ctrl.srtrMode) },
+                                `${asset.pair} SR/TR Mode ${!Boolean(ctrl.srtrMode) ? 'enabled (S/R + Trendline 3–4 touch breakouts)' : 'disabled'}.`
+                              )
+                            }
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                              ctrl.srtrMode
+                                ? 'bg-[#00c853]/20 border-[#00c853] text-[#00c853]'
+                                : 'bg-[#0b0e11] border-white/[0.1] text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {ctrl.srtrMode ? 'SR/TR: ON' : 'SR/TR: OFF'}
+                          </button>
                         </div>
                       </div>
                     </div>
