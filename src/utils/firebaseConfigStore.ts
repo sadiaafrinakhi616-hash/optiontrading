@@ -21,7 +21,14 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  isFirestoreQuotaPaused,
+  OperationType,
+} from '../firebase';
 import { syncAuthoritativeBalanceToQuotexUser } from './quotexFirestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -1293,7 +1300,7 @@ export async function saveUserAccountToCloud(
   input: UserAccountCloudInput
 ): Promise<CloudRestoredUserAccount | null> {
   const currentUser = auth.currentUser;
-  if (!currentUser || currentUser.uid !== input.uid || !currentUser.emailVerified) {
+  if (!currentUser || currentUser.uid !== input.uid || !currentUser.emailVerified || isFirestoreQuotaPaused()) {
     return null;
   }
   const initialPayload = sanitizeUserAccountForCloud(input, currentUser.uid);
@@ -1382,12 +1389,19 @@ export async function saveUserAccountToCloud(
 }
 
 const syncedClosedTradeCache = new Map<string, Set<string>>();
+const syncedDepositsCache = new Map<string, Map<string, Record<string, unknown>>>();
+const syncedWithdrawalsCache = new Map<string, Map<string, Record<string, unknown>>>();
+const syncedTransactionsCache = new Map<string, Map<string, Record<string, unknown>>>();
+const parentAccountVerifiedCache = new Set<string>();
 
 async function hasParentUserAccountDoc(uid: string): Promise<boolean> {
+  if (parentAccountVerifiedCache.has(uid)) return true;
   try {
     const snap = await getDoc(doc(db, 'userAccounts', uid));
     const data = snap.data();
-    return snap.exists() && data?.isUserAccount === true && data?.uid === uid;
+    const valid = snap.exists() && data?.isUserAccount === true && data?.uid === uid;
+    if (valid) parentAccountVerifiedCache.add(uid);
+    return valid;
   } catch {
     return false;
   }
@@ -1423,31 +1437,43 @@ export async function loadUserSubcollectionsFromCloud(
   const basePath = `userAccounts/${targetUid}`;
   try {
     const [depSnap, wdSnap, txSnap, tradeSnap] = await Promise.all([
-      getDocs(query(collection(db, basePath, 'deposits'), orderBy('requestCreatedAt', 'desc'), limit(250))),
-      getDocs(query(collection(db, basePath, 'withdrawals'), orderBy('requestCreatedAt', 'desc'), limit(250))),
-      getDocs(query(collection(db, basePath, 'transactions'), orderBy('txCreatedAt', 'desc'), limit(300))),
-      getDocs(query(collection(db, basePath, 'closedTrades'), orderBy('settledAt', 'desc'), limit(400))),
+      getDocs(query(collection(db, basePath, 'deposits'), orderBy('requestCreatedAt', 'desc'), limit(50))),
+      getDocs(query(collection(db, basePath, 'withdrawals'), orderBy('requestCreatedAt', 'desc'), limit(50))),
+      getDocs(query(collection(db, basePath, 'transactions'), orderBy('txCreatedAt', 'desc'), limit(60))),
+      getDocs(query(collection(db, basePath, 'closedTrades'), orderBy('settledAt', 'desc'), limit(80))),
     ]);
 
     const deposits: CryptoDepositRequest[] = [];
+    const depMap = syncedDepositsCache.get(targetUid) ?? new Map<string, Record<string, unknown>>();
     for (const d of depSnap.docs) {
-      const item = cloudUserDepositDocToItem(d.data() as Record<string, unknown>, fallbackUser);
+      const raw = d.data() as Record<string, unknown>;
+      depMap.set(d.id, raw);
+      const item = cloudUserDepositDocToItem(raw, fallbackUser);
       if (item) deposits.push(item);
     }
+    syncedDepositsCache.set(targetUid, depMap);
     deposits.sort((a, b) => b.createdAt - a.createdAt);
 
     const withdrawals: CryptoWithdrawalRequest[] = [];
+    const wdMap = syncedWithdrawalsCache.get(targetUid) ?? new Map<string, Record<string, unknown>>();
     for (const d of wdSnap.docs) {
-      const item = cloudUserWithdrawalDocToItem(d.data() as Record<string, unknown>, fallbackUser);
+      const raw = d.data() as Record<string, unknown>;
+      wdMap.set(d.id, raw);
+      const item = cloudUserWithdrawalDocToItem(raw, fallbackUser);
       if (item) withdrawals.push(item);
     }
+    syncedWithdrawalsCache.set(targetUid, wdMap);
     withdrawals.sort((a, b) => b.createdAt - a.createdAt);
 
     const transactions: WalletTransaction[] = [];
+    const txMap = syncedTransactionsCache.get(targetUid) ?? new Map<string, Record<string, unknown>>();
     for (const d of txSnap.docs) {
-      const item = cloudUserTransactionDocToItem(d.data() as Record<string, unknown>);
+      const raw = d.data() as Record<string, unknown>;
+      txMap.set(d.id, raw);
+      const item = cloudUserTransactionDocToItem(raw);
       if (item) transactions.push(item);
     }
+    syncedTransactionsCache.set(targetUid, txMap);
     transactions.sort((a, b) => b.timestamp - a.timestamp);
 
     const demoClosedTrades: ClosedTrade[] = [];
@@ -1484,22 +1510,32 @@ export async function syncUserDepositsBatchToCloud(
   deposits: readonly CryptoDepositRequest[]
 ): Promise<{ syncedCount: number }> {
   const currentUser = auth.currentUser;
-  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || deposits.length === 0) {
+  if (
+    !currentUser ||
+    !currentUser.emailVerified ||
+    currentUser.uid !== uid ||
+    deposits.length === 0 ||
+    isFirestoreQuotaPaused()
+  ) {
     return { syncedCount: 0 };
   }
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
 
   const colPath = `userAccounts/${uid}/deposits`;
-  const existing = new Map<string, Record<string, unknown>>();
-  try {
-    const snap = await getDocs(
-      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(250))
-    );
-    for (const d of snap.docs) {
-      existing.set(d.id, d.data() as Record<string, unknown>);
+  let existing = syncedDepositsCache.get(uid);
+  if (!existing) {
+    existing = new Map<string, Record<string, unknown>>();
+    try {
+      const snap = await getDocs(
+        query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(50))
+      );
+      for (const d of snap.docs) {
+        existing.set(d.id, d.data() as Record<string, unknown>);
+      }
+      syncedDepositsCache.set(uid, existing);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colPath);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
   }
 
   const isAdminActor = isOwnerAdminEmail(currentUser.email);
@@ -1508,8 +1544,9 @@ export async function syncUserDepositsBatchToCloud(
   let createCount = 0;
   const seenCreateIds = new Set<string>();
   const pendingCreates: NonNullable<ReturnType<typeof sanitizeUserDepositForCloud>>[] = [];
+  const pendingUpdateState = new Map<string, Record<string, unknown>>();
 
-  for (const dep of deposits.slice(0, 200)) {
+  for (const dep of deposits.slice(0, 60)) {
     const payload = sanitizeUserDepositForCloud(dep, uid, currentUser.uid);
     if (!payload) continue;
     const prev = existing.get(payload.id);
@@ -1530,6 +1567,7 @@ export async function syncUserDepositsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
+      pendingUpdateState.set(payload.id, { ...prev, txHash: payload.txHash });
       updateCount += 1;
     } else if (isAdminActor && prev.status !== payload.status) {
       batch.update(ref, {
@@ -1539,11 +1577,13 @@ export async function syncUserDepositsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
+      pendingUpdateState.set(payload.id, { ...prev, status: payload.status });
       updateCount += 1;
     }
   }
 
-  for (const payload of pendingCreates.slice(0, 40)) {
+  for (const payload of pendingCreates.slice(0, 20)) {
+    if (isFirestoreQuotaPaused()) break;
     const docPath = `${colPath}/${payload.id}`;
     const ref = doc(db, colPath, payload.id);
     try {
@@ -1557,15 +1597,19 @@ export async function syncUserDepositsBatchToCloud(
         });
         return true;
       });
+      existing.set(payload.id, payload as unknown as Record<string, unknown>);
       if (created) createCount += 1;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, docPath);
     }
   }
 
-  if (updateCount > 0) {
+  if (updateCount > 0 && !isFirestoreQuotaPaused()) {
     try {
       await batch.commit();
+      for (const [id, nextState] of pendingUpdateState) {
+        existing.set(id, nextState);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, colPath);
     }
@@ -1578,22 +1622,32 @@ export async function syncUserWithdrawalsBatchToCloud(
   withdrawals: readonly CryptoWithdrawalRequest[]
 ): Promise<{ syncedCount: number }> {
   const currentUser = auth.currentUser;
-  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || withdrawals.length === 0) {
+  if (
+    !currentUser ||
+    !currentUser.emailVerified ||
+    currentUser.uid !== uid ||
+    withdrawals.length === 0 ||
+    isFirestoreQuotaPaused()
+  ) {
     return { syncedCount: 0 };
   }
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
 
   const colPath = `userAccounts/${uid}/withdrawals`;
-  const existing = new Map<string, Record<string, unknown>>();
-  try {
-    const snap = await getDocs(
-      query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(250))
-    );
-    for (const d of snap.docs) {
-      existing.set(d.id, d.data() as Record<string, unknown>);
+  let existing = syncedWithdrawalsCache.get(uid);
+  if (!existing) {
+    existing = new Map<string, Record<string, unknown>>();
+    try {
+      const snap = await getDocs(
+        query(collection(db, colPath), orderBy('requestCreatedAt', 'desc'), limit(50))
+      );
+      for (const d of snap.docs) {
+        existing.set(d.id, d.data() as Record<string, unknown>);
+      }
+      syncedWithdrawalsCache.set(uid, existing);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colPath);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
   }
 
   const isAdminActor = isOwnerAdminEmail(currentUser.email);
@@ -1602,8 +1656,9 @@ export async function syncUserWithdrawalsBatchToCloud(
   let createCount = 0;
   const seenCreateIds = new Set<string>();
   const pendingCreates: NonNullable<ReturnType<typeof sanitizeUserWithdrawalForCloud>>[] = [];
+  const pendingUpdateState = new Map<string, Record<string, unknown>>();
 
-  for (const wd of withdrawals.slice(0, 200)) {
+  for (const wd of withdrawals.slice(0, 60)) {
     const payload = sanitizeUserWithdrawalForCloud(wd, uid, currentUser.uid);
     if (!payload) continue;
     const prev = existing.get(payload.id);
@@ -1621,11 +1676,13 @@ export async function syncUserWithdrawalsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
+      pendingUpdateState.set(payload.id, { ...prev, status: payload.status });
       updateCount += 1;
     }
   }
 
-  for (const payload of pendingCreates.slice(0, 40)) {
+  for (const payload of pendingCreates.slice(0, 20)) {
+    if (isFirestoreQuotaPaused()) break;
     const docPath = `${colPath}/${payload.id}`;
     const ref = doc(db, colPath, payload.id);
     try {
@@ -1639,15 +1696,19 @@ export async function syncUserWithdrawalsBatchToCloud(
         });
         return true;
       });
+      existing.set(payload.id, payload as unknown as Record<string, unknown>);
       if (created) createCount += 1;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, docPath);
     }
   }
 
-  if (updateCount > 0) {
+  if (updateCount > 0 && !isFirestoreQuotaPaused()) {
     try {
       await batch.commit();
+      for (const [id, nextState] of pendingUpdateState) {
+        existing.set(id, nextState);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, colPath);
     }
@@ -1660,27 +1721,37 @@ export async function syncUserTransactionsBatchToCloud(
   transactions: readonly WalletTransaction[]
 ): Promise<{ syncedCount: number }> {
   const currentUser = auth.currentUser;
-  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || transactions.length === 0) {
+  if (
+    !currentUser ||
+    !currentUser.emailVerified ||
+    currentUser.uid !== uid ||
+    transactions.length === 0 ||
+    isFirestoreQuotaPaused()
+  ) {
     return { syncedCount: 0 };
   }
   const financialPayloads = transactions
     .map((tx) => sanitizeUserTransactionForCloud(tx, uid, currentUser.uid))
     .filter((p): p is NonNullable<typeof p> => Boolean(p))
-    .slice(0, 120);
+    .slice(0, 60);
   if (financialPayloads.length === 0) return { syncedCount: 0 };
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
 
   const colPath = `userAccounts/${uid}/transactions`;
-  const existing = new Map<string, Record<string, unknown>>();
-  try {
-    const snap = await getDocs(
-      query(collection(db, colPath), orderBy('txCreatedAt', 'desc'), limit(300))
-    );
-    for (const d of snap.docs) {
-      existing.set(d.id, d.data() as Record<string, unknown>);
+  let existing = syncedTransactionsCache.get(uid);
+  if (!existing) {
+    existing = new Map<string, Record<string, unknown>>();
+    try {
+      const snap = await getDocs(
+        query(collection(db, colPath), orderBy('txCreatedAt', 'desc'), limit(60))
+      );
+      for (const d of snap.docs) {
+        existing.set(d.id, d.data() as Record<string, unknown>);
+      }
+      syncedTransactionsCache.set(uid, existing);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colPath);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
   }
 
   const isAdminActor = isOwnerAdminEmail(currentUser.email);
@@ -1689,6 +1760,7 @@ export async function syncUserTransactionsBatchToCloud(
   let createCount = 0;
   const seenCreateIds = new Set<string>();
   const pendingCreates: NonNullable<ReturnType<typeof sanitizeUserTransactionForCloud>>[] = [];
+  const pendingUpdateState = new Map<string, Record<string, unknown>>();
 
   for (const payload of financialPayloads) {
     const prev = existing.get(payload.id);
@@ -1710,11 +1782,13 @@ export async function syncUserTransactionsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
+      pendingUpdateState.set(payload.id, { ...prev, status: payload.status, note: payload.note });
       updateCount += 1;
     }
   }
 
-  for (const payload of pendingCreates.slice(0, 40)) {
+  for (const payload of pendingCreates.slice(0, 20)) {
+    if (isFirestoreQuotaPaused()) break;
     const docPath = `${colPath}/${payload.id}`;
     const ref = doc(db, colPath, payload.id);
     try {
@@ -1728,15 +1802,19 @@ export async function syncUserTransactionsBatchToCloud(
         });
         return true;
       });
+      existing.set(payload.id, payload as unknown as Record<string, unknown>);
       if (created) createCount += 1;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, docPath);
     }
   }
 
-  if (updateCount > 0) {
+  if (updateCount > 0 && !isFirestoreQuotaPaused()) {
     try {
       await batch.commit();
+      for (const [id, nextState] of pendingUpdateState) {
+        existing.set(id, nextState);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, colPath);
     }
@@ -1750,68 +1828,74 @@ export async function syncUserClosedTradesBatchToCloud(
   accountType: AccountMode
 ): Promise<{ syncedCount: number }> {
   const currentUser = auth.currentUser;
-  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== uid || closedTrades.length === 0) {
+  if (
+    accountType !== 'LIVE' ||
+    !currentUser ||
+    !currentUser.emailVerified ||
+    currentUser.uid !== uid ||
+    closedTrades.length === 0 ||
+    isFirestoreQuotaPaused()
+  ) {
     return { syncedCount: 0 };
   }
-  const known = syncedClosedTradeCache.get(uid) ?? new Set<string>();
-  const newestFirst = [...closedTrades].sort((a, b) => b.settledAt - a.settledAt).slice(0, 400);
-  const unseen = newestFirst.filter((t) => t.id && !known.has(t.id));
-  if (unseen.length === 0) return { syncedCount: 0 };
+  let known = syncedClosedTradeCache.get(uid);
+  const newestFirst = [...closedTrades].sort((a, b) => b.settledAt - a.settledAt).slice(0, 80);
+  const preFiltered = known ? newestFirst.filter((t) => t.id && !known!.has(t.id)) : newestFirst;
+  if (preFiltered.length === 0) return { syncedCount: 0 };
   if (!(await hasParentUserAccountDoc(uid))) return { syncedCount: 0 };
 
   const colPath = `userAccounts/${uid}/closedTrades`;
-  try {
-    const snap = await getDocs(
-      query(collection(db, colPath), orderBy('settledAt', 'desc'), limit(400))
-    );
-    for (const d of snap.docs) {
-      known.add(d.id);
+  if (!known) {
+    known = new Set<string>();
+    try {
+      const snap = await getDocs(
+        query(collection(db, colPath), orderBy('settledAt', 'desc'), limit(80))
+      );
+      for (const d of snap.docs) {
+        known.add(d.id);
+      }
+      syncedClosedTradeCache.set(uid, known);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colPath);
     }
-    syncedClosedTradeCache.set(uid, known);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
   }
 
   const seenTradeIds = new Set<string>();
   const payloadsToCreate: NonNullable<ReturnType<typeof sanitizeUserClosedTradeForCloud>>[] = [];
-  for (const tr of unseen) {
+  for (const tr of preFiltered) {
     if (known.has(tr.id)) continue;
     const payload = sanitizeUserClosedTradeForCloud(tr, accountType, uid, currentUser.uid);
     if (!payload || seenTradeIds.has(payload.id)) continue;
     seenTradeIds.add(payload.id);
     payloadsToCreate.push(payload);
   }
+  if (payloadsToCreate.length === 0) return { syncedCount: 0 };
 
   let syncedCount = 0;
-  for (let i = 0; i < payloadsToCreate.length; i += 10) {
-    const chunk = payloadsToCreate.slice(i, i + 10);
-    const results = await Promise.all(
-      chunk.map(async (payload) => {
-        const docPath = `${colPath}/${payload.id}`;
-        const ref = doc(db, colPath, payload.id);
-        try {
-          const created = await runTransaction(db, async (tx) => {
-            const snap = await tx.get(ref);
-            if (snap.exists()) {
-              return false;
-            }
-            tx.set(ref, {
-              ...payload,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            return true;
-          });
-          known.add(payload.id);
-          syncedClosedTradeCache.set(uid, known);
-          return created ? 1 : 0;
-        } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, docPath);
+  for (const payload of payloadsToCreate.slice(0, 15)) {
+    if (isFirestoreQuotaPaused()) break;
+    const docPath = `${colPath}/${payload.id}`;
+    const ref = doc(db, colPath, payload.id);
+    try {
+      const created = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) {
+          return false;
         }
-      })
-    );
-    for (const r of results) {
-      syncedCount += r;
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      });
+      known.add(payload.id);
+      syncedClosedTradeCache.set(uid, known);
+      if (created) {
+        syncedCount += 1;
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, docPath);
     }
   }
   return { syncedCount };
@@ -1825,7 +1909,12 @@ export async function syncUserLiveLeaderboardDailyToCloud(params: {
   nowMs?: number;
 }): Promise<CloudRestoredLeaderboardDailyEntry | null> {
   const currentUser = auth.currentUser;
-  if (!currentUser || !currentUser.emailVerified || currentUser.uid !== params.uid) {
+  if (
+    !currentUser ||
+    !currentUser.emailVerified ||
+    currentUser.uid !== params.uid ||
+    isFirestoreQuotaPaused()
+  ) {
     return null;
   }
 

@@ -28,7 +28,7 @@ import { LandingAuthPage } from './components/LandingAuthPage';
 import { Logo } from './components/Logo';
 import { ProfileView } from './components/ProfileView';
 import { AssetSelector, type TickerQuote } from './components/AssetSelector';
-import { auth, googleProvider, testConnection } from './firebase';
+import { auth, googleProvider, isFirestoreQuotaPaused, testConnection } from './firebase';
 import firebaseConfig from '../firebase-applet-config.json';
 import { parseFirebaseGoogleAuthError } from './shared/firebaseAuthHelpers';
 import {
@@ -364,6 +364,7 @@ export default function App() {
   const latestLiveClosedTradesRef = useRef<ClosedTrade[]>([]);
   const [cloudSyncRetryTick, setCloudSyncRetryTick] = useState(0);
   const cloudSyncRetryTimerRef = useRef<number | null>(null);
+  const cloudSyncRetryCountRef = useRef(0);
   const cloudSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingLoginRememberMeRef = useRef<boolean>(true);
   const hasHydratedUserAccountRef = useRef(false);
@@ -1121,7 +1122,8 @@ export default function App() {
     }
   }, [apiFetch, applyAccountState]);
 
-  const refreshLeaderboardState = useCallback(async () => {
+  const refreshLeaderboardState = useCallback(async (options: { allowCloudFallback?: boolean } = {}) => {
+    const allowCloudFallback = options.allowCloudFallback !== false;
     const localAdjustedNowMs = Date.now() + clockOffsetMs;
     const localDayKey = getUtcDayKey(localAdjustedNowMs);
     const liveTradesSnapshot =
@@ -1167,6 +1169,10 @@ export default function App() {
       }
     } catch {
       // Fall back to direct Cloud Firestore daily leaderboard query below
+    }
+
+    if (!allowCloudFallback || isFirestoreQuotaPaused()) {
+      return;
     }
 
     try {
@@ -1388,10 +1394,10 @@ export default function App() {
 
   useEffect(() => {
     if (!leaderboardOpen || activeTab !== 'trade') return;
-    void refreshLeaderboardState();
+    void refreshLeaderboardState({ allowCloudFallback: true });
     const timer = window.setInterval(() => {
-      void refreshLeaderboardState();
-    }, 8000);
+      void refreshLeaderboardState({ allowCloudFallback: false });
+    }, 15000);
     return () => window.clearInterval(timer);
   }, [activeTab, leaderboardOpen, refreshLeaderboardState]);
 
@@ -1401,6 +1407,7 @@ export default function App() {
     if (!fbUser || !fbUser.emailVerified || !fbUser.email) return;
     if (canonicalizeEmail(fbUser.email) !== canonicalizeEmail(user.email)) return;
     if (quotexHydratedUidRef.current !== fbUser.uid) return;
+    if (isFirestoreQuotaPaused()) return;
     if (quotexUserRef.current && quotexUserRef.current.balance > 0 && account.liveBalance === 0) {
       return;
     }
@@ -1448,10 +1455,13 @@ export default function App() {
       account.accountMode === 'LIVE'
         ? account.transactions.map((t) => `${t.id}:${t.status}`).join('|')
         : '';
-    const closedTradesSig = `${account.accountMode}:${account.closedTrades
-      .slice(0, 400)
-      .map((t) => t.id)
-      .join('|')}`;
+    const closedTradesSig =
+      account.accountMode === 'LIVE'
+        ? `LIVE:${account.closedTrades
+            .slice(0, 80)
+            .map((t) => t.id)
+            .join('|')}`
+        : '';
     const todayLiveClosed =
       account.accountMode === 'LIVE'
         ? account.closedTrades.filter(
@@ -1475,7 +1485,9 @@ export default function App() {
       account.transactions.length > 0 &&
       liveTxSig !== lastCloudSyncSigsRef.current.liveTransactions;
     const shouldSyncClosed =
-      account.closedTrades.length > 0 && closedTradesSig !== lastCloudSyncSigsRef.current.closedTrades;
+      account.accountMode === 'LIVE' &&
+      account.closedTrades.length > 0 &&
+      closedTradesSig !== lastCloudSyncSigsRef.current.closedTrades;
     const shouldSyncLeaderboard =
       todayLiveClosed.length > 0 && leaderboardSig !== lastCloudSyncSigsRef.current.leaderboard;
 
@@ -1496,9 +1508,10 @@ export default function App() {
       account.accountMode === 'DEMO' ? encodePendingTradesJson(account.activeTrades) : undefined;
 
     const runSync = async () => {
+      if (isFirestoreQuotaPaused()) return;
       let hadFailure = false;
 
-      if (needsParentSync) {
+      if (needsParentSync && !isFirestoreQuotaPaused()) {
         try {
           const savedParent = await saveUserAccountToCloud({
             uid: fbUser.uid,
@@ -1524,7 +1537,7 @@ export default function App() {
         }
       }
 
-      if (shouldSyncDeposits) {
+      if (shouldSyncDeposits && !isFirestoreQuotaPaused()) {
         try {
           await syncUserDepositsBatchToCloud(fbUser.uid, recentDeposits);
           lastCloudSyncSigsRef.current.deposits = depositsSig;
@@ -1532,7 +1545,7 @@ export default function App() {
           hadFailure = true;
         }
       }
-      if (shouldSyncWithdrawals) {
+      if (shouldSyncWithdrawals && !isFirestoreQuotaPaused()) {
         try {
           await syncUserWithdrawalsBatchToCloud(fbUser.uid, recentWithdrawals);
           lastCloudSyncSigsRef.current.withdrawals = withdrawalsSig;
@@ -1540,7 +1553,7 @@ export default function App() {
           hadFailure = true;
         }
       }
-      if (shouldSyncLiveTx) {
+      if (shouldSyncLiveTx && !isFirestoreQuotaPaused()) {
         try {
           await syncUserTransactionsBatchToCloud(fbUser.uid, account.transactions);
           lastCloudSyncSigsRef.current.liveTransactions = liveTxSig;
@@ -1548,7 +1561,7 @@ export default function App() {
           hadFailure = true;
         }
       }
-      if (shouldSyncClosed) {
+      if (shouldSyncClosed && !isFirestoreQuotaPaused()) {
         try {
           await syncUserClosedTradesBatchToCloud(
             fbUser.uid,
@@ -1560,7 +1573,7 @@ export default function App() {
           hadFailure = true;
         }
       }
-      if (shouldSyncLeaderboard) {
+      if (shouldSyncLeaderboard && !isFirestoreQuotaPaused()) {
         try {
           await syncUserLiveLeaderboardDailyToCloud({
             uid: fbUser.uid,
@@ -1575,20 +1588,35 @@ export default function App() {
         }
       }
 
-      if (hadFailure) {
-        if (cloudSyncRetryTimerRef.current !== null) {
-          window.clearTimeout(cloudSyncRetryTimerRef.current);
-        }
-        cloudSyncRetryTimerRef.current = window.setTimeout(() => {
-          cloudSyncRetryTimerRef.current = null;
-          setCloudSyncRetryTick((tick) => tick + 1);
-        }, 3500);
+      if (!hadFailure) {
+        cloudSyncRetryCountRef.current = 0;
+        return;
       }
+
+      if (isFirestoreQuotaPaused() || cloudSyncRetryCountRef.current >= 3) {
+        return;
+      }
+
+      const attempt = cloudSyncRetryCountRef.current;
+      cloudSyncRetryCountRef.current += 1;
+      const delayMs = 15_000 * Math.pow(2, attempt);
+      if (cloudSyncRetryTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncRetryTimerRef.current);
+      }
+      cloudSyncRetryTimerRef.current = window.setTimeout(() => {
+        cloudSyncRetryTimerRef.current = null;
+        setCloudSyncRetryTick((tick) => tick + 1);
+      }, delayMs);
     };
 
-    cloudSyncQueueRef.current = cloudSyncQueueRef.current
-      .catch(() => undefined)
-      .then(runSync);
+    const debounceTimer = window.setTimeout(() => {
+      cloudSyncQueueRef.current = cloudSyncQueueRef.current
+        .catch(() => undefined)
+        .then(runSync);
+    }, 1500);
+    return () => {
+      window.clearTimeout(debounceTimer);
+    };
   }, [
     account.accountMode,
     account.activeTrades,

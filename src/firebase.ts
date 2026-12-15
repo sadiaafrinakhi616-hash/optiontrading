@@ -35,11 +35,48 @@ export interface FirestoreErrorInfo {
   };
 }
 
+const QUOTA_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes backoff when daily quota is reached
+let firestoreQuotaPausedUntilMs = 0;
+
+export function isFirestoreQuotaExceededError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? `${error.name} ${error.message}`
+      : typeof error === 'string'
+      ? error
+      : JSON.stringify(error ?? '');
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('quota exceeded') ||
+    lower.includes('resource-exhausted') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('free daily')
+  );
+}
+
+export function markFirestoreQuotaPaused(durationMs: number = QUOTA_COOLDOWN_MS): void {
+  const until = Date.now() + Math.max(60_000, durationMs);
+  if (until > firestoreQuotaPausedUntilMs) {
+    firestoreQuotaPausedUntilMs = until;
+  }
+}
+
+export function isFirestoreQuotaPaused(nowMs: number = Date.now()): boolean {
+  return nowMs < firestoreQuotaPausedUntilMs;
+}
+
+export function resetFirestoreQuotaPauseForTests(): void {
+  firestoreQuotaPausedUntilMs = 0;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isFirestoreQuotaExceededError(error)) {
+    markFirestoreQuotaPaused();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -94,6 +131,9 @@ export function testConnection(force = false): Promise<boolean> {
       lastCloudConnectionStatus = true;
       return true;
     } catch (error) {
+      if (isFirestoreQuotaExceededError(error)) {
+        markFirestoreQuotaPaused();
+      }
       if (error instanceof Error && error.message.includes('the client is offline')) {
         console.error('Please check your Firebase configuration.');
       }

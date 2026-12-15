@@ -11,7 +11,7 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, isFirestoreQuotaPaused, OperationType } from '../firebase';
 import {
   computeAtomicQuotexSettlement,
   roundUsd,
@@ -163,7 +163,7 @@ export async function ensureQuotexUserInitialized(params: {
   country?: string;
   seedInitialBalance?: number;
 }): Promise<QuotexUserDoc | null> {
-  if (!isVerifiedMatchingUid(params.uid)) {
+  if (!isVerifiedMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
     return null;
   }
   const docPath = `users/${params.uid}`;
@@ -226,7 +226,7 @@ export async function ensureQuotexUserInitialized(params: {
 export async function settleTradeAtomicallyInFirestore(
   params: Omit<AtomicTradeComputationInput, 'existingUser' | 'existingDailyBalance'>
 ): Promise<AtomicTradeComputationOutput | null> {
-  if (!isVerifiedMatchingUid(params.uid)) {
+  if (!isVerifiedMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
     return null;
   }
   const tradeId = params.tradeId.trim();
@@ -384,7 +384,7 @@ export async function applyWalletDeltaToQuotexUser(params: {
   country?: string;
 }): Promise<number | null> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== params.uid) {
+  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== params.uid || isFirestoreQuotaPaused()) {
     return null;
   }
   const delta = roundUsd(Number(params.deltaUsd) || 0);
@@ -491,7 +491,7 @@ export function subscribeQuotexTradesRealtime(
     return () => {};
   }
   const path = `users/${uid}/trades`;
-  const q = query(collection(db, 'users', uid, 'trades'), orderBy('createdAt', 'desc'), limit(200));
+  const q = query(collection(db, 'users', uid, 'trades'), orderBy('createdAt', 'desc'), limit(80));
   return onSnapshot(
     q,
     (snap) => {
@@ -520,7 +520,7 @@ export function subscribeDailyBalancesRealtime(
   const q = query(
     collection(db, 'users', uid, 'dailyBalances'),
     orderBy('dateKey', 'desc'),
-    limit(90)
+    limit(60)
   );
   return onSnapshot(
     q,
@@ -542,7 +542,7 @@ export function subscribeDailyBalancesRealtime(
 export function subscribeQuotexLeaderboardRealtime(
   onUsers: (users: QuotexUserDoc[]) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'users'), where('isPublicLeaderboard', '==', true), limit(150));
+  const q = query(collection(db, 'users'), where('isPublicLeaderboard', '==', true), limit(50));
   return onSnapshot(
     q,
     (snap) => {
