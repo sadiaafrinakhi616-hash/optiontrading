@@ -447,6 +447,14 @@ BEGIN
     total_turnover = round((coalesce(total_turnover, 0) + v_safe_amount)::numeric, 2),
     wins = coalesce(wins, 0) + CASE WHEN v_result = 'WIN' THEN 1 ELSE 0 END,
     losses = coalesce(losses, 0) + CASE WHEN v_result = 'LOSS' THEN 1 ELSE 0 END,
+    pending_live_trades = coalesce(
+      (
+        SELECT jsonb_agg(elem)
+        FROM jsonb_array_elements(coalesce(pending_live_trades, '[]'::jsonb)) AS elem
+        WHERE elem->>'id' IS DISTINCT FROM p_trade_id
+      ),
+      '[]'::jsonb
+    ),
     is_public_leaderboard = true,
     ledger_updated_at = greatest(ledger_updated_at, v_settled_ms),
     updated_at = now()

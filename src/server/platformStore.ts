@@ -574,6 +574,12 @@ export function getAdminPasscodeHash(): string | null {
   return platformCache.adminPasscodeHash ?? null;
 }
 
+export function isValidScryptPasscodeHash(hash: unknown): hash is string {
+  if (typeof hash !== 'string') return false;
+  const trimmed = hash.trim();
+  return /^[0-9a-f]{16,64}:[0-9a-f]{64,256}$/i.test(trimmed);
+}
+
 export function hydrateCloudAdminPasscodeHash(cloudHash: string | null | undefined): boolean {
   if (typeof cloudHash !== 'string') return false;
   const trimmed = cloudHash.trim();
@@ -582,6 +588,11 @@ export function hydrateCloudAdminPasscodeHash(cloudHash: string | null | undefin
   platformCache.adminPasscodeHash = trimmed;
   savePlatformData();
   return true;
+}
+
+export function hydrateVerifiedScryptAdminPasscodeHash(cloudHash: unknown): boolean {
+  if (!isValidScryptPasscodeHash(cloudHash)) return false;
+  return hydrateCloudAdminPasscodeHash(cloudHash);
 }
 
 export function getAdminPasscodeStatus(): {
@@ -2159,6 +2170,14 @@ export function reconcileMissingApprovedDepositBalances(
 
     recoveredTotal = round2(recoveredTotal);
     if (recoveredTotal <= 0) return false;
+    const hasPoisonedZeroDepositTx = account.live.transactions.some(
+      (tx) => tx.type === 'DEPOSIT' && tx.status === 'COMPLETED' && tx.balanceAfter === 0
+    );
+    // Never resurrect historical deposits if the account already has a ledger timestamp newer than the deposits
+    // (unless recovering a poisoned deposit tx whose balanceAfter was wiped to 0).
+    if (!hasPoisonedZeroDepositTx && latestTs > 0 && (account.ledgerUpdatedAt ?? 0) > latestTs) {
+      return false;
+    }
 
     account.live.balance = recoveredTotal;
     for (const tx of account.live.transactions) {

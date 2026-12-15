@@ -132,6 +132,7 @@ import {
   loadUserAccountsFromSupabase,
   loadWalletRequestsFromSupabase,
   saveAffiliateProgramConfigToSupabase,
+  saveAdminSecurityToSupabase,
   saveBonusCodeToSupabase,
   saveKycRegistryToSupabase,
   saveNotificationToSupabase,
@@ -366,7 +367,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     (result: SupabaseConnectionCheckResult) => {
       setLocalSupabaseStatus(result);
       setSharedSupabaseStatus?.(result);
-      setCloudDbConnected(result.connected);
+      if (result.connected || !result.configured) {
+        setCloudDbConnected(result.connected);
+      }
     },
     [setCloudDbConnected, setSharedSupabaseStatus]
   );
@@ -736,7 +739,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
       if (parsed.ok && parsed.data) {
-        const data = parsed.data;
+        let data = parsed.data;
+        if (!data.configured) {
+          const sbSec = await loadAdminSecurityFromSupabase().catch(() => null);
+          if (sbSec?.passcodeHash) {
+            const syncRes = await adminFetch('/api/admin/cloud-sync/security', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+              body: JSON.stringify({ supabasePasscodeHash: sbSec.passcodeHash }),
+            }).catch(() => null);
+            if (syncRes && syncRes.ok) {
+              const syncJson = (await syncRes.json().catch(() => null)) as {
+                configured?: boolean;
+              } | null;
+              if (syncJson?.configured) {
+                data = { ...data, configured: true };
+              }
+            }
+          }
+        }
+        if (data.cloudDatabase?.connected) {
+          setCloudDbConnected(true);
+        }
         setConfigured(Boolean(data.configured));
         setStatusError(null);
         if (typeof data.idleTimeoutMs === 'number' && data.idleTimeoutMs > 0) {
@@ -1149,9 +1176,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (importData.volumeStats) {
           setStats(importData.volumeStats);
         }
-        setCloudLastSyncedAt(Date.now());
+        const syncedNow = Date.now();
+        setCloudLastSyncedAt(syncedNow);
         try {
-          window.sessionStorage.setItem('ot_admin_cloud_sync_at', String(Date.now()));
+          window.sessionStorage.setItem('ot_admin_cloud_sync_at', String(syncedNow));
+          window.localStorage.setItem('ot_admin_cloud_sync_at', String(syncedNow));
         } catch {
           // Ignore storage access errors
         }
@@ -2053,10 +2082,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           activeAdminFirebaseUid = currentFb.uid;
         }
       }
-      await loadAdminSecurityFromSupabase().catch(() => null);
+      const sbSecurity = await loadAdminSecurityFromSupabase().catch(() => null);
       const res = await adminFetch('/api/admin/cloud-sync/security', {
         method: 'POST',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(
+          sbSecurity?.passcodeHash ? { supabasePasscodeHash: sbSecurity.passcodeHash } : {}
+        ),
       });
       const json = await readAdminJson<{
         configured?: boolean;
@@ -2118,12 +2153,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         error?: string;
         adminToken?: string;
         idleTimeoutMs?: number;
+        passcodeHash?: string;
       }>(res, 'Failed to set admin passcode.');
       if (!json.adminToken) {
         throw new Error(json.error ?? 'Failed to set admin passcode.');
       }
       if (typeof json.idleTimeoutMs === 'number' && json.idleTimeoutMs > 0) {
         setIdleTimeoutMs(json.idleTimeoutMs);
+      }
+      if (json.passcodeHash) {
+        await saveAdminSecurityToSupabase(json.passcodeHash).catch(() => 'failed');
       }
       void adminFetch('/api/admin/cloud-sync/security', {
         method: 'POST',
@@ -2156,30 +2195,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           activeAdminFirebaseUid = currentFb.uid;
         }
       }
-      const res = await adminFetch('/api/admin/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({ passcode }),
-      });
+      const submitLogin = () =>
+        adminFetch('/api/admin/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ passcode }),
+        });
+
+      let res = await submitLogin();
       if (res.status === 403) {
         markAdminTabUnlocked(false);
         clearAllOnUnauthorized();
         onBackToTradeRef.current();
         return;
       }
+      if (res.status === 400) {
+        const sbSec = await loadAdminSecurityFromSupabase().catch(() => null);
+        if (sbSec?.passcodeHash) {
+          const syncRes = await adminFetch('/api/admin/cloud-sync/security', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({ supabasePasscodeHash: sbSec.passcodeHash }),
+          }).catch(() => null);
+          if (syncRes && syncRes.ok) {
+            res = await submitLogin();
+          }
+        }
+      }
       const json = await readAdminJson<{
         error?: string;
         adminToken?: string;
         idleTimeoutMs?: number;
+        passcodeHash?: string;
       }>(res, 'Invalid admin passcode.');
       if (!json.adminToken) {
         throw new Error(json.error ?? 'Invalid admin passcode.');
       }
       if (typeof json.idleTimeoutMs === 'number' && json.idleTimeoutMs > 0) {
         setIdleTimeoutMs(json.idleTimeoutMs);
+      }
+      if (json.passcodeHash) {
+        void saveAdminSecurityToSupabase(json.passcodeHash).catch(() => undefined);
       }
       markAdminTabUnlocked(true);
       setPasscode('');
@@ -2999,7 +3061,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span className="sm:hidden">DB Setup</span>
           </button>
 
-          {isCloudAdmin ? (
+          {isCloudAdmin || cloudDbConnected ? (
             <div className="inline-flex items-center gap-1">
               <button
                 type="button"

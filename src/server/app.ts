@@ -165,6 +165,7 @@ import {
   getRequestsForUser,
   getSettingsUpdatedAt,
   hydrateCloudAdminPasscodeHash,
+  hydrateVerifiedScryptAdminPasscodeHash,
   isMarketEnabled,
   markCloudSynced,
   mergeCloudBonusCodes,
@@ -188,6 +189,13 @@ import {
   verifyAdminPasscode,
   verifyAdminToken,
 } from './platformStore.ts';
+import {
+  fetchAdminSecurityFromSupabaseRest,
+  fetchPlatformSettingsFromSupabaseRest,
+  fetchUserProfileAndTradesFromSupabaseRest,
+  isServerSupabaseConfigured,
+  saveAdminSecurityToSupabaseRest,
+} from './supabaseRest.ts';
 import {
   ADMIN_SESSION_IDLE_TTL_MS,
   checkAdminLoginRateLimit,
@@ -1327,13 +1335,21 @@ export async function createBrokerApp(
           restoredFromCloud = true;
         }
       }
+      if (!getAdminPasscodeStatus().configured && isServerSupabaseConfigured()) {
+        const fromSupabase = await fetchAdminSecurityFromSupabaseRest().catch(() => null);
+        if (fromSupabase?.passcodeHash) {
+          hydrateCloudAdminPasscodeHash(fromSupabase.passcodeHash);
+          adminSecurityCloudSynced = true;
+          restoredFromCloud = true;
+        }
+      }
       status = getAdminPasscodeStatus();
       return { configured: status.configured, restoredFromCloud, backedUpToCloud };
     }
 
-    if (!adminSecurityCloudSynced && fbAuth?.idToken) {
-      const localHash = getAdminPasscodeHash();
-      if (localHash) {
+    const localHash = getAdminPasscodeHash();
+    if (!adminSecurityCloudSynced && localHash) {
+      if (fbAuth?.idToken) {
         const saveRes = await saveAdminSecurityWithIdTokenRest(
           fbAuth.idToken,
           localHash,
@@ -1343,6 +1359,17 @@ export async function createBrokerApp(
           adminSecurityCloudSynced = true;
           backedUpToCloud = true;
         } else if (saveRes === 'already_exists') {
+          adminSecurityCloudSynced = true;
+        }
+      }
+      if (isServerSupabaseConfigured()) {
+        const sbSave = await saveAdminSecurityToSupabaseRest(localHash).catch(
+          () => 'failed' as const
+        );
+        if (sbSave === 'saved') {
+          adminSecurityCloudSynced = true;
+          backedUpToCloud = true;
+        } else if (sbSave === 'already_exists') {
           adminSecurityCloudSynced = true;
         }
       }
@@ -1432,7 +1459,7 @@ export async function createBrokerApp(
 
     const hydrateTask = (async () => {
       try {
-        const [cloudUserAccount, cloudSubcollections, quotexUserDoc, quotexClosedTrades] =
+        const [cloudUserAccount, cloudSubcollections, quotexUserDoc, quotexClosedTrades, sbSnapshot] =
           await Promise.all([
             fetchCloudUserAccountWithIdTokenRest(verified.uid, idToken).catch(() => null),
             fetchCloudUserSubcollectionsWithIdTokenRest(verified.uid, idToken, {
@@ -1442,6 +1469,7 @@ export async function createBrokerApp(
             }).catch(() => null),
             fetchQuotexUserWithIdTokenRest(verified.uid, idToken).catch(() => null),
             fetchQuotexTradesWithIdTokenRest(verified.uid, idToken).catch(() => []),
+            fetchUserProfileAndTradesFromSupabaseRest(verified.uid, user.email).catch(() => null),
             syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
           ]);
 
@@ -1484,6 +1512,48 @@ export async function createBrokerApp(
               user.account.live.activeTrades
             );
             user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, quotexUpdatedAt);
+            saveUsersToDisk();
+          }
+        }
+        // Supabase profiles & trades take precedence over legacy Firestore snapshots
+        if (sbSnapshot) {
+          const sbHasActivity =
+            sbSnapshot.wins + sbSnapshot.losses > 0 ||
+            sbSnapshot.totalTurnover > 0 ||
+            sbSnapshot.account.liveBalance > 0 ||
+            sbSnapshot.account.ledgerUpdatedAt > 0 ||
+            sbSnapshot.liveClosedTrades.length > 0;
+          if (sbHasActivity) {
+            if (sbSnapshot.deposits.length > 0 || sbSnapshot.withdrawals.length > 0) {
+              mergeCloudUserWalletRequestsIntoPlatform(
+                user,
+                sbSnapshot.deposits,
+                sbSnapshot.withdrawals
+              );
+            }
+            const sbClosedIds = new Set(sbSnapshot.liveClosedTrades.map((t) => t.id));
+            if (sbSnapshot.liveClosedTrades.length > 0) {
+              user.account.live.closedTrades = sbSnapshot.liveClosedTrades;
+            }
+            user.account.live.activeTrades = sbSnapshot.pendingLiveTrades.filter(
+              (t) => !sbClosedIds.has(t.id)
+            );
+            user.account.live.balance = computeAvailableLiveBalance(
+              sbSnapshot.account.liveBalance,
+              user.account.live.activeTrades
+            );
+            user.account.activeMode = sbSnapshot.account.activeMode;
+            user.account.ledgerUpdatedAt = Math.max(
+              user.account.ledgerUpdatedAt ?? 0,
+              sbSnapshot.account.ledgerUpdatedAt
+            );
+            if (sbSnapshot.transactions.length > 0) {
+              mergeCloudUserSubcollectionsIntoLocal(user, {
+                transactions: sbSnapshot.transactions,
+                demoClosedTrades: [],
+                liveClosedTrades: [],
+              });
+            }
             saveUsersToDisk();
           }
         }
@@ -1537,6 +1607,7 @@ export async function createBrokerApp(
         const [
           cloudMethods,
           cloudSettings,
+          sbPlatformSettings,
           cloudNotifications,
           cloudBonusCodes,
           affiliateHydrate,
@@ -1545,6 +1616,9 @@ export async function createBrokerApp(
         ] = await Promise.all([
           publicFresh ? Promise.resolve(null) : fetchCloudPaymentMethodsRest().catch(() => null),
           publicFresh ? Promise.resolve(null) : fetchCloudPlatformSettingsRest().catch(() => null),
+          publicFresh
+            ? Promise.resolve(null)
+            : fetchPlatformSettingsFromSupabaseRest().catch(() => null),
           publicFresh ? Promise.resolve(null) : fetchCloudNotificationsRest().catch(() => null),
           publicFresh ? Promise.resolve(null) : fetchCloudBonusCodesRest().catch(() => null),
           publicFresh
@@ -1559,6 +1633,10 @@ export async function createBrokerApp(
         }
         if (cloudSettings !== null) {
           applyCloudPlatformSettings(cloudSettings);
+          cloudHydratedOnce = true;
+        }
+        if (sbPlatformSettings !== null) {
+          applyCloudPlatformSettings(sbPlatformSettings);
           cloudHydratedOnce = true;
         }
         if (cloudNotifications !== null) {
@@ -1998,7 +2076,7 @@ export async function createBrokerApp(
         const cleanIdToken = idToken.trim();
         verifiedFirebaseRequestAuth.set(req, { uid: verifiedUser.localId, idToken: cleanIdToken });
         userFirebaseUidByEmail.set(canonicalizeEmail(user.email), verifiedUser.localId);
-        const [cloudUserAccount, cloudSubcollections, quotexUserDoc, quotexClosedTrades] =
+        const [cloudUserAccount, cloudSubcollections, quotexUserDoc, quotexClosedTrades, sbSnapshot] =
           await Promise.all([
             fetchCloudUserAccountWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(
               () => null
@@ -2010,6 +2088,9 @@ export async function createBrokerApp(
             }).catch(() => null),
             fetchQuotexUserWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => null),
             fetchQuotexTradesWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => []),
+            fetchUserProfileAndTradesFromSupabaseRest(verifiedUser.localId, user.email).catch(
+              () => null
+            ),
           ]);
         // Merge subcollections & users/{uid}/trades BEFORE userAccount so live trade/debit activity is detected accurately
         if (cloudSubcollections || quotexClosedTrades.length > 0) {
@@ -2048,6 +2129,40 @@ export async function createBrokerApp(
               user.account.live.activeTrades
             );
             user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, quotexUpdatedAt);
+            saveUsersToDisk();
+          }
+        }
+        if (sbSnapshot) {
+          const sbHasActivity =
+            sbSnapshot.wins + sbSnapshot.losses > 0 ||
+            sbSnapshot.totalTurnover > 0 ||
+            sbSnapshot.account.liveBalance > 0 ||
+            sbSnapshot.account.ledgerUpdatedAt > 0 ||
+            sbSnapshot.liveClosedTrades.length > 0;
+          if (sbHasActivity) {
+            if (sbSnapshot.deposits.length > 0 || sbSnapshot.withdrawals.length > 0) {
+              mergeCloudUserWalletRequestsIntoPlatform(
+                user,
+                sbSnapshot.deposits,
+                sbSnapshot.withdrawals
+              );
+            }
+            const sbClosedIds = new Set(sbSnapshot.liveClosedTrades.map((t) => t.id));
+            if (sbSnapshot.liveClosedTrades.length > 0) {
+              user.account.live.closedTrades = sbSnapshot.liveClosedTrades;
+            }
+            user.account.live.activeTrades = sbSnapshot.pendingLiveTrades.filter(
+              (t) => !sbClosedIds.has(t.id)
+            );
+            user.account.live.balance = computeAvailableLiveBalance(
+              sbSnapshot.account.liveBalance,
+              user.account.live.activeTrades
+            );
+            user.account.activeMode = sbSnapshot.account.activeMode;
+            user.account.ledgerUpdatedAt = Math.max(
+              user.account.ledgerUpdatedAt ?? 0,
+              sbSnapshot.account.ledgerUpdatedAt
+            );
             saveUsersToDisk();
           }
         }
@@ -3149,7 +3264,20 @@ export async function createBrokerApp(
       });
       return;
     }
-    const syncResult = await syncAdminSecurityWithCloud(req);
+    let syncResult = await syncAdminSecurityWithCloud(req);
+    const clientSupabaseHash = req.body?.supabasePasscodeHash;
+    if (
+      !syncResult.configured &&
+      typeof clientSupabaseHash === 'string' &&
+      hydrateVerifiedScryptAdminPasscodeHash(clientSupabaseHash)
+    ) {
+      adminSecurityCloudSynced = true;
+      syncResult = {
+        configured: true,
+        restoredFromCloud: true,
+        backedUpToCloud: false,
+      };
+    }
     const status = getAdminPasscodeStatus();
     res.json({
       configured: status.configured,
@@ -3218,11 +3346,29 @@ export async function createBrokerApp(
         return;
       }
     }
+    if (passcodeHash && isServerSupabaseConfigured()) {
+      const sbSave = await saveAdminSecurityToSupabaseRest(passcodeHash).catch(
+        () => 'failed' as const
+      );
+      if (sbSave === 'saved') {
+        adminSecurityCloudSynced = true;
+      } else if (sbSave === 'already_exists') {
+        const existingSb = await fetchAdminSecurityFromSupabaseRest().catch(() => null);
+        if (existingSb?.passcodeHash) {
+          hydrateCloudAdminPasscodeHash(existingSb.passcodeHash);
+        }
+        res.status(409).json({
+          error: 'Admin passcode is already configured. Please sign in with your passcode.',
+        });
+        return;
+      }
+    }
     const adminToken = createAdminToken();
     setAdminSessionCookie(req, res, adminToken);
     res.status(201).json({
       adminToken,
       idleTimeoutMs: ADMIN_SESSION_IDLE_TTL_MS,
+      ...(passcodeHash ? { passcodeHash } : {}),
     });
   });
 
@@ -3277,9 +3423,20 @@ export async function createBrokerApp(
     clearAdminLoginFailures(clientKey);
     const adminToken = createAdminToken();
     setAdminSessionCookie(req, res, adminToken);
+    const claimedHash = status.source === 'claimed' ? getAdminPasscodeHash() : null;
+    if (claimedHash && !adminSecurityCloudSynced && isServerSupabaseConfigured()) {
+      void saveAdminSecurityToSupabaseRest(claimedHash)
+        .then((r) => {
+          if (r === 'saved' || r === 'already_exists') {
+            adminSecurityCloudSynced = true;
+          }
+        })
+        .catch(() => undefined);
+    }
     res.json({
       adminToken,
       idleTimeoutMs: ADMIN_SESSION_IDLE_TTL_MS,
+      ...(claimedHash ? { passcodeHash: claimedHash } : {}),
     });
   });
 
