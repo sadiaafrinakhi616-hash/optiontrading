@@ -18,11 +18,11 @@ import { TradeExecutionPanel } from './components/TradeExecutionPanel';
 import { TradesHistoryPanel } from './components/TradesHistoryPanel';
 import { DepositModal } from './components/DepositModal';
 import { WithdrawalModal } from './components/WithdrawalModal';
-import { ADMIN_PERSISTED_SNAPSHOT_KEY, AdminDashboard } from './components/AdminDashboard';
+import { AdminDashboard } from './components/AdminDashboard';
 import { AffiliatePortal } from './components/AffiliatePortal';
 import { TransactionsView } from './components/TransactionsView';
 import { LeaderboardView } from './components/LeaderboardView';
-import { onIdTokenChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { onIdTokenChanged, signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { AuthView, type AuthMode } from './components/AuthView';
 import { LandingAuthPage } from './components/LandingAuthPage';
 import { Logo } from './components/Logo';
@@ -31,6 +31,8 @@ import { AssetSelector, type TickerQuote } from './components/AssetSelector';
 import {
   auth,
   ensureFirebaseAnonymousAuth,
+  getCloudDatabaseInfo,
+  getLastCloudConnectionStatus,
   googleProvider,
   isFirestoreQuotaPaused,
   testConnection,
@@ -60,7 +62,18 @@ import {
   loadUserAccountFromCloud,
   loadUserSubcollectionsFromCloud,
   saveUserAccountToCloud,
+  subscribeAdminAffiliateAttributionsFromCloud,
+  subscribeAdminAffiliatePayoutsFromCloud,
+  subscribeAdminAffiliatesFromCloud,
+  subscribeAdminUserAccountsFromCloud,
+  subscribeAdminUsersFromCloud,
+  subscribeAffiliateProgramConfigFromCloud,
+  subscribeBonusCodesFromCloud,
+  subscribeFirebaseAdminAuth,
+  subscribeNotificationsFromCloud,
+  subscribePaymentMethodsFromCloud,
   subscribePlatformSettingsFromCloud,
+  subscribeWalletRequestsFromCloud,
   syncUserDepositsBatchToCloud,
   syncUserLiveLeaderboardDailyToCloud,
   syncUserTransactionsBatchToCloud,
@@ -84,6 +97,7 @@ import {
   ensureQuotexUserInitialized,
   openLiveTradeInFirestore,
   settleTradeAtomicallyInFirestore,
+  subscribeAdminQuotexUsersRealtime,
   subscribeDailyBalancesRealtime,
   subscribeDailyLeaderboardRealtime,
   subscribeQuotexLeaderboardRealtime,
@@ -91,6 +105,17 @@ import {
   subscribeQuotexUserRealtime,
   syncAuthoritativeBalanceToQuotexUser,
 } from './utils/quotexFirestore';
+import {
+  clearPersistedAdminSnapshot,
+  loadPersistedAdminSnapshot,
+  mergeTraderFromCloudEmail,
+  savePersistedAdminSnapshot,
+  type AdminAffiliateOverviewData,
+  type AdminSharedStore,
+  type AdminTab,
+  type PersistedAdminSnapshot,
+  type PlatformVolumeStats,
+} from './utils/adminSharedStore';
 import { playTradeSound, primeTradeAudio } from './utils/sound';
 import {
   loadPlatformSettings,
@@ -125,11 +150,13 @@ import {
   type AdminBroadcastNotification,
   type AssetPayoutMap,
   type AssetSymbol,
+  type BonusPromoCode,
   type ClosedTrade,
   type CryptoDepositRequest,
   type CryptoWithdrawalRequest,
   type ExpirationSeconds,
   type OtcControlMap,
+  type OtcLiveExposure,
   type PaymentMethodConfig,
   type PendingOptimisticTrade,
   type Timeframe,
@@ -140,20 +167,25 @@ import { resolveLedgerSettlementPrice, roundToDecimals } from './shared/otcEngin
 import {
   canonicalizeEmail,
   isOwnerAdminEmail,
+  type AdminTraderSummary,
   type IdDocumentType,
   type SavedAccountEntry,
   type UserProfile,
 } from './shared/auth';
 import {
   DEFAULT_OTP_SECURITY_SETTINGS,
+  type EmailOutboxEntry,
+  type EmailTransportStatus,
   type LoginSubmitResult,
   type OtpChallengePrompt,
   type OtpSecuritySettings,
 } from './shared/emailAlerts';
 import {
+  DEFAULT_AFFILIATE_PROGRAM_SETTINGS,
   extractReferralParamsFromLocation,
   normalizeCampaignSlug,
   normalizePartnerCode,
+  type AffiliateProgramSettings,
 } from './shared/affiliate';
 import {
   loadSavedAccounts,
@@ -392,7 +424,15 @@ export default function App() {
   const [mobileAssetSheetOpen, setMobileAssetSheetOpen] = useState(false);
   const [depositModalOpen, setDepositModalOpen] = useState(false);
   const [withdrawModalOpen, setWithdrawModalOpen] = useState(false);
-  const [notifications, setNotifications] = useState<AdminBroadcastNotification[]>([]);
+  const initialAdminSnapRef = useRef<PersistedAdminSnapshot | null | undefined>(undefined);
+  if (initialAdminSnapRef.current === undefined) {
+    initialAdminSnapRef.current = loadPersistedAdminSnapshot();
+  }
+  const initialAdminSnap = initialAdminSnapRef.current;
+
+  const [notifications, setNotifications] = useState<AdminBroadcastNotification[]>(
+    initialAdminSnap?.notifications ?? []
+  );
   const [readNotificationIds, setReadNotificationIds] = useState<string[]>(() =>
     loadReadNotificationIds()
   );
@@ -415,6 +455,7 @@ export default function App() {
   );
   const authTokenRef = useRef<string | null>(null);
   const firebaseIdTokenRef = useRef<string | null>(null);
+  const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
   const [firebaseActiveUser, setFirebaseActiveUser] = useState<{
     uid: string;
@@ -498,17 +539,63 @@ export default function App() {
   const [investment, setInvestment] = useState<number>(
     initialPrefsRef.current.investment
   );
-  const [payouts, setPayouts] = useState<AssetPayoutMap>({ ...DEFAULT_ASSET_PAYOUTS });
-  const [otcControls, setOtcControls] = useState<OtcControlMap>({ ...DEFAULT_OTC_CONTROLS });
+  const [payouts, setPayouts] = useState<AssetPayoutMap>(
+    () => initialAdminSnap?.payouts ?? { ...DEFAULT_ASSET_PAYOUTS }
+  );
+  const [otcControls, setOtcControls] = useState<OtcControlMap>(
+    () => initialAdminSnap?.otcControls ?? { ...DEFAULT_OTC_CONTROLS }
+  );
   const otcControlsRef = useRef<OtcControlMap>(otcControls);
   otcControlsRef.current = otcControls;
   const settingsUpdatedAtRef = useRef<number>(0);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
-    DEFAULT_PAYMENT_METHODS
+    () =>
+      initialAdminSnap?.paymentMethods && initialAdminSnap.paymentMethods.length > 0
+        ? initialAdminSnap.paymentMethods
+        : DEFAULT_PAYMENT_METHODS
   );
-  const [otpSettings, setOtpSettings] = useState<OtpSecuritySettings>({
-    ...DEFAULT_OTP_SECURITY_SETTINGS,
-  });
+  const [otpSettings, setOtpSettings] = useState<OtpSecuritySettings>(
+    () => initialAdminSnap?.otpSettings ?? { ...DEFAULT_OTP_SECURITY_SETTINGS }
+  );
+
+  // Shared Admin state owned at root App.tsx so switching between Terminal & Admin never resets or unsubscribes data
+  const [adminStats, setAdminStats] = useState<PlatformVolumeStats | null>(
+    initialAdminSnap?.stats ?? null
+  );
+  const [adminDeposits, setAdminDeposits] = useState<CryptoDepositRequest[]>(
+    initialAdminSnap?.deposits ?? []
+  );
+  const [adminWithdrawals, setAdminWithdrawals] = useState<CryptoWithdrawalRequest[]>(
+    initialAdminSnap?.withdrawals ?? []
+  );
+  const [adminTraders, setAdminTraders] = useState<AdminTraderSummary[]>(
+    initialAdminSnap?.traders ?? []
+  );
+  const [adminBonusCodes, setAdminBonusCodes] = useState<BonusPromoCode[]>(
+    initialAdminSnap?.bonusCodes ?? []
+  );
+  const [adminAffiliateData, setAdminAffiliateData] = useState<AdminAffiliateOverviewData | null>(
+    initialAdminSnap?.affiliateData ?? null
+  );
+  const [adminAffiliateSettings, setAdminAffiliateSettings] = useState<AffiliateProgramSettings>(
+    () =>
+      initialAdminSnap?.affiliateSettings ??
+      initialAdminSnap?.affiliateData?.settings ?? { ...DEFAULT_AFFILIATE_PROGRAM_SETTINGS }
+  );
+  const [adminEmailStatus, setAdminEmailStatus] = useState<EmailTransportStatus | null>(
+    initialAdminSnap?.emailStatus ?? null
+  );
+  const [adminEmailOutbox, setAdminEmailOutbox] = useState<EmailOutboxEntry[]>(
+    initialAdminSnap?.emailOutbox ?? []
+  );
+  const [adminOtcExposures, setAdminOtcExposures] = useState<OtcLiveExposure[]>([]);
+  const [adminTab, setAdminTab] = useState<AdminTab>(initialAdminSnap?.activeTab ?? 'deposits');
+  const [cloudUser, setCloudUser] = useState<FirebaseUser | null>(null);
+  const [isCloudAdmin, setIsCloudAdmin] = useState(false);
+  const [cloudDbConnected, setCloudDbConnected] = useState<boolean>(
+    () => getLastCloudConnectionStatus() ?? getCloudDatabaseInfo().configured
+  );
+  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<number | null>(null);
 
   useEffect(() => {
     try {
@@ -642,6 +729,8 @@ export default function App() {
   const pendingOptimisticTradesRef = useRef<Map<string, PendingOptimisticTrade>>(new Map());
   const tradeSubmitQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [recentDeposits, setRecentDeposits] = useState<CryptoDepositRequest[]>([]);
+  const recentDepositsRef = useRef<CryptoDepositRequest[]>([]);
+  recentDepositsRef.current = recentDeposits;
   const [recentWithdrawals, setRecentWithdrawals] = useState<CryptoWithdrawalRequest[]>([]);
 
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
@@ -940,7 +1029,11 @@ export default function App() {
             reconciled.balance = availableLive;
           } else if (
             allowMerge &&
-            (options?.preserveLocalLiveBalance || hasPendingCloudOp || !quotexHasRecentLocalSettled)
+            (options?.preserveLocalLiveBalance ||
+              hasPendingCloudOp ||
+              !quotexHasRecentLocalSettled ||
+              (data.ledgerUpdatedAt ?? 0) < ledgerUpdatedAtRef.current ||
+              (prev.ledgerUpdatedAt ?? 0) > (data.ledgerUpdatedAt ?? 0))
           ) {
             // Preserve the immediate local settlement/open balance if backend or cloud hasn't replicated yet
             reconciled.liveBalance = prev.liveBalance;
@@ -1425,15 +1518,349 @@ export default function App() {
           .then((tok) => {
             if (auth.currentUser?.uid === fbUser.uid) {
               firebaseIdTokenRef.current = tok;
+              setFirebaseIdToken(tok);
             }
           })
           .catch(() => undefined);
       } else {
         firebaseIdTokenRef.current = null;
+        setFirebaseIdToken(null);
       }
     });
     return () => unsub();
   }, []);
+
+  // Persist root-level Admin snapshot cleanly so lock/exit/reload never wipes operational data
+  useEffect(() => {
+    const hasMeaningfulData =
+      adminStats !== null ||
+      adminDeposits.length > 0 ||
+      adminWithdrawals.length > 0 ||
+      adminTraders.length > 0 ||
+      notifications.length > 0 ||
+      adminBonusCodes.length > 0 ||
+      paymentMethods.length > 0 ||
+      adminAffiliateData !== null ||
+      adminEmailOutbox.length > 0;
+    if (!hasMeaningfulData) return;
+
+    savePersistedAdminSnapshot({
+      stats: adminStats,
+      deposits: adminDeposits,
+      withdrawals: adminWithdrawals,
+      traders: adminTraders,
+      notifications,
+      bonusCodes: adminBonusCodes,
+      paymentMethods,
+      otcControls,
+      payouts,
+      affiliateData: adminAffiliateData,
+      affiliateSettings: adminAffiliateSettings,
+      emailStatus: adminEmailStatus,
+      emailOutbox: adminEmailOutbox,
+      otpSettings,
+      activeTab: adminTab,
+      updatedAt: Date.now(),
+    });
+  }, [
+    adminAffiliateData,
+    adminAffiliateSettings,
+    adminBonusCodes,
+    adminDeposits,
+    adminEmailOutbox,
+    adminEmailStatus,
+    adminStats,
+    adminTab,
+    adminTraders,
+    adminWithdrawals,
+    notifications,
+    otcControls,
+    otpSettings,
+    paymentMethods,
+    payouts,
+  ]);
+
+  // Single shared public Cloud Firestore connection kept active at root App.tsx across all views
+  useEffect(() => {
+    let active = true;
+    void ensureFirebaseAnonymousAuth();
+    void testConnection(true)
+      .then((ok) => {
+        if (active && ok) setCloudDbConnected(true);
+      })
+      .catch(() => undefined);
+
+    const unsubSettings = subscribePlatformSettingsFromCloud((cloudSettings) => {
+      if (!active) return;
+      setCloudDbConnected(true);
+      applySettingsWithTimestamp(cloudSettings);
+    });
+
+    const unsubMethods = subscribePaymentMethodsFromCloud((methods) => {
+      if (!active || methods.length === 0) return;
+      setPaymentMethods(methods);
+    });
+
+    const unsubNotifications = subscribeNotificationsFromCloud((cloudNotifs) => {
+      if (!active) return;
+      setNotifications((prev) => {
+        if (cloudNotifs.length === 0 && prev.length > 0) return prev;
+        const map = new Map<string, AdminBroadcastNotification>();
+        for (const item of prev) map.set(item.id, item);
+        for (const item of cloudNotifs) map.set(item.id, item);
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
+      });
+    });
+
+    const unsubBonusCodes = subscribeBonusCodesFromCloud((cloudCodes) => {
+      if (!active) return;
+      setAdminBonusCodes((prev) => {
+        if (cloudCodes.length === 0 && prev.length > 0) return prev;
+        const map = new Map<string, BonusPromoCode>();
+        for (const c of prev) map.set(c.id, c);
+        for (const c of cloudCodes) {
+          const existing = map.get(c.id);
+          if (!existing || c.updatedAt >= existing.updatedAt) {
+            map.set(c.id, c);
+          }
+        }
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
+      });
+    });
+
+    const unsubAffConfig = subscribeAffiliateProgramConfigFromCloud((cfg) => {
+      if (!active) return;
+      setAdminAffiliateSettings(cfg);
+      setAdminAffiliateData((prev) => (prev ? { ...prev, settings: cfg } : prev));
+    });
+
+    const unsubAdminAuth = subscribeFirebaseAdminAuth(({ user: fbAdminUser, isAdmin }) => {
+      if (!active) return;
+      setCloudUser(fbAdminUser);
+      setIsCloudAdmin(isAdmin);
+    });
+
+    return () => {
+      active = false;
+      unsubSettings();
+      unsubMethods();
+      unsubNotifications();
+      unsubBonusCodes();
+      unsubAffConfig();
+      unsubAdminAuth();
+    };
+  }, [applySettingsWithTimestamp]);
+
+  // Single shared admin-gated Cloud Firestore listeners — NEVER unsubscribed on Admin lock/exit
+  useEffect(() => {
+    if (!isCloudAdmin || isFirestoreQuotaPaused()) return;
+    let active = true;
+
+    const unsubAdminUsers = subscribeAdminUsersFromCloud((cloudUsers) => {
+      if (!active || cloudUsers.length === 0) return;
+      setAdminTraders((prev) =>
+        mergeTraderFromCloudEmail(
+          prev,
+          cloudUsers.map((u) => ({
+            id: u.id,
+            email: u.email,
+            fullName: u.fullName,
+            country: u.country,
+            phone: u.phone,
+            dateOfBirth: u.dateOfBirth,
+            createdAt: u.createdAt,
+            kycStatus: u.kycStatus,
+            kycSubmission: u.kycSubmission,
+            demoBalance: u.demoBalance,
+            liveBalance: u.liveBalance,
+            activeMode: u.activeMode,
+          }))
+        )
+      );
+    });
+
+    const unsubUserAccounts = subscribeAdminUserAccountsFromCloud((cloudAccounts) => {
+      if (!active || cloudAccounts.length === 0) return;
+      setAdminTraders((prev) =>
+        mergeTraderFromCloudEmail(
+          prev,
+          cloudAccounts.map((acc) => ({
+            id: acc.uid,
+            email: acc.email,
+            fullName: acc.fullName,
+            demoBalance: acc.demoBalance,
+            liveBalance: acc.liveBalance,
+            activeMode: acc.activeMode,
+          }))
+        )
+      );
+    });
+
+    const unsubQuotexUsers = subscribeAdminQuotexUsersRealtime((qUsers: QuotexUserDoc[]) => {
+      if (!active || qUsers.length === 0) return;
+      setAdminTraders((prev) =>
+        mergeTraderFromCloudEmail(
+          prev,
+          qUsers.map((qu) => ({
+            id: qu.uid,
+            email: qu.email,
+            fullName: qu.displayName,
+            country: qu.country,
+            liveBalance: qu.balance,
+            liveTradesCount: qu.wins + qu.losses,
+            totalTradesCount: qu.wins + qu.losses,
+          }))
+        )
+      );
+    });
+
+    const unsubWallets = subscribeWalletRequestsFromCloud((items) => {
+      if (!active || items.length === 0) return;
+      const depItems: CryptoDepositRequest[] = [];
+      const wdItems: CryptoWithdrawalRequest[] = [];
+      for (const item of items) {
+        if (item.requestKind === 'DEPOSIT') {
+          depItems.push({
+            id: item.id,
+            userId: item.userId,
+            userName: item.userName,
+            userEmail: item.userEmail,
+            methodId: item.methodId,
+            network: item.network,
+            walletAddress: item.addressOrWallet,
+            amount: item.amount,
+            ...(item.promoCode
+              ? {
+                  promoCode: item.promoCode,
+                  bonusPercent: item.bonusPercent,
+                  bonusAmount: item.bonusAmount,
+                }
+              : {}),
+            txHash: item.txHash ?? '',
+            status: item.status,
+            createdAt: item.createdAt,
+            reviewedAt: item.reviewedAt,
+            reviewNote: item.reviewNote,
+          });
+        } else {
+          wdItems.push({
+            id: item.id,
+            userId: item.userId,
+            userName: item.userName,
+            userEmail: item.userEmail,
+            methodId: item.methodId,
+            network: item.network,
+            destinationAddress: item.addressOrWallet,
+            amount: item.amount,
+            status: item.status,
+            createdAt: item.createdAt,
+            reviewedAt: item.reviewedAt,
+            reviewNote: item.reviewNote,
+          });
+        }
+      }
+
+      setAdminDeposits((prev) => {
+        const map = new Map(prev.map((d) => [d.id, d]));
+        for (const d of depItems) {
+          const existing = map.get(d.id);
+          if (!existing || (existing.status === 'PENDING' && d.status !== 'PENDING')) {
+            map.set(d.id, d);
+          }
+        }
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      });
+
+      setAdminWithdrawals((prev) => {
+        const map = new Map(prev.map((w) => [w.id, w]));
+        for (const w of wdItems) {
+          const existing = map.get(w.id);
+          if (!existing || (existing.status === 'PENDING' && w.status !== 'PENDING')) {
+            map.set(w.id, w);
+          }
+        }
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      });
+    });
+
+    const unsubAffPartners = subscribeAdminAffiliatesFromCloud((cloudPartners) => {
+      if (!active || cloudPartners.length === 0) return;
+      setAdminAffiliateData((prev) => {
+        if (!prev) return prev;
+        const map = new Map(prev.partners.map((p) => [p.id, p]));
+        for (const cp of cloudPartners) {
+          const existing = map.get(cp.id);
+          if (existing) {
+            map.set(cp.id, { ...existing, ...cp });
+          }
+        }
+        const partners = Array.from(map.values());
+        return {
+          ...prev,
+          partners,
+          summary: {
+            ...prev.summary,
+            totalPartners: partners.length,
+            activePartners: partners.filter((p) => p.status === 'ACTIVE').length,
+          },
+        };
+      });
+    });
+
+    const unsubAffPayouts = subscribeAdminAffiliatePayoutsFromCloud((cloudPayouts) => {
+      if (!active || cloudPayouts.length === 0) return;
+      setAdminAffiliateData((prev) => {
+        if (!prev) return prev;
+        const map = new Map(prev.payouts.map((p) => [p.id, p]));
+        for (const cp of cloudPayouts) {
+          const existing = map.get(cp.id);
+          if (!existing || (existing.status === 'PENDING' && cp.status !== 'PENDING')) {
+            map.set(cp.id, cp);
+          }
+        }
+        const payouts = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+        const pending = payouts.filter((p) => p.status === 'PENDING');
+        return {
+          ...prev,
+          payouts,
+          summary: {
+            ...prev.summary,
+            pendingPayoutsCount: pending.length,
+            pendingPayoutsAmount: pending.reduce((s, p) => s + p.amount, 0),
+          },
+        };
+      });
+    });
+
+    const unsubAffAttributions = subscribeAdminAffiliateAttributionsFromCloud((cloudAttrs) => {
+      if (!active || cloudAttrs.length === 0) return;
+      setAdminAffiliateData((prev) => {
+        if (!prev) return prev;
+        const map = new Map(prev.attributions.map((a) => [a.traderUserId, a]));
+        for (const ca of cloudAttrs) {
+          const existing = map.get(ca.traderUserId);
+          if (!existing || ca.liveTradesCount >= existing.liveTradesCount) {
+            map.set(ca.traderUserId, ca);
+          }
+        }
+        return {
+          ...prev,
+          attributions: Array.from(map.values()).sort((a, b) => b.registeredAt - a.registeredAt),
+        };
+      });
+    });
+
+    return () => {
+      active = false;
+      unsubAdminUsers();
+      unsubUserAccounts();
+      unsubQuotexUsers();
+      unsubWallets();
+      unsubAffPartners();
+      unsubAffPayouts();
+      unsubAffAttributions();
+    };
+  }, [isCloudAdmin]);
 
   // Keep UTC day key synchronized across server clock skew and UTC midnight rollover
   useEffect(() => {
@@ -1997,13 +2424,6 @@ export default function App() {
     };
   }, [applySettingsWithTimestamp, bootstrapSessionAndMarket]);
 
-  useEffect(() => {
-    const unsubscribe = subscribePlatformSettingsFromCloud((cloudSettings) => {
-      applySettingsWithTimestamp(cloudSettings);
-    });
-    return () => unsubscribe();
-  }, [applySettingsWithTimestamp]);
-
   const settleExpiredTradesLocally = useCallback(() => {
     const now = Date.now();
     ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, now);
@@ -2301,6 +2721,16 @@ export default function App() {
           quotexUserRef.current = nextQuotexUserDoc;
           setQuotexUser(nextQuotexUserDoc);
 
+          setQuotexLeaderboardUsers((prev) => {
+            const idx = prev.findIndex((u) => u.uid === nextQuotexUserDoc.uid);
+            if (idx === -1) {
+              return nextQuotexUserDoc.emailVerified ? [nextQuotexUserDoc, ...prev] : prev;
+            }
+            const next = [...prev];
+            next[idx] = nextQuotexUserDoc;
+            return next;
+          });
+
           setQuotexTrades((prev) => {
             const byId = new Map(prev.map((t) => [t.id, t]));
             for (const s of optimisticOutputs) {
@@ -2324,6 +2754,13 @@ export default function App() {
             return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
           });
 
+          let availableLiveAfterSettle = roundUsd(
+            computeAvailableLiveBalance(
+              lastOptimistic.nextUser.balance,
+              accountRef.current.activeTrades.filter((t) => !settledIds.has(t.id))
+            )
+          );
+
           setAccount((prev) => {
             const remainingActive = prev.activeTrades
               .filter((t) => !settledIds.has(t.id))
@@ -2343,10 +2780,23 @@ export default function App() {
               lastOptimistic.nextUser.balance,
               prev.accountMode === 'LIVE' ? remainingActive : []
             );
-            latestLiveClosedTradesRef.current = mergeLiveClosedTradesList(
+            availableLiveAfterSettle = availableLive;
+            const mergedAllLiveClosed = mergeLiveClosedTradesList(
               latestLiveClosedTradesRef.current,
               nextClosed
             );
+            latestLiveClosedTradesRef.current = mergedAllLiveClosed;
+            const nextLeaderboard =
+              curUser
+                ? reconcileCurrentUserLeaderboardEntries({
+                    entries: prev.leaderboard,
+                    userId: curUser.id,
+                    traderName: displayName,
+                    country,
+                    liveClosedTrades: mergedAllLiveClosed,
+                    nowMs: now,
+                  })
+                : prev.leaderboard;
             liveLedgerRef.current = {
               liveBalance: availableLive,
               activeTrades: remainingActive,
@@ -2360,11 +2810,43 @@ export default function App() {
               activeTrades: remainingActive,
               closedTrades: nextClosed,
               transactions: nextTransactions,
+              leaderboard: nextLeaderboard,
               ledgerUpdatedAt: ledgerUpdatedAtRef.current,
             };
             accountRef.current = updated;
             return updated;
           });
+
+          // Immediately update shared root Admin state so switching to Admin shows exact balance & volume
+          const settledVolumeDelta = roundUsd(
+            optimisticOutputs.reduce((sum, s) => sum + s.nextTrade.amount, 0)
+          );
+          if (activeEmail) {
+            setAdminTraders((prev) =>
+              mergeTraderFromCloudEmail(prev, [
+                {
+                  id: curUser?.id ?? activeUid,
+                  email: activeEmail,
+                  fullName: displayName,
+                  country,
+                  activeMode: 'LIVE',
+                  liveBalance: availableLiveAfterSettle,
+                  liveTradesCount: lastOptimistic.nextUser.wins + lastOptimistic.nextUser.losses,
+                  totalTradesCount: lastOptimistic.nextUser.wins + lastOptimistic.nextUser.losses,
+                },
+              ])
+            );
+          }
+          setAdminStats((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  liveTradingVolume: roundUsd(prev.liveTradingVolume + settledVolumeDelta),
+                  totalPlatformVolume: roundUsd(prev.totalPlatformVolume + settledVolumeDelta),
+                  totalTradesCount: prev.totalTradesCount + optimisticOutputs.length,
+                }
+              : prev
+          );
         }
 
         // 2) Persist atomically to Cloud Firestore & backend in background (without blocking UI balance)
@@ -2426,6 +2908,15 @@ export default function App() {
           };
           quotexUserRef.current = persistedUser;
           setQuotexUser(persistedUser);
+          setQuotexLeaderboardUsers((prev) => {
+            const idx = prev.findIndex((u) => u.uid === persistedUser.uid);
+            if (idx === -1) {
+              return persistedUser.emailVerified ? [persistedUser, ...prev] : prev;
+            }
+            const next = [...prev];
+            next[idx] = persistedUser;
+            return next;
+          });
           setQuotexTrades((prev) => {
             const byId = new Map(prev.map((t) => [t.id, t]));
             for (const s of settledOutputs) {
@@ -2470,6 +2961,44 @@ export default function App() {
                 });
               })
               .catch(() => undefined);
+
+            if (curUser && !activeFb.isAnonymous && activeEmail && !isFirestoreQuotaPaused()) {
+              const currAccount = accountRef.current;
+              const liveAvailableNow = computeAvailableLiveBalance(
+                persistedUser.balance,
+                currAccount.accountMode === 'LIVE' ? currAccount.activeTrades : []
+              );
+              const approvedMethods = recentDepositsRef.current
+                .filter((d) => d.status === 'APPROVED')
+                .map((d) => d.methodId)
+                .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+              const liveActiveSig =
+                currAccount.accountMode === 'LIVE'
+                  ? currAccount.activeTrades.map((t) => t.id).join(',')
+                  : '';
+              const nextLiveStateSig = `${currAccount.accountMode}:${liveAvailableNow}:${liveActiveSig}:${currAccount.closedTrades.length}`;
+              void saveUserAccountToCloud({
+                uid: activeFb.uid,
+                email: activeEmail,
+                fullName: displayName,
+                demoBalance: currAccount.demoBalance,
+                liveBalance: liveAvailableNow,
+                activeMode: currAccount.accountMode,
+                ledgerUpdatedAt: ledgerUpdatedAtRef.current,
+                depositedMethodIds: approvedMethods,
+                pendingLiveTradesJson: encodePendingTradesJson(currAccount.activeTrades),
+                allowZeroLiveOverwrite: true,
+              })
+                .then((savedParent) => {
+                  ensuredCloudAccountUidRef.current = activeFb.uid;
+                  lastCloudSyncSigsRef.current.liveState = nextLiveStateSig;
+                  lastSavedCloudLedgerAtRef.current = Math.max(
+                    lastSavedCloudLedgerAtRef.current,
+                    savedParent?.ledgerUpdatedAt ?? ledgerUpdatedAtRef.current
+                  );
+                })
+                .catch(() => undefined);
+            }
           }
         }
 
@@ -2999,6 +3528,7 @@ export default function App() {
       liveState: '',
     };
     firebaseIdTokenRef.current = null;
+    setFirebaseIdToken(null);
     firebaseUidRef.current = null;
     setRecentDeposits([]);
     setRecentWithdrawals([]);
@@ -3014,11 +3544,15 @@ export default function App() {
     await signOut(auth).catch(() => undefined);
     void ensureFirebaseAnonymousAuth();
     authTokenRef.current = null;
-    try {
-      window.localStorage.removeItem(ADMIN_PERSISTED_SNAPSHOT_KEY);
-    } catch {
-      // Ignore storage errors
-    }
+    clearPersistedAdminSnapshot();
+    setAdminStats(null);
+    setAdminDeposits([]);
+    setAdminWithdrawals([]);
+    setAdminTraders([]);
+    setAdminBonusCodes([]);
+    setAdminAffiliateData(null);
+    setAdminEmailStatus(null);
+    setAdminEmailOutbox([]);
     setUser(null);
     setDemoAccessGranted(false);
     setActiveTab('trade');
@@ -3142,6 +3676,20 @@ export default function App() {
         closedTrades: optimisticNext.closedTrades,
         transactions: optimisticNext.transactions,
       };
+      if (currentUserRef.current?.email) {
+        setAdminTraders((prev) =>
+          mergeTraderFromCloudEmail(prev, [
+            {
+              id: currentUserRef.current!.id,
+              email: currentUserRef.current!.email,
+              fullName: currentUserRef.current!.fullName,
+              country: currentUserRef.current!.country,
+              activeMode: 'LIVE',
+              liveBalance: optimisticNext.liveBalance,
+            },
+          ])
+        );
+      }
 
       const activeFb = firebaseActiveUserRef.current;
       if (activeFb) {
@@ -3816,6 +4364,74 @@ export default function App() {
     quotexUser,
   ]);
 
+  const adminSharedStore = useMemo<AdminSharedStore>(
+    () => ({
+      stats: adminStats,
+      setStats: setAdminStats,
+      deposits: adminDeposits,
+      setDeposits: setAdminDeposits,
+      withdrawals: adminWithdrawals,
+      setWithdrawals: setAdminWithdrawals,
+      traders: adminTraders,
+      setTraders: setAdminTraders,
+      paymentMethods,
+      setPaymentMethods,
+      payouts,
+      otcControls,
+      setOtcControls,
+      otcExposures: adminOtcExposures,
+      setOtcExposures: setAdminOtcExposures,
+      notifications,
+      setNotifications,
+      bonusCodes: adminBonusCodes,
+      setBonusCodes: setAdminBonusCodes,
+      emailStatus: adminEmailStatus,
+      setEmailStatus: setAdminEmailStatus,
+      emailOutbox: adminEmailOutbox,
+      setEmailOutbox: setAdminEmailOutbox,
+      otpSettings,
+      setOtpSettings,
+      affiliateData: adminAffiliateData,
+      setAffiliateData: setAdminAffiliateData,
+      affiliateSettings: adminAffiliateSettings,
+      setAffiliateSettings: setAdminAffiliateSettings,
+      activeTab: adminTab,
+      setActiveTab: setAdminTab,
+      cloudUser,
+      isCloudAdmin,
+      cloudDbConnected,
+      setCloudDbConnected,
+      cloudLastSyncedAt,
+      setCloudLastSyncedAt,
+      firebaseIdToken,
+      firebaseUid: firebaseActiveUser?.uid ?? null,
+    }),
+    [
+      adminAffiliateData,
+      adminAffiliateSettings,
+      adminBonusCodes,
+      adminDeposits,
+      adminEmailOutbox,
+      adminEmailStatus,
+      adminOtcExposures,
+      adminStats,
+      adminTab,
+      adminTraders,
+      adminWithdrawals,
+      cloudDbConnected,
+      cloudLastSyncedAt,
+      cloudUser,
+      firebaseActiveUser?.uid,
+      firebaseIdToken,
+      isCloudAdmin,
+      notifications,
+      otcControls,
+      otpSettings,
+      paymentMethods,
+      payouts,
+    ]
+  );
+
   if (isAdminRoute && !authChecked) {
     return (
       <div className="min-h-[100dvh] w-full bg-[#161b26] text-white flex flex-col items-center justify-center gap-4">
@@ -3829,6 +4445,7 @@ export default function App() {
     return (
       <AdminDashboard
         userSessionToken={authTokenRef.current}
+        sharedStore={adminSharedStore}
         onBackToTrade={handleBackFromAdmin}
         onPayoutsUpdated={(nextPayouts, nextUpdatedAt) =>
           applySettingsWithTimestamp({ payouts: nextPayouts, settingsUpdatedAt: nextUpdatedAt })
