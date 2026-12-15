@@ -234,7 +234,7 @@ CREATE TABLE IF NOT EXISTS public.affiliate_attributions (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- 10. Atomic Live Trade Open & Settlement RPC Functions
+-- 10. Atomic Live Trade Open, Settlement & Wallet RPC Functions
 CREATE OR REPLACE FUNCTION public.open_live_trade_atomic(
   p_user_id text,
   p_amount numeric,
@@ -249,34 +249,82 @@ SECURITY DEFINER
 AS $$
 DECLARE
   v_profile public.profiles%ROWTYPE;
+  v_target_user_id text;
+  v_clean_name text;
+  v_clean_country text;
+  v_clean_email text;
   v_safe_amount numeric;
   v_current_balance numeric;
   v_new_balance numeric;
   v_now_ms bigint;
+  v_was_inserted boolean := false;
 BEGIN
+  IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
+    RETURN jsonb_build_object('ok', true, 'probe', true);
+  END IF;
+
+  v_target_user_id := trim(p_user_id);
+  v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
+  v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
+  v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
   v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
   v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
 
-  INSERT INTO public.profiles (
-    id, email, display_name, country, active_mode, live_balance, ledger_updated_at
-  )
-  VALUES (
-    p_user_id,
-    NULLIF(lower(trim(coalesce(p_email, ''))), ''),
-    coalesce(NULLIF(trim(p_display_name), ''), 'Trader'),
-    coalesce(NULLIF(trim(p_country), ''), 'BD'),
-    'LIVE',
-    round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
-    v_now_ms
-  )
-  ON CONFLICT (id) DO NOTHING;
+  SELECT * INTO v_profile
+  FROM public.profiles
+  WHERE id = v_target_user_id
+  FOR UPDATE;
 
-  SELECT * INTO v_profile FROM public.profiles WHERE id = p_user_id FOR UPDATE;
+  IF NOT FOUND AND v_clean_email IS NOT NULL THEN
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE lower(email) = v_clean_email
+    ORDER BY (ledger_updated_at > 0 OR live_balance > 0 OR wins + losses > 0) DESC,
+             ledger_updated_at DESC,
+             updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+    IF FOUND THEN
+      v_target_user_id := v_profile.id;
+    END IF;
+  END IF;
 
-  IF v_profile.live_balance = 0
-     AND v_profile.wins = 0
-     AND v_profile.losses = 0
-     AND v_profile.total_turnover = 0
+  IF NOT FOUND THEN
+    v_was_inserted := true;
+    INSERT INTO public.profiles (
+      id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+    )
+    VALUES (
+      v_target_user_id,
+      v_clean_email,
+      v_clean_name,
+      v_clean_country,
+      'LIVE',
+      round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
+      v_now_ms
+    )
+    ON CONFLICT DO NOTHING;
+
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE id = v_target_user_id
+       OR (v_clean_email IS NOT NULL AND lower(email) = v_clean_email)
+    ORDER BY (id = v_target_user_id) DESC, ledger_updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+    IF FOUND THEN
+      v_target_user_id := v_profile.id;
+    END IF;
+  END IF;
+
+  IF v_was_inserted THEN
+    v_current_balance := round(greatest(0, coalesce(v_profile.live_balance, p_seed_balance, 0))::numeric, 2);
+  ELSIF coalesce(v_profile.live_balance, 0) = 0
+     AND coalesce(v_profile.ledger_updated_at, 0) = 0
+     AND coalesce(v_profile.wins, 0) = 0
+     AND coalesce(v_profile.losses, 0) = 0
+     AND coalesce(v_profile.total_turnover, 0) = 0
+     AND jsonb_array_length(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) = 0
      AND coalesce(p_seed_balance, 0) > 0 THEN
     v_current_balance := round(p_seed_balance::numeric, 2);
   ELSE
@@ -295,13 +343,22 @@ BEGIN
 
   UPDATE public.profiles
   SET
-    email = coalesce(NULLIF(lower(trim(coalesce(p_email, ''))), ''), email),
-    display_name = coalesce(NULLIF(trim(p_display_name), ''), display_name),
-    country = coalesce(NULLIF(trim(p_country), ''), country),
+    email = CASE
+      WHEN v_clean_email IS NOT NULL
+       AND coalesce(lower(trim(email)), '') <> v_clean_email
+       AND NOT EXISTS (
+         SELECT 1 FROM public.profiles p2
+         WHERE p2.id <> v_target_user_id AND lower(p2.email) = v_clean_email
+       )
+      THEN v_clean_email
+      ELSE email
+    END,
+    display_name = v_clean_name,
+    country = v_clean_country,
     live_balance = v_new_balance,
-    ledger_updated_at = greatest(ledger_updated_at, v_now_ms),
+    ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_now_ms),
     updated_at = now()
-  WHERE id = p_user_id
+  WHERE id = v_target_user_id
   RETURNING * INTO v_profile;
 
   RETURN jsonb_build_object(
@@ -339,8 +396,11 @@ DECLARE
   v_existing_trade public.trades%ROWTYPE;
   v_profile public.profiles%ROWTYPE;
   v_daily public.daily_balances%ROWTYPE;
+  v_target_user_id text;
   v_safe_amount numeric;
   v_safe_payout numeric;
+  v_safe_entry numeric;
+  v_safe_exit numeric;
   v_direction text;
   v_result text;
   v_pnl numeric;
@@ -355,20 +415,60 @@ DECLARE
   v_clean_name text;
   v_clean_country text;
   v_clean_email text;
+  v_was_inserted boolean := false;
 BEGIN
+  IF coalesce(trim(p_user_id), '') = ''
+     OR trim(p_user_id) = '__connection_probe__'
+     OR coalesce(trim(p_trade_id), '') = ''
+     OR trim(p_trade_id) = '__probe__' THEN
+    RETURN jsonb_build_object(
+      'ok', true,
+      'probe', true,
+      'already_settled', true
+    );
+  END IF;
+
+  v_target_user_id := trim(p_user_id);
   v_settled_ms := coalesce(NULLIF(p_settled_at, 0), floor(extract(epoch FROM now()) * 1000)::bigint);
   v_date_key := to_char((to_timestamp(v_settled_ms / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD');
-  v_daily_id := p_user_id || '_' || v_date_key;
-  v_lb_id := v_date_key || '_' || p_user_id;
   v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
   v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
   v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
 
-  -- Idempotency check
-  SELECT * INTO v_existing_trade FROM public.trades WHERE id = p_trade_id;
+  -- Resolve canonical profile id by id or normalized email
+  SELECT * INTO v_profile
+  FROM public.profiles
+  WHERE id = v_target_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND AND v_clean_email IS NOT NULL THEN
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE lower(email) = v_clean_email
+    ORDER BY (ledger_updated_at > 0 OR live_balance > 0 OR wins + losses > 0) DESC,
+             ledger_updated_at DESC,
+             updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+    IF FOUND THEN
+      v_target_user_id := v_profile.id;
+    END IF;
+  END IF;
+
+  v_daily_id := v_target_user_id || '_' || v_date_key;
+  v_lb_id := v_date_key || '_' || v_target_user_id;
+
+  -- Idempotency check (trade already settled -> never settle twice)
+  SELECT * INTO v_existing_trade FROM public.trades WHERE id = trim(p_trade_id);
   IF FOUND THEN
-    SELECT * INTO v_profile FROM public.profiles WHERE id = p_user_id;
-    SELECT * INTO v_daily FROM public.daily_balances WHERE id = v_daily_id;
+    IF v_profile.id IS NULL THEN
+      SELECT * INTO v_profile FROM public.profiles WHERE id = v_existing_trade.user_id;
+    END IF;
+    SELECT * INTO v_daily
+    FROM public.daily_balances
+    WHERE user_id = coalesce(v_profile.id, v_existing_trade.user_id)
+      AND date_key = v_date_key
+    LIMIT 1;
     RETURN jsonb_build_object(
       'already_settled', true,
       'date_key', v_date_key,
@@ -381,31 +481,47 @@ BEGIN
     );
   END IF;
 
-  INSERT INTO public.profiles (
-    id, email, display_name, country, active_mode, live_balance, ledger_updated_at
-  )
-  VALUES (
-    p_user_id,
-    v_clean_email,
-    v_clean_name,
-    v_clean_country,
-    'LIVE',
-    round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
-    v_settled_ms
-  )
-  ON CONFLICT (id) DO NOTHING;
+  IF v_profile.id IS NULL THEN
+    v_was_inserted := true;
+    INSERT INTO public.profiles (
+      id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+    )
+    VALUES (
+      v_target_user_id,
+      v_clean_email,
+      v_clean_name,
+      v_clean_country,
+      'LIVE',
+      round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
+      v_settled_ms
+    )
+    ON CONFLICT DO NOTHING;
 
-  SELECT * INTO v_profile FROM public.profiles WHERE id = p_user_id FOR UPDATE;
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE id = v_target_user_id
+       OR (v_clean_email IS NOT NULL AND lower(email) = v_clean_email)
+    ORDER BY (id = v_target_user_id) DESC, ledger_updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+    IF FOUND THEN
+      v_target_user_id := v_profile.id;
+      v_daily_id := v_target_user_id || '_' || v_date_key;
+      v_lb_id := v_date_key || '_' || v_target_user_id;
+    END IF;
+  END IF;
 
   v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
   v_safe_payout := CASE WHEN coalesce(p_payout_percent, 0) > 0 THEN p_payout_percent ELSE 85 END;
+  v_safe_entry := coalesce(p_entry_price, 1);
+  v_safe_exit := coalesce(p_exit_price, v_safe_entry);
   v_direction := CASE WHEN upper(coalesce(p_direction, 'BUY')) IN ('SELL', 'DOWN') THEN 'SELL' ELSE 'BUY' END;
 
-  IF p_exit_price = p_entry_price THEN
+  IF v_safe_exit = v_safe_entry THEN
     v_result := 'DRAW';
     v_pnl := 0;
-  ELSIF (v_direction = 'BUY' AND p_exit_price > p_entry_price)
-     OR (v_direction = 'SELL' AND p_exit_price < p_entry_price) THEN
+  ELSIF (v_direction = 'BUY' AND v_safe_exit > v_safe_entry)
+     OR (v_direction = 'SELL' AND v_safe_exit < v_safe_entry) THEN
     v_result := 'WIN';
     v_pnl := round((v_safe_amount * (v_safe_payout / 100.0))::numeric, 2);
   ELSE
@@ -413,10 +529,16 @@ BEGIN
     v_pnl := -v_safe_amount;
   END IF;
 
-  IF v_profile.live_balance = 0
-     AND v_profile.wins = 0
-     AND v_profile.losses = 0
-     AND v_profile.total_turnover = 0
+  -- Never overwrite a live_balance = 0 profile with p_seed_balance when stake was already deducted!
+  -- That would erroneously re-credit an all-in stake before adding WIN/DRAW return.
+  IF v_was_inserted THEN
+    v_base_balance := round(greatest(0, coalesce(v_profile.live_balance, p_seed_balance, 0))::numeric, 2);
+  ELSIF NOT coalesce(p_stake_already_deducted, true)
+     AND coalesce(v_profile.live_balance, 0) = 0
+     AND coalesce(v_profile.ledger_updated_at, 0) = 0
+     AND coalesce(v_profile.wins, 0) = 0
+     AND coalesce(v_profile.losses, 0) = 0
+     AND coalesce(v_profile.total_turnover, 0) = 0
      AND coalesce(p_seed_balance, 0) > 0 THEN
     v_base_balance := round(p_seed_balance::numeric, 2);
   ELSE
@@ -439,7 +561,16 @@ BEGIN
 
   UPDATE public.profiles
   SET
-    email = coalesce(v_clean_email, email),
+    email = CASE
+      WHEN v_clean_email IS NOT NULL
+       AND coalesce(lower(trim(email)), '') <> v_clean_email
+       AND NOT EXISTS (
+         SELECT 1 FROM public.profiles p2
+         WHERE p2.id <> v_target_user_id AND lower(p2.email) = v_clean_email
+       )
+      THEN v_clean_email
+      ELSE email
+    END,
     display_name = v_clean_name,
     country = v_clean_country,
     live_balance = v_new_balance,
@@ -451,14 +582,14 @@ BEGIN
       (
         SELECT jsonb_agg(elem)
         FROM jsonb_array_elements(coalesce(pending_live_trades, '[]'::jsonb)) AS elem
-        WHERE elem->>'id' IS DISTINCT FROM p_trade_id
+        WHERE elem->>'id' IS DISTINCT FROM trim(p_trade_id)
       ),
       '[]'::jsonb
     ),
     is_public_leaderboard = true,
-    ledger_updated_at = greatest(ledger_updated_at, v_settled_ms),
+    ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_settled_ms),
     updated_at = now()
-  WHERE id = p_user_id
+  WHERE id = v_target_user_id
   RETURNING * INTO v_profile;
 
   INSERT INTO public.trades (
@@ -466,16 +597,16 @@ BEGIN
     entry_price, exit_price, result, pnl, balance_after, opened_at, expires_at, settled_at
   )
   VALUES (
-    p_trade_id,
-    p_user_id,
+    trim(p_trade_id),
+    v_target_user_id,
     v_clean_email,
     coalesce(NULLIF(trim(p_symbol), ''), 'EURUSD_OTC'),
     coalesce(NULLIF(trim(p_pair), ''), 'EUR/USD (OTC)'),
     v_direction,
     v_safe_amount,
     v_safe_payout,
-    p_entry_price,
-    p_exit_price,
+    v_safe_entry,
+    v_safe_exit,
     v_result,
     v_pnl,
     v_new_balance,
@@ -483,21 +614,26 @@ BEGIN
     p_expires_at,
     v_settled_ms
   )
+  ON CONFLICT (id) DO NOTHING
   RETURNING * INTO v_existing_trade;
+
+  IF v_existing_trade.id IS NULL THEN
+    SELECT * INTO v_existing_trade FROM public.trades WHERE id = trim(p_trade_id);
+  END IF;
 
   INSERT INTO public.daily_balances (
     id, user_id, date_key, opening_balance, closing_balance, net_pnl, trades_count
   )
   VALUES (
     v_daily_id,
-    p_user_id,
+    v_target_user_id,
     v_date_key,
     v_opening_balance,
     v_new_balance,
     v_pnl,
     1
   )
-  ON CONFLICT (id) DO UPDATE SET
+  ON CONFLICT (user_id, date_key) DO UPDATE SET
     closing_balance = EXCLUDED.closing_balance,
     net_pnl = round((public.daily_balances.net_pnl + EXCLUDED.net_pnl)::numeric, 2),
     trades_count = public.daily_balances.trades_count + 1,
@@ -510,7 +646,7 @@ BEGIN
   VALUES (
     v_lb_id,
     v_date_key,
-    p_user_id,
+    v_target_user_id,
     v_clean_name,
     v_clean_country,
     v_pnl,
@@ -519,7 +655,7 @@ BEGIN
     v_safe_amount,
     true
   )
-  ON CONFLICT (id) DO UPDATE SET
+  ON CONFLICT (day_key, user_id) DO UPDATE SET
     display_name = EXCLUDED.display_name,
     country = EXCLUDED.country,
     net_profit_usd = round((public.leaderboard_daily.net_profit_usd + EXCLUDED.net_profit_usd)::numeric, 2),
@@ -541,6 +677,107 @@ BEGIN
   );
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION public.apply_wallet_delta_atomic(
+  p_user_id text,
+  p_delta numeric,
+  p_email text DEFAULT NULL,
+  p_display_name text DEFAULT 'Trader',
+  p_country text DEFAULT 'BD'
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_profile public.profiles%ROWTYPE;
+  v_target_user_id text;
+  v_clean_email text;
+  v_clean_name text;
+  v_clean_country text;
+  v_base numeric;
+  v_new numeric;
+  v_now_ms bigint;
+BEGIN
+  IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
+    RETURN jsonb_build_object('ok', true, 'probe', true);
+  END IF;
+
+  v_target_user_id := trim(p_user_id);
+  v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
+  v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
+  v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
+  v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = v_target_user_id FOR UPDATE;
+  IF NOT FOUND AND v_clean_email IS NOT NULL THEN
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE lower(email) = v_clean_email
+    ORDER BY (ledger_updated_at > 0 OR live_balance > 0 OR wins + losses > 0) DESC,
+             ledger_updated_at DESC,
+             updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+    IF FOUND THEN
+      v_target_user_id := v_profile.id;
+    END IF;
+  END IF;
+
+  IF NOT FOUND THEN
+    INSERT INTO public.profiles (
+      id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+    )
+    VALUES (
+      v_target_user_id,
+      v_clean_email,
+      v_clean_name,
+      v_clean_country,
+      'LIVE',
+      round(greatest(0, coalesce(p_delta, 0))::numeric, 2),
+      v_now_ms
+    )
+    ON CONFLICT DO NOTHING;
+
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE id = v_target_user_id
+       OR (v_clean_email IS NOT NULL AND lower(email) = v_clean_email)
+    ORDER BY (id = v_target_user_id) DESC, ledger_updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+
+    RETURN jsonb_build_object(
+      'ok', true,
+      'new_balance', round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2),
+      'profile', to_jsonb(v_profile)
+    );
+  END IF;
+
+  v_base := round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2);
+  v_new := round(greatest(0, v_base + coalesce(p_delta, 0))::numeric, 2);
+
+  UPDATE public.profiles
+  SET
+    live_balance = v_new,
+    ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_now_ms),
+    updated_at = now()
+  WHERE id = v_target_user_id
+  RETURNING * INTO v_profile;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'new_balance', v_new,
+    'profile', to_jsonb(v_profile)
+  );
+END;
+$$;
+
+-- Remove any legacy test-connection probe artifacts if present
+DELETE FROM public.trades WHERE id = '__probe__' OR user_id = '__connection_probe__';
+DELETE FROM public.daily_balances WHERE user_id = '__connection_probe__';
+DELETE FROM public.leaderboard_daily WHERE user_id = '__connection_probe__';
+DELETE FROM public.profiles WHERE id = '__connection_probe__';
 
 -- 11. Disable RLS for seamless client + admin operation
 ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;
@@ -803,12 +1040,24 @@ export async function testSupabaseConnection(): Promise<SupabaseConnectionCheckR
 
     let rpcSettleReady = false;
     try {
-      const { error: rpcErr } = await client.rpc('settle_trade_atomic', {
+      const { data: rpcData, error: rpcErr } = await client.rpc('settle_trade_atomic', {
         p_user_id: '__connection_probe__',
         p_trade_id: '__probe__',
       });
       if (!rpcErr) {
         rpcSettleReady = true;
+        const isSafeProbe =
+          rpcData &&
+          typeof rpcData === 'object' &&
+          (rpcData as { probe?: unknown }).probe === true;
+        if (!isSafeProbe) {
+          void Promise.allSettled([
+            client.from('trades').delete().eq('id', '__probe__'),
+            client.from('daily_balances').delete().eq('user_id', '__connection_probe__'),
+            client.from('leaderboard_daily').delete().eq('user_id', '__connection_probe__'),
+            client.from('profiles').delete().eq('id', '__connection_probe__'),
+          ]);
+        }
       } else {
         const msg = (rpcErr.message || '').toLowerCase();
         const missingFn =

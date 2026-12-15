@@ -115,6 +115,7 @@ import {
   type SupabaseConnectionCheckResult,
 } from '../lib/supabase';
 import {
+  applyWalletDeltaToSupabaseUser,
   deleteBonusCodeFromSupabase,
   deleteNotificationFromSupabase,
   deletePaymentMethodFromSupabase,
@@ -1115,7 +1116,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             exported.otcControls,
             exported.settingsUpdatedAt
           ),
-          syncAdminUsersToSupabase(exported.traders),
+          syncAdminUsersToSupabase(exported.traders, { skipLiveBalanceOverwrite: true }),
           syncWalletRequestsToSupabase(exported.walletRequests ?? []),
           syncAllNotificationsToSupabase(exported.notifications ?? []),
           syncAllBonusCodesToSupabase(exported.bonusCodes ?? []),
@@ -1861,7 +1862,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const exported = await fetchServerCloudExport(adminToken);
         const match = exported.traders.find((u) => u.id === traderId);
         if (match) {
-          await syncAdminUsersToSupabase([match]);
+          await syncAdminUsersToSupabase([match], { skipLiveBalanceOverwrite: true });
         }
         setCloudLastSyncedAt(Date.now());
       }
@@ -2363,7 +2364,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
         }
         if (data.exportTrader) {
-          cloudTasks.push(syncAdminUsersToSupabase([data.exportTrader]));
+          if (action === 'approve' && data.request) {
+            const totalCredited =
+              Math.round((data.request.amount + (data.request.bonusAmount ?? 0)) * 100) / 100;
+            cloudTasks.push(
+              applyWalletDeltaToSupabaseUser({
+                uid: data.exportTrader.id,
+                email: data.exportTrader.email,
+                deltaUsd: totalCredited,
+                displayName: data.exportTrader.fullName,
+                country: data.exportTrader.country,
+              })
+            );
+          }
+          cloudTasks.push(
+            syncAdminUsersToSupabase([data.exportTrader], { skipLiveBalanceOverwrite: true })
+          );
           cloudTasks.push(
             syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
@@ -2371,6 +2387,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
               depositedMethodIds: data.exportTrader.depositedMethodIds,
               depositRequest: data.request,
+              skipLiveBalanceOverwrite: true,
             })
           );
         }
@@ -2440,7 +2457,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
         }
         if (data.exportTrader) {
-          cloudTasks.push(syncAdminUsersToSupabase([data.exportTrader]));
+          if (action === 'reject' && data.request) {
+            cloudTasks.push(
+              applyWalletDeltaToSupabaseUser({
+                uid: data.exportTrader.id,
+                email: data.exportTrader.email,
+                deltaUsd: data.request.amount,
+                displayName: data.exportTrader.fullName,
+                country: data.exportTrader.country,
+              })
+            );
+          }
+          cloudTasks.push(
+            syncAdminUsersToSupabase([data.exportTrader], { skipLiveBalanceOverwrite: true })
+          );
           cloudTasks.push(
             syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
@@ -2448,6 +2478,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
               depositedMethodIds: data.exportTrader.depositedMethodIds,
               withdrawalRequest: data.request,
+              skipLiveBalanceOverwrite: true,
             })
           );
         }

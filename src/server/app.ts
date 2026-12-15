@@ -1515,7 +1515,7 @@ export async function createBrokerApp(
             saveUsersToDisk();
           }
         }
-        // Supabase profiles & trades take precedence over legacy Firestore snapshots
+        // Supabase profiles & trades take precedence over legacy Firestore snapshots when newer or uninitialized
         if (sbSnapshot) {
           const sbHasActivity =
             sbSnapshot.wins + sbSnapshot.losses > 0 ||
@@ -1531,22 +1531,47 @@ export async function createBrokerApp(
                 sbSnapshot.withdrawals
               );
             }
-            const sbClosedIds = new Set(sbSnapshot.liveClosedTrades.map((t) => t.id));
-            if (sbSnapshot.liveClosedTrades.length > 0) {
-              user.account.live.closedTrades = sbSnapshot.liveClosedTrades;
+            const mergedClosedMap = new Map<string, ClosedTrade>();
+            for (const t of user.account.live.closedTrades) mergedClosedMap.set(t.id, t);
+            for (const t of sbSnapshot.liveClosedTrades) mergedClosedMap.set(t.id, t);
+            const mergedClosed = Array.from(mergedClosedMap.values())
+              .sort((a, b) => b.settledAt - a.settledAt)
+              .slice(0, 500);
+            if (mergedClosed.length > 0) {
+              user.account.live.closedTrades = mergedClosed;
             }
-            user.account.live.activeTrades = sbSnapshot.pendingLiveTrades.filter(
-              (t) => !sbClosedIds.has(t.id)
-            );
-            user.account.live.balance = computeAvailableLiveBalance(
-              sbSnapshot.account.liveBalance,
-              user.account.live.activeTrades
-            );
-            user.account.activeMode = sbSnapshot.account.activeMode;
-            user.account.ledgerUpdatedAt = Math.max(
-              user.account.ledgerUpdatedAt ?? 0,
-              sbSnapshot.account.ledgerUpdatedAt
-            );
+            const allClosedIds = new Set(user.account.live.closedTrades.map((t) => t.id));
+            const sbUpdatedAt = sbSnapshot.account.ledgerUpdatedAt ?? 0;
+            const localUpdatedAt = user.account.ledgerUpdatedAt ?? 0;
+            const shouldAdoptSbBalanceAndMode =
+              localUpdatedAt === 0 || sbUpdatedAt >= localUpdatedAt;
+
+            if (shouldAdoptSbBalanceAndMode) {
+              const activeById = new Map<string, ActiveTrade>();
+              for (const t of sbSnapshot.pendingLiveTrades) {
+                if (!allClosedIds.has(t.id)) {
+                  activeById.set(t.id, { ...t, stakeDeducted: true });
+                }
+              }
+              for (const t of user.account.live.activeTrades) {
+                if (!allClosedIds.has(t.id) && !activeById.has(t.id) && t.openedAt > sbUpdatedAt) {
+                  activeById.set(t.id, t);
+                }
+              }
+              user.account.live.activeTrades = Array.from(activeById.values()).sort(
+                (a, b) => b.openedAt - a.openedAt
+              );
+              user.account.live.balance = computeAvailableLiveBalance(
+                sbSnapshot.account.liveBalance,
+                user.account.live.activeTrades
+              );
+              user.account.activeMode = sbSnapshot.account.activeMode;
+              user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, sbUpdatedAt);
+            } else {
+              user.account.live.activeTrades = user.account.live.activeTrades.filter(
+                (t) => !allClosedIds.has(t.id)
+              );
+            }
             if (sbSnapshot.transactions.length > 0) {
               mergeCloudUserSubcollectionsIntoLocal(user, {
                 transactions: sbSnapshot.transactions,
@@ -2158,7 +2183,8 @@ export async function createBrokerApp(
             quotexUserDoc.balance > 0;
           if (
             quotexHasActivity &&
-            (quotexUpdatedAt >= localUpdatedAt || !cloudUserAccount)
+            quotexUpdatedAt >= localUpdatedAt &&
+            (!cloudUserAccount || quotexUpdatedAt >= (cloudUserAccount.ledgerUpdatedAt ?? 0))
           ) {
             user.account.live.balance = computeAvailableLiveBalance(
               quotexUserDoc.balance,
@@ -2183,22 +2209,54 @@ export async function createBrokerApp(
                 sbSnapshot.withdrawals
               );
             }
-            const sbClosedIds = new Set(sbSnapshot.liveClosedTrades.map((t) => t.id));
-            if (sbSnapshot.liveClosedTrades.length > 0) {
-              user.account.live.closedTrades = sbSnapshot.liveClosedTrades;
+            const mergedClosedMap = new Map<string, ClosedTrade>();
+            for (const t of user.account.live.closedTrades) mergedClosedMap.set(t.id, t);
+            for (const t of sbSnapshot.liveClosedTrades) mergedClosedMap.set(t.id, t);
+            const mergedClosed = Array.from(mergedClosedMap.values())
+              .sort((a, b) => b.settledAt - a.settledAt)
+              .slice(0, 500);
+            if (mergedClosed.length > 0) {
+              user.account.live.closedTrades = mergedClosed;
             }
-            user.account.live.activeTrades = sbSnapshot.pendingLiveTrades.filter(
-              (t) => !sbClosedIds.has(t.id)
-            );
-            user.account.live.balance = computeAvailableLiveBalance(
-              sbSnapshot.account.liveBalance,
-              user.account.live.activeTrades
-            );
-            user.account.activeMode = sbSnapshot.account.activeMode;
-            user.account.ledgerUpdatedAt = Math.max(
-              user.account.ledgerUpdatedAt ?? 0,
-              sbSnapshot.account.ledgerUpdatedAt
-            );
+            const allClosedIds = new Set(user.account.live.closedTrades.map((t) => t.id));
+            const sbUpdatedAt = sbSnapshot.account.ledgerUpdatedAt ?? 0;
+            const localUpdatedAt = user.account.ledgerUpdatedAt ?? 0;
+            const shouldAdoptSbBalanceAndMode =
+              localUpdatedAt === 0 || sbUpdatedAt >= localUpdatedAt;
+
+            if (shouldAdoptSbBalanceAndMode) {
+              const activeById = new Map<string, ActiveTrade>();
+              for (const t of sbSnapshot.pendingLiveTrades) {
+                if (!allClosedIds.has(t.id)) {
+                  activeById.set(t.id, { ...t, stakeDeducted: true });
+                }
+              }
+              for (const t of user.account.live.activeTrades) {
+                if (!allClosedIds.has(t.id) && !activeById.has(t.id) && t.openedAt > sbUpdatedAt) {
+                  activeById.set(t.id, t);
+                }
+              }
+              user.account.live.activeTrades = Array.from(activeById.values()).sort(
+                (a, b) => b.openedAt - a.openedAt
+              );
+              user.account.live.balance = computeAvailableLiveBalance(
+                sbSnapshot.account.liveBalance,
+                user.account.live.activeTrades
+              );
+              user.account.activeMode = sbSnapshot.account.activeMode;
+              user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, sbUpdatedAt);
+            } else {
+              user.account.live.activeTrades = user.account.live.activeTrades.filter(
+                (t) => !allClosedIds.has(t.id)
+              );
+            }
+            if (sbSnapshot.transactions.length > 0) {
+              mergeCloudUserSubcollectionsIntoLocal(user, {
+                transactions: sbSnapshot.transactions,
+                demoClosedTrades: [],
+                liveClosedTrades: [],
+              });
+            }
             saveUsersToDisk();
           }
         }
@@ -2421,6 +2479,8 @@ export async function createBrokerApp(
       settled.newlyClosedDemo,
       settled.newlyClosedLive
     );
+    const fbAuthMode = verifiedFirebaseRequestAuth.get(req);
+    if (fbAuthMode) userCloudHydrationCache.delete(fbAuthMode.uid);
     res.json({
       accountMode: mode,
       state: toAccountState(ctx.account, ctx.label),
@@ -2648,15 +2708,6 @@ export async function createBrokerApp(
 
   app.post('/api/trades', async (req, res) => {
     maybeLazyStepMarkets();
-    await hydrateAuthenticatedUserFromHeaders(req);
-    const ctx = getActiveAccountContext(req);
-    const settled = await settleExpiredTradesForAccount(
-      ctx.account,
-      ctx.persist,
-      undefined,
-      ctx.user?.id
-    );
-
     const {
       symbol,
       direction,
@@ -2665,7 +2716,20 @@ export async function createBrokerApp(
       entryPrice,
       clientTradeId,
       clientOpenedAt,
+      cloudStakeDeducted,
+      cloudBalanceAfter,
+      cloudLedgerUpdatedAt,
     } = req.body ?? {};
+    const alreadyDeductedInSupabase = cloudStakeDeducted === true;
+    await hydrateAuthenticatedUserFromHeaders(req, alreadyDeductedInSupabase);
+    const ctx = getActiveAccountContext(req);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      undefined,
+      ctx.user?.id
+    );
+
     const validClientTradeId =
       typeof clientTradeId === 'string' && CLIENT_TRADE_ID_PATTERN.test(clientTradeId)
         ? clientTradeId
@@ -2680,6 +2744,14 @@ export async function createBrokerApp(
         });
         return;
       }
+      const existingClosed = ctx.ledger.closedTrades.find((t) => t.id === validClientTradeId);
+      if (existingClosed) {
+        res.status(200).json({
+          duplicate: true,
+          state: toAccountState(ctx.account, ctx.label),
+        });
+        return;
+      }
     }
 
     const parsedAmount = typeof amount === 'number' ? Math.round(amount * 100) / 100 : Number.NaN;
@@ -2687,13 +2759,27 @@ export async function createBrokerApp(
     const marketEnabled = isValidAssetSymbol(symbol) ? isMarketEnabled(symbol) : true;
     const fxStatus = isForexMarketOpenUtc();
 
+    const cloudPostOpenBalance =
+      typeof cloudBalanceAfter === 'number' && Number.isFinite(cloudBalanceAfter) && cloudBalanceAfter >= 0
+        ? Math.round(cloudBalanceAfter * 100) / 100
+        : null;
+    const alreadyCloudDeductedLive =
+      alreadyDeductedInSupabase && ctx.account.activeMode === 'LIVE';
+    const balanceForValidation =
+      alreadyCloudDeductedLive && Number.isFinite(parsedAmount) && parsedAmount > 0
+        ? Math.round(
+            (cloudPostOpenBalance !== null ? cloudPostOpenBalance + parsedAmount : ctx.ledger.balance + parsedAmount) *
+              100
+          ) / 100
+        : ctx.ledger.balance;
+
     const validation = validateTradeOrder({
       symbol,
       direction,
       amount: parsedAmount,
       durationSeconds,
       entryPrice: parsedEntry,
-      balance: ctx.ledger.balance,
+      balance: balanceForValidation,
       marketEnabled,
       forexMarketOpen: fxStatus.open,
     });
@@ -2724,11 +2810,8 @@ export async function createBrokerApp(
       typeof clientOpenedAt === 'number' && Number.isFinite(clientOpenedAt)
         ? Math.max(serverNow - 4000, Math.min(serverNow + 500, Math.round(clientOpenedAt)))
         : serverNow;
-    const idAlreadyClosed =
-      validClientTradeId !== null &&
-      ctx.ledger.closedTrades.some((t) => t.id === validClientTradeId);
     const trade: ActiveTrade = {
-      id: validClientTradeId && !idAlreadyClosed ? validClientTradeId : `tr-${crypto.randomUUID()}`,
+      id: validClientTradeId ?? `tr-${crypto.randomUUID()}`,
       symbol,
       pair: asset.pair,
       direction,
@@ -2741,7 +2824,13 @@ export async function createBrokerApp(
       stakeDeducted: true,
     };
 
-    ctx.ledger.balance = Math.round((ctx.ledger.balance - parsedAmount) * 100) / 100;
+    if (alreadyCloudDeductedLive) {
+      if (cloudPostOpenBalance !== null) {
+        ctx.ledger.balance = cloudPostOpenBalance;
+      }
+    } else {
+      ctx.ledger.balance = Math.round((ctx.ledger.balance - parsedAmount) * 100) / 100;
+    }
     ctx.ledger.activeTrades = [trade, ...ctx.ledger.activeTrades];
     if (
       ctx.account.activeMode === 'LIVE' ||
@@ -2750,8 +2839,20 @@ export async function createBrokerApp(
       hasRealLiveDebitOrTradeActivity(ctx.account)
     ) {
       touchUserLedger(ctx.account);
+      if (
+        typeof cloudLedgerUpdatedAt === 'number' &&
+        Number.isFinite(cloudLedgerUpdatedAt) &&
+        cloudLedgerUpdatedAt > 0
+      ) {
+        ctx.account.ledgerUpdatedAt = Math.max(
+          ctx.account.ledgerUpdatedAt ?? 0,
+          Math.floor(cloudLedgerUpdatedAt)
+        );
+      }
     }
     ctx.persist();
+    const fbAuthTrade = verifiedFirebaseRequestAuth.get(req);
+    if (fbAuthTrade) userCloudHydrationCache.delete(fbAuthTrade.uid);
     if (ctx.account.activeMode === 'LIVE' || settled.newlyClosedLive.length > 0) {
       await persistTradeMutationToCloudIfVerified(
         req,
@@ -2784,6 +2885,8 @@ export async function createBrokerApp(
       ctx.user?.id,
       { clientSettledTrades }
     );
+    const fbAuthSettle = verifiedFirebaseRequestAuth.get(req);
+    if (fbAuthSettle) userCloudHydrationCache.delete(fbAuthSettle.uid);
     if (settled.newlyClosedLive.length > 0) {
       await persistTradeMutationToCloudIfVerified(
         req,
@@ -3149,6 +3252,7 @@ export async function createBrokerApp(
     ctx.persist();
 
     const fbAuth = verifiedFirebaseRequestAuth.get(req);
+    if (fbAuth) userCloudHydrationCache.delete(fbAuth.uid);
     const walletSyncPromise =
       fbAuth && ctx.user
         ? syncUserWalletMutationWithIdTokenRest({
@@ -4084,6 +4188,26 @@ export async function createBrokerApp(
 
   app.post('/api/admin/deposits/:id/approve', requireAdmin, async (req, res) => {
     await hydratePlatformFromCloud();
+    const pendingDep = getAllAdminRequests().deposits.find((d) => d.id === req.params.id);
+    if (pendingDep && pendingDep.userId !== 'guest' && isServerSupabaseConfigured()) {
+      const targetBefore =
+        findUserById(pendingDep.userId) ?? findUserByEmail(pendingDep.userEmail);
+      const sbSnap = await fetchUserProfileAndTradesFromSupabaseRest(
+        pendingDep.userId,
+        pendingDep.userEmail
+      ).catch(() => null);
+      if (targetBefore && sbSnap) {
+        const sbAt = sbSnap.account.ledgerUpdatedAt ?? 0;
+        const localAt = targetBefore.account.ledgerUpdatedAt ?? 0;
+        if (localAt === 0 || sbAt >= localAt) {
+          targetBefore.account.live.balance = computeAvailableLiveBalance(
+            sbSnap.account.liveBalance,
+            targetBefore.account.live.activeTrades
+          );
+          targetBefore.account.ledgerUpdatedAt = Math.max(localAt, sbAt);
+        }
+      }
+    }
     const result = reviewDepositRequest({
       requestId: req.params.id,
       decision: 'APPROVED',
@@ -4099,6 +4223,10 @@ export async function createBrokerApp(
       result.request.userId !== 'guest'
         ? findUserById(result.request.userId) ?? findUserByEmail(result.request.userEmail)
         : undefined;
+    if (targetUser) {
+      const targetUid = userFirebaseUidByEmail.get(canonicalizeEmail(targetUser.email));
+      if (targetUid) userCloudHydrationCache.delete(targetUid);
+    }
     const liveBalance = targetUser ? targetUser.account.live.balance : store.live.balance;
     const methodLabel =
       resolvePaymentMethod(result.request.methodId, result.request.network)?.label ??
@@ -4298,6 +4426,26 @@ export async function createBrokerApp(
 
   app.post('/api/admin/withdrawals/:id/reject', requireAdmin, async (req, res) => {
     await hydratePlatformFromCloud();
+    const pendingWd = getAllAdminRequests().withdrawals.find((w) => w.id === req.params.id);
+    if (pendingWd && pendingWd.userId !== 'guest' && isServerSupabaseConfigured()) {
+      const targetBefore =
+        findUserById(pendingWd.userId) ?? findUserByEmail(pendingWd.userEmail);
+      const sbSnap = await fetchUserProfileAndTradesFromSupabaseRest(
+        pendingWd.userId,
+        pendingWd.userEmail
+      ).catch(() => null);
+      if (targetBefore && sbSnap) {
+        const sbAt = sbSnap.account.ledgerUpdatedAt ?? 0;
+        const localAt = targetBefore.account.ledgerUpdatedAt ?? 0;
+        if (localAt === 0 || sbAt >= localAt) {
+          targetBefore.account.live.balance = computeAvailableLiveBalance(
+            sbSnap.account.liveBalance,
+            targetBefore.account.live.activeTrades
+          );
+          targetBefore.account.ledgerUpdatedAt = Math.max(localAt, sbAt);
+        }
+      }
+    }
     const result = reviewWithdrawalRequest({
       requestId: req.params.id,
       decision: 'REJECTED',
@@ -4313,6 +4461,10 @@ export async function createBrokerApp(
       result.request.userId !== 'guest'
         ? findUserById(result.request.userId) ?? findUserByEmail(result.request.userEmail)
         : undefined;
+    if (targetRejectWdUser) {
+      const targetUid = userFirebaseUidByEmail.get(canonicalizeEmail(targetRejectWdUser.email));
+      if (targetUid) userCloudHydrationCache.delete(targetUid);
+    }
     const exportTrader = targetRejectWdUser
       ? getAdminCloudExportTraderById(targetRejectWdUser.id)
       : null;

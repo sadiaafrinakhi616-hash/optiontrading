@@ -928,5 +928,87 @@ test('GET /api/admin/status exposes cloudDatabase metadata and POST /api/admin/c
   }
 });
 
+test('POST /api/trades honors cloudStakeDeducted and cloudBalanceAfter without double-deducting LIVE balance', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-cloud-deduct-test-'));
+  const prevDataDir = process.env.OT_DATA_DIR;
+  process.env.OT_DATA_DIR = tempDir;
 
+  try {
+    const authStore = await import('./authStore.ts');
+    const platformStore = await import('./platformStore.ts');
+    authStore.reloadUsersFromDisk();
+    platformStore.reloadPlatformDataFromDisk();
 
+    const { createBrokerApp } = await import('./app.ts');
+    const { app } = await createBrokerApp({ serverless: false });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+      const traderEmail = `clouddeduct.${Date.now()}@gmail.com`;
+
+      const signupRes = await fetch(`${base}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Live Cloud Trader',
+          email: traderEmail,
+          password: 'StrongPassword123!',
+          confirmPassword: 'StrongPassword123!',
+          country: 'Bangladesh',
+        }),
+      });
+      assert.equal(signupRes.status, 201);
+      const { token } = (await signupRes.json()) as { token: string };
+
+      const stored = authStore.findUserByEmail(traderEmail);
+      assert.ok(stored);
+      stored.account.live.balance = 100;
+      stored.account.activeMode = 'LIVE';
+      stored.account.ledgerUpdatedAt = Date.now();
+      authStore.saveUsersToDisk();
+
+      // Simulate Supabase RPC already deducting $25 (leaving $75) before /api/trades runs
+      const tradeId = `tr-${Date.now().toString(36)}-cldded01`;
+      const cloudPostOpenBalance = 75;
+      const cloudTs = Date.now() + 50;
+      const openRes = await fetch(`${base}/api/trades`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          symbol: 'EURUSD_OTC',
+          direction: 'UP',
+          amount: 25,
+          durationSeconds: 60,
+          entryPrice: 1.09135,
+          clientTradeId: tradeId,
+          clientOpenedAt: Date.now(),
+          cloudStakeDeducted: true,
+          cloudBalanceAfter: cloudPostOpenBalance,
+          cloudLedgerUpdatedAt: cloudTs,
+        }),
+      });
+      assert.equal(openRes.status, 201);
+      const openJson = (await openRes.json()) as {
+        trade: { id: string };
+        state: { liveBalance: number; balance: number; ledgerUpdatedAt?: number };
+      };
+      assert.equal(openJson.trade.id, tradeId);
+      assert.equal(openJson.state.liveBalance, 75);
+      assert.equal(openJson.state.balance, 75);
+      assert.ok((openJson.state.ledgerUpdatedAt ?? 0) >= cloudTs);
+    } finally {
+      server.close();
+    }
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

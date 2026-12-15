@@ -123,6 +123,25 @@ function toNum(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function safeFiniteBalance(val: unknown, fallback: number): number {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return roundUsd(Math.max(0, val));
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) {
+      return roundUsd(Math.max(0, parsed));
+    }
+  }
+  return roundUsd(Math.max(0, fallback));
+}
+
+function encodePostgrestInList(values: readonly string[]): string {
+  return values
+    .map((v) => `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
+    .join(',');
+}
+
 function normalizeEmail(email?: string | null): string | undefined {
   if (typeof email !== 'string' || !email.trim()) return undefined;
   const clean = email.trim().toLowerCase().slice(0, 160);
@@ -546,91 +565,100 @@ async function resolveProfileRows(
   const cleanEmail = normalizeEmail(params.email);
   const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
 
-  const queries: Promise<unknown>[] = [];
-  if (cleanId) {
-    queries.push(
-      Promise.resolve(client.from('profiles').select('*').eq('id', cleanId).limit(5))
-    );
-  }
-  if (cleanEmail) {
-    const candidateEmails = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
-    queries.push(
-      Promise.resolve(client.from('profiles').select('*').in('email', candidateEmails).limit(10))
-    );
-  }
-
-  const byId = new Map<string, Record<string, unknown>>();
-  const results = await Promise.all(queries);
-  for (const res of results) {
-    const typed = res as { data?: unknown; error?: unknown } | null;
-    if (typed && !typed.error && Array.isArray(typed.data)) {
-      for (const raw of typed.data as Record<string, unknown>[]) {
-        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-        if (id) byId.set(id, raw);
-      }
+  try {
+    const queries: Promise<unknown>[] = [];
+    if (cleanId) {
+      queries.push(
+        Promise.resolve(client.from('profiles').select('*').eq('id', cleanId).limit(5))
+      );
     }
-  }
-
-  // Fallback Gmail dot-variant check if exact/canonical missed
-  if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
-    const { data: gmailRows, error: gmailErr } = await client
-      .from('profiles')
-      .select('*')
-      .ilike('email', '%@gmail.com')
-      .limit(250);
-    if (!gmailErr && Array.isArray(gmailRows)) {
-      for (const raw of gmailRows as Record<string, unknown>[]) {
-        const rowEmail = normalizeEmail(raw.email as string | undefined);
-        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-        if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
-          byId.set(id, raw);
-        }
-      }
+    if (cleanEmail) {
+      const candidateEmails = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+      queries.push(
+        Promise.resolve(client.from('profiles').select('*').in('email', candidateEmails).limit(10))
+      );
     }
-  }
 
-  // If we initially only had cleanId and found an email on that row, check sibling rows for that email
-  if (!cleanEmail && byId.size > 0) {
-    const firstRow = Array.from(byId.values())[0];
-    const discoveredEmail = normalizeEmail(firstRow.email as string | undefined);
-    if (discoveredEmail) {
-      const discoveredCanon = canonicalizeEmail(discoveredEmail);
-      const candidates = Array.from(new Set([discoveredEmail, discoveredCanon].filter(Boolean)));
-      const { data: siblingRows } = await client
-        .from('profiles')
-        .select('*')
-        .in('email', candidates)
-        .limit(10);
-      if (Array.isArray(siblingRows)) {
-        for (const raw of siblingRows as Record<string, unknown>[]) {
+    const byId = new Map<string, Record<string, unknown>>();
+    const results = await Promise.all(queries);
+    for (const res of results) {
+      const typed = res as { data?: unknown; error?: unknown } | null;
+      if (typed && !typed.error && Array.isArray(typed.data)) {
+        for (const raw of typed.data as Record<string, unknown>[]) {
           const id = typeof raw.id === 'string' ? raw.id.trim() : '';
           if (id) byId.set(id, raw);
         }
       }
     }
+
+    // Fallback Gmail dot-variant check if exact/canonical missed
+    if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
+      const { data: gmailRows, error: gmailErr } = await client
+        .from('profiles')
+        .select('*')
+        .ilike('email', '%@gmail.com')
+        .limit(250);
+      if (!gmailErr && Array.isArray(gmailRows)) {
+        for (const raw of gmailRows as Record<string, unknown>[]) {
+          const rowEmail = normalizeEmail(raw.email as string | undefined);
+          const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+          if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+            byId.set(id, raw);
+          }
+        }
+      }
+    }
+
+    // If we initially only had cleanId and found an email on that row, check sibling rows for that email
+    if (!cleanEmail && byId.size > 0) {
+      const firstRow = Array.from(byId.values())[0];
+      const discoveredEmail = normalizeEmail(firstRow.email as string | undefined);
+      if (discoveredEmail) {
+        const discoveredCanon = canonicalizeEmail(discoveredEmail);
+        const candidates = Array.from(new Set([discoveredEmail, discoveredCanon].filter(Boolean)));
+        const { data: siblingRows } = await client
+          .from('profiles')
+          .select('*')
+          .in('email', candidates)
+          .limit(10);
+        if (Array.isArray(siblingRows)) {
+          for (const raw of siblingRows as Record<string, unknown>[]) {
+            const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+            if (id) byId.set(id, raw);
+          }
+        }
+      }
+    }
+
+    const allRows = Array.from(byId.values());
+    const primary = pickAuthoritativeProfileRow(allRows);
+    const allIds = Array.from(
+      new Set([
+        ...(cleanId ? [cleanId] : []),
+        ...allRows
+          .map((r) => (typeof r.id === 'string' ? r.id.trim() : ''))
+          .filter((id) => id.length > 0),
+      ])
+    );
+    const allEmails = Array.from(
+      new Set([
+        ...(cleanEmail ? [cleanEmail] : []),
+        ...(canonEmail ? [canonEmail] : []),
+        ...allRows
+          .map((r) => normalizeEmail(r.email as string | undefined))
+          .filter((em): em is string => Boolean(em)),
+      ])
+    );
+
+    return { primary, allRows, allIds, allEmails };
+  } catch {
+    return {
+      primary: null,
+      allRows: [],
+      allIds: cleanId ? [cleanId] : [],
+      allEmails: Array.from(new Set([cleanEmail, canonEmail].filter((e): e is string => Boolean(e)))),
+    };
   }
-
-  const allRows = Array.from(byId.values());
-  const primary = pickAuthoritativeProfileRow(allRows);
-  const allIds = Array.from(
-    new Set([
-      ...(cleanId ? [cleanId] : []),
-      ...allRows
-        .map((r) => (typeof r.id === 'string' ? r.id.trim() : ''))
-        .filter((id) => id.length > 0),
-    ])
-  );
-  const allEmails = Array.from(
-    new Set([
-      ...(cleanEmail ? [cleanEmail] : []),
-      ...(canonEmail ? [canonEmail] : []),
-      ...allRows
-        .map((r) => normalizeEmail(r.email as string | undefined))
-        .filter((em): em is string => Boolean(em)),
-    ])
-  );
-
-  return { primary, allRows, allIds, allEmails };
 }
 
 async function resolveProfileRow(
@@ -656,50 +684,54 @@ export async function ensureSupabaseUserInitialized(params: {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) return null;
 
-  const cleanEmail = normalizeEmail(params.email);
-  const existingRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
-  if (existingRow) {
-    const parsed = profileRowToQuotexUser(existingRow);
-    if (parsed && cleanEmail && !existingRow.email) {
-      await client
-        .from('profiles')
-        .update({ email: cleanEmail, updated_at: new Date().toISOString() })
-        .eq('id', parsed.uid);
+  try {
+    const cleanEmail = normalizeEmail(params.email);
+    const existingRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    if (existingRow) {
+      const parsed = profileRowToQuotexUser(existingRow);
+      if (parsed && cleanEmail && !existingRow.email) {
+        await client
+          .from('profiles')
+          .update({ email: cleanEmail, updated_at: new Date().toISOString() })
+          .eq('id', parsed.uid);
+      }
+      return parsed;
     }
-    return parsed;
+
+    const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
+    const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
+    const initialBalance = roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0));
+    const nowMs = Date.now();
+
+    const { data, error } = await client
+      .from('profiles')
+      .upsert(
+        {
+          id: params.uid.trim(),
+          email: cleanEmail ?? null,
+          display_name: cleanName,
+          country: cleanCountry,
+          active_mode: 'DEMO',
+          demo_balance: 10000,
+          live_balance: initialBalance,
+          is_public_leaderboard: true,
+          ledger_updated_at: nowMs,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+      .select('*')
+      .maybeSingle();
+
+    if (error || !data) {
+      // Fallback re-query in case email unique constraint hit on concurrent write
+      const retryRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+      return profileRowToQuotexUser(retryRow);
+    }
+    return profileRowToQuotexUser(data as Record<string, unknown>);
+  } catch {
+    return null;
   }
-
-  const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
-  const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
-  const initialBalance = roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0));
-  const nowMs = Date.now();
-
-  const { data, error } = await client
-    .from('profiles')
-    .upsert(
-      {
-        id: params.uid.trim(),
-        email: cleanEmail ?? null,
-        display_name: cleanName,
-        country: cleanCountry,
-        active_mode: 'DEMO',
-        demo_balance: 10000,
-        live_balance: initialBalance,
-        is_public_leaderboard: true,
-        ledger_updated_at: nowMs,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    )
-    .select('*')
-    .maybeSingle();
-
-  if (error || !data) {
-    // Fallback re-query in case email unique constraint hit on concurrent write
-    const retryRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
-    return profileRowToQuotexUser(retryRow);
-  }
-  return profileRowToQuotexUser(data as Record<string, unknown>);
 }
 
 export async function openLiveTradeInSupabase(params: {
@@ -716,55 +748,59 @@ export async function openLiveTradeInSupabase(params: {
     return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
   }
 
-  const cleanEmail = normalizeEmail(params.email);
-  const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
-  const targetUserId =
-    typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+  try {
+    const cleanEmail = normalizeEmail(params.email);
+    const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    const targetUserId =
+      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
 
-  const { data, error } = await client.rpc('open_live_trade_atomic', {
-    p_user_id: targetUserId,
-    p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
-    p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
-    p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
-    p_email: cleanEmail ?? null,
-    p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
-  });
+    const { data, error } = await client.rpc('open_live_trade_atomic', {
+      p_user_id: targetUserId,
+      p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
+      p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
+      p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+      p_email: cleanEmail ?? null,
+      p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+    });
 
-  if (error || !data || typeof data !== 'object') {
+    if (error || !data || typeof data !== 'object') {
+      return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
+    }
+
+    const res = data as Record<string, unknown>;
+    if (res.ok !== true) {
+      return {
+        ok: false,
+        reason: res.reason === 'INSUFFICIENT_BALANCE' ? 'INSUFFICIENT_BALANCE' : 'UNAVAILABLE',
+        currentBalance: roundUsd(Math.max(0, toNum(res.current_balance, 0))),
+      };
+    }
+
+    const parsedProfile = profileRowToQuotexUser(
+      res.profile as Record<string, unknown> | undefined
+    );
+    const newBalance = roundUsd(Math.max(0, toNum(res.new_balance, parsedProfile?.balance ?? 0)));
+
+    return {
+      ok: true,
+      newBalance,
+      nextUser: parsedProfile ?? {
+        uid: targetUserId,
+        ...(cleanEmail ? { email: cleanEmail, emailVerified: true } : {}),
+        displayName: params.displayName || 'Trader',
+        country: params.country || 'BD',
+        balance: newBalance,
+        totalProfit: 0,
+        totalTurnover: 0,
+        wins: 0,
+        losses: 0,
+        isPublicLeaderboard: true,
+        updatedAtMs: Date.now(),
+      },
+    };
+  } catch {
     return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
   }
-
-  const res = data as Record<string, unknown>;
-  if (res.ok !== true) {
-    return {
-      ok: false,
-      reason: res.reason === 'INSUFFICIENT_BALANCE' ? 'INSUFFICIENT_BALANCE' : 'UNAVAILABLE',
-      currentBalance: roundUsd(Math.max(0, toNum(res.current_balance, 0))),
-    };
-  }
-
-  const parsedProfile = profileRowToQuotexUser(
-    res.profile as Record<string, unknown> | undefined
-  );
-  const newBalance = roundUsd(Math.max(0, toNum(res.new_balance, parsedProfile?.balance ?? 0)));
-
-  return {
-    ok: true,
-    newBalance,
-    nextUser: parsedProfile ?? {
-      uid: targetUserId,
-      ...(cleanEmail ? { email: cleanEmail, emailVerified: true } : {}),
-      displayName: params.displayName || 'Trader',
-      country: params.country || 'BD',
-      balance: newBalance,
-      totalProfit: 0,
-      totalTurnover: 0,
-      wins: 0,
-      losses: 0,
-      isPublicLeaderboard: true,
-      updatedAtMs: Date.now(),
-    },
-  };
 }
 
 export async function settleTradeAtomicallyInSupabase(
@@ -776,71 +812,86 @@ export async function settleTradeAtomicallyInSupabase(
   const tradeId = params.tradeId.trim();
   if (!tradeId) return null;
 
-  const cleanEmail = normalizeEmail(params.email);
-  const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
-  const targetUserId =
-    typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
-  const settledAtMs =
-    typeof params.settledAtMs === 'number' && Number.isFinite(params.settledAtMs) && params.settledAtMs > 0
-      ? Math.floor(params.settledAtMs)
-      : Date.now();
+  try {
+    const cleanEmail = normalizeEmail(params.email);
+    const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    const targetUserId =
+      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+    const settledAtMs =
+      typeof params.settledAtMs === 'number' && Number.isFinite(params.settledAtMs) && params.settledAtMs > 0
+        ? Math.floor(params.settledAtMs)
+        : Date.now();
 
-  const { data, error } = await client.rpc('settle_trade_atomic', {
-    p_user_id: targetUserId,
-    p_trade_id: tradeId,
-    p_email: cleanEmail ?? null,
-    p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
-    p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
-    p_symbol: (params.symbol || 'EURUSD_OTC').slice(0, 24),
-    p_pair: (params.pair || 'EUR/USD (OTC)').slice(0, 40),
-    p_direction: params.direction === 'DOWN' || params.direction === 'SELL' ? 'SELL' : 'BUY',
-    p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
-    p_payout_percent: Number.isFinite(params.payoutPercent) ? params.payoutPercent : 85,
-    p_entry_price: Number(params.entryPrice),
-    p_exit_price: Number(params.exitPrice),
-    p_opened_at: params.openedAt ? Math.floor(params.openedAt) : null,
-    p_expires_at: params.expiresAt ? Math.floor(params.expiresAt) : null,
-    p_settled_at: settledAtMs,
-    p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
-    p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
-  });
+    const safeEntry =
+      typeof params.entryPrice === 'number' && Number.isFinite(params.entryPrice) && params.entryPrice > 0
+        ? params.entryPrice
+        : 1;
+    const safeExit =
+      typeof params.exitPrice === 'number' && Number.isFinite(params.exitPrice) && params.exitPrice > 0
+        ? params.exitPrice
+        : safeEntry;
 
-  if (error || !data || typeof data !== 'object') {
+    const { data, error } = await client.rpc('settle_trade_atomic', {
+      p_user_id: targetUserId,
+      p_trade_id: tradeId,
+      p_email: cleanEmail ?? null,
+      p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
+      p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+      p_symbol: (params.symbol || 'EURUSD_OTC').slice(0, 24),
+      p_pair: (params.pair || 'EUR/USD (OTC)').slice(0, 40),
+      p_direction: params.direction === 'DOWN' || params.direction === 'SELL' ? 'SELL' : 'BUY',
+      p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
+      p_payout_percent: Number.isFinite(params.payoutPercent) ? params.payoutPercent : 85,
+      p_entry_price: safeEntry,
+      p_exit_price: safeExit,
+      p_opened_at: params.openedAt ? Math.floor(params.openedAt) : null,
+      p_expires_at: params.expiresAt ? Math.floor(params.expiresAt) : null,
+      p_settled_at: settledAtMs,
+      p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+      p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
+    });
+
+    if (error || !data || typeof data !== 'object') {
+      return null;
+    }
+
+    const raw = data as Record<string, unknown>;
+    const nextUser = profileRowToQuotexUser(raw.profile as Record<string, unknown> | undefined);
+    const nextTrade = tradeRowToQuotexTradeDoc(raw.trade as Record<string, unknown> | undefined);
+    const nextDaily = dailyBalanceRowToDoc(raw.daily_balance as Record<string, unknown> | undefined);
+
+    const fallback = computeAtomicQuotexSettlement({
+      ...params,
+      uid: targetUserId,
+      tradeId,
+      entryPrice: safeEntry,
+      exitPrice: safeExit,
+      settledAtMs,
+      existingUser: nextUser,
+      existingDailyBalance: nextDaily,
+    });
+
+    const dateKey =
+      typeof raw.date_key === 'string' && raw.date_key ? raw.date_key : getUtcDateKey(settledAtMs);
+    const result: QuotexTradeResult =
+      raw.result === 'WIN' ? 'WIN' : raw.result === 'LOSS' ? 'LOSS' : 'DRAW';
+    const pnl = roundUsd(toNum(raw.pnl, nextTrade?.pnl ?? fallback.pnl));
+    const newBalance = roundUsd(
+      Math.max(0, toNum(raw.new_balance, nextUser?.balance ?? fallback.newBalance))
+    );
+
+    return {
+      dateKey,
+      result,
+      pnl,
+      newBalance,
+      nextUser: nextUser ?? fallback.nextUser,
+      nextTrade: nextTrade ?? fallback.nextTrade,
+      nextDailyBalance: nextDaily ?? fallback.nextDailyBalance,
+    };
+  } catch {
     return null;
   }
-
-  const raw = data as Record<string, unknown>;
-  const nextUser = profileRowToQuotexUser(raw.profile as Record<string, unknown> | undefined);
-  const nextTrade = tradeRowToQuotexTradeDoc(raw.trade as Record<string, unknown> | undefined);
-  const nextDaily = dailyBalanceRowToDoc(raw.daily_balance as Record<string, unknown> | undefined);
-
-  const fallback = computeAtomicQuotexSettlement({
-    ...params,
-    uid: targetUserId,
-    tradeId,
-    settledAtMs,
-    existingUser: nextUser,
-    existingDailyBalance: nextDaily,
-  });
-
-  const dateKey =
-    typeof raw.date_key === 'string' && raw.date_key ? raw.date_key : getUtcDateKey(settledAtMs);
-  const result: QuotexTradeResult =
-    raw.result === 'WIN' ? 'WIN' : raw.result === 'LOSS' ? 'LOSS' : 'DRAW';
-  const pnl = roundUsd(toNum(raw.pnl, nextTrade?.pnl ?? fallback.pnl));
-  const newBalance = roundUsd(
-    Math.max(0, toNum(raw.new_balance, nextUser?.balance ?? fallback.newBalance))
-  );
-
-  return {
-    dateKey,
-    result,
-    pnl,
-    newBalance,
-    nextUser: nextUser ?? fallback.nextUser,
-    nextTrade: nextTrade ?? fallback.nextTrade,
-    nextDailyBalance: nextDaily ?? fallback.nextDailyBalance,
-  };
 }
 
 export async function applyWalletDeltaToSupabaseUser(params: {
@@ -854,46 +905,81 @@ export async function applyWalletDeltaToSupabaseUser(params: {
   if (!client || !params.uid.trim()) return null;
 
   const delta = roundUsd(Number(params.deltaUsd) || 0);
-  const existing = await resolveProfileRow(client, { uid: params.uid, email: params.email });
-  const nowMs = Date.now();
+  const cleanEmail = normalizeEmail(params.email);
+  const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
+  const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
 
-  if (!existing) {
-    if (delta <= 0) return null;
-    const nextBalance = roundUsd(Math.max(0, delta));
-    const { data, error } = await client
-      .from('profiles')
-      .upsert(
-        {
-          id: params.uid.trim(),
-          email: normalizeEmail(params.email) ?? null,
-          display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
-          country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
-          active_mode: 'LIVE',
-          live_balance: nextBalance,
-          ledger_updated_at: nowMs,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      )
-      .select('live_balance')
-      .maybeSingle();
-    if (error || !data) return null;
-    return roundUsd(Math.max(0, toNum((data as { live_balance?: unknown }).live_balance, nextBalance)));
+  try {
+    // Prefer atomic SQL RPC when deployed so concurrent trades/withdrawals cannot race
+    const { data: rpcData, error: rpcErr } = await client.rpc('apply_wallet_delta_atomic', {
+      p_user_id: params.uid.trim(),
+      p_delta: delta,
+      p_email: cleanEmail ?? null,
+      p_display_name: cleanName,
+      p_country: cleanCountry,
+    });
+    if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as { ok?: unknown }).ok === true) {
+      return roundUsd(Math.max(0, toNum((rpcData as { new_balance?: unknown }).new_balance, 0)));
+    }
+  } catch {
+    // Fall through to CAS fallback when apply_wallet_delta_atomic is not yet installed
   }
 
-  const targetId = String(existing.id);
-  const baseBalance = roundUsd(Math.max(0, toNum(existing.live_balance, 0)));
-  const nextBalance = roundUsd(Math.max(0, baseBalance + delta));
-  const { error } = await client
-    .from('profiles')
-    .update({
-      live_balance: nextBalance,
-      ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), nowMs),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', targetId);
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const existing = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+      const nowMs = Date.now();
 
-  return error ? null : nextBalance;
+      if (!existing) {
+        if (delta <= 0) return null;
+        const nextBalance = roundUsd(Math.max(0, delta));
+        const { data, error } = await client
+          .from('profiles')
+          .upsert(
+            {
+              id: params.uid.trim(),
+              email: cleanEmail ?? null,
+              display_name: cleanName,
+              country: cleanCountry,
+              active_mode: 'LIVE',
+              live_balance: nextBalance,
+              ledger_updated_at: nowMs,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'id' }
+          )
+          .select('live_balance')
+          .maybeSingle();
+        if (!error && data) {
+          return roundUsd(Math.max(0, toNum((data as { live_balance?: unknown }).live_balance, nextBalance)));
+        }
+        continue;
+      }
+
+      const targetId = String(existing.id);
+      const rawPrevLive = toNum(existing.live_balance, 0);
+      const baseBalance = roundUsd(Math.max(0, rawPrevLive));
+      const nextBalance = roundUsd(Math.max(0, baseBalance + delta));
+      const { data: updated, error } = await client
+        .from('profiles')
+        .update({
+          live_balance: nextBalance,
+          ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), nowMs),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', targetId)
+        .eq('live_balance', existing.live_balance ?? 0)
+        .select('live_balance')
+        .maybeSingle();
+
+      if (!error && updated) {
+        return roundUsd(Math.max(0, toNum((updated as { live_balance?: unknown }).live_balance, nextBalance)));
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function syncAuthoritativeBalanceToSupabaseUser(params: {
@@ -903,19 +989,23 @@ export async function syncAuthoritativeBalanceToSupabaseUser(params: {
 }): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
-  const existing = await resolveProfileRow(client, { uid: params.targetUid, email: params.email });
-  if (!existing) return false;
+  try {
+    const existing = await resolveProfileRow(client, { uid: params.targetUid, email: params.email });
+    if (!existing) return false;
 
-  const nextBalance = roundUsd(Math.max(0, Number(params.balance) || 0));
-  const { error } = await client
-    .from('profiles')
-    .update({
-      live_balance: nextBalance,
-      ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), Date.now()),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', String(existing.id));
-  return !error;
+    const nextBalance = roundUsd(Math.max(0, Number(params.balance) || 0));
+    const { error } = await client
+      .from('profiles')
+      .update({
+        live_balance: nextBalance,
+        ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), Date.now()),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', String(existing.id));
+    return !error;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================
@@ -928,8 +1018,12 @@ export async function loadUserAccountFromSupabase(
 ): Promise<CloudRestoredUserAccount | null> {
   const client = getSupabaseClient();
   if (!client) return null;
-  const row = await resolveProfileRow(client, { uid, email });
-  return profileRowToUserAccount(row);
+  try {
+    const row = await resolveProfileRow(client, { uid, email });
+    return profileRowToUserAccount(row);
+  } catch {
+    return null;
+  }
 }
 
 export async function loadUserProfileFromSupabase(
@@ -938,19 +1032,23 @@ export async function loadUserProfileFromSupabase(
 ): Promise<CloudRestoredUser | null> {
   const client = getSupabaseClient();
   if (!client) return null;
-  const { primary, allRows } = await resolveProfileRows(client, { uid, email });
-  const user = profileRowToCloudRestoredUser(primary);
-  if (!user) return null;
-  const verifiedSibling = allRows
-    .map((r) => profileRowToCloudRestoredUser(r))
-    .find((u) => u && u.kycStatus === 'VERIFIED');
-  if (verifiedSibling && user.kycStatus !== 'VERIFIED') {
-    user.kycStatus = 'VERIFIED';
-    if (!user.kycSubmission && verifiedSibling.kycSubmission) {
-      user.kycSubmission = verifiedSibling.kycSubmission;
+  try {
+    const { primary, allRows } = await resolveProfileRows(client, { uid, email });
+    const user = profileRowToCloudRestoredUser(primary);
+    if (!user) return null;
+    const verifiedSibling = allRows
+      .map((r) => profileRowToCloudRestoredUser(r))
+      .find((u) => u && u.kycStatus === 'VERIFIED');
+    if (verifiedSibling && user.kycStatus !== 'VERIFIED') {
+      user.kycStatus = 'VERIFIED';
+      if (!user.kycSubmission && verifiedSibling.kycSubmission) {
+        user.kycSubmission = verifiedSibling.kycSubmission;
+      }
     }
+    return user;
+  } catch {
+    return null;
   }
-  return user;
 }
 
 export async function loadUserProfileSnapshotFromSupabase(
@@ -963,22 +1061,26 @@ export async function loadUserProfileSnapshotFromSupabase(
 }> {
   const client = getSupabaseClient();
   if (!client) return { quotexUser: null, account: null, profile: null };
-  const { primary, allRows } = await resolveProfileRows(client, { uid, email });
-  const quotexUser = profileRowToQuotexUser(primary);
-  const account = profileRowToUserAccount(primary);
-  const profile = profileRowToCloudRestoredUser(primary);
-  if (profile && profile.kycStatus !== 'VERIFIED') {
-    const verifiedSibling = allRows
-      .map((r) => profileRowToCloudRestoredUser(r))
-      .find((u) => u && u.kycStatus === 'VERIFIED');
-    if (verifiedSibling) {
-      profile.kycStatus = 'VERIFIED';
-      if (!profile.kycSubmission && verifiedSibling.kycSubmission) {
-        profile.kycSubmission = verifiedSibling.kycSubmission;
+  try {
+    const { primary, allRows } = await resolveProfileRows(client, { uid, email });
+    const quotexUser = profileRowToQuotexUser(primary);
+    const account = profileRowToUserAccount(primary);
+    const profile = profileRowToCloudRestoredUser(primary);
+    if (profile && profile.kycStatus !== 'VERIFIED') {
+      const verifiedSibling = allRows
+        .map((r) => profileRowToCloudRestoredUser(r))
+        .find((u) => u && u.kycStatus === 'VERIFIED');
+      if (verifiedSibling) {
+        profile.kycStatus = 'VERIFIED';
+        if (!profile.kycSubmission && verifiedSibling.kycSubmission) {
+          profile.kycSubmission = verifiedSibling.kycSubmission;
+        }
       }
     }
+    return { quotexUser, account, profile };
+  } catch {
+    return { quotexUser: null, account: null, profile: null };
   }
-  return { quotexUser, account, profile };
 }
 
 export async function syncPendingLiveTradesToSupabase(params: {
@@ -992,28 +1094,32 @@ export async function syncPendingLiveTradesToSupabase(params: {
   const cleanEmail = normalizeEmail(params.email);
   if (!client || (!cleanUid && !cleanEmail)) return false;
 
-  const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
-  const targetId =
-    typeof existingRow?.id === 'string' && existingRow.id.trim()
-      ? existingRow.id.trim()
-      : '';
-  if (!targetId) return false;
+  try {
+    const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+    const targetId =
+      typeof existingRow?.id === 'string' && existingRow.id.trim()
+        ? existingRow.id.trim()
+        : '';
+    if (!targetId) return false;
 
-  const excluded = new Set(params.excludeTradeIds ?? []);
-  const cleanedPending = params.activeTrades
-    .filter((t) => t && t.id && !excluded.has(t.id))
-    .slice(0, 30)
-    .map((t) => ({ ...t, stakeDeducted: true }));
+    const excluded = new Set(params.excludeTradeIds ?? []);
+    const cleanedPending = params.activeTrades
+      .filter((t) => t && t.id && !excluded.has(t.id))
+      .slice(0, 30)
+      .map((t) => ({ ...t, stakeDeducted: true }));
 
-  const { error } = await client
-    .from('profiles')
-    .update({
-      pending_live_trades: cleanedPending,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', targetId);
+    const { error } = await client
+      .from('profiles')
+      .update({
+        pending_live_trades: cleanedPending,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', targetId);
 
-  return !error;
+    return !error;
+  } catch {
+    return false;
+  }
 }
 
 export async function saveUserAccountToSupabase(
@@ -1024,111 +1130,117 @@ export async function saveUserAccountToSupabase(
   const cleanUid = input.uid?.trim();
   if (!client || !cleanUid || !cleanEmail) return null;
 
-  const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
-  const existingItem = profileRowToUserAccount(existingRow);
+  try {
+    const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+    const existingItem = profileRowToUserAccount(existingRow);
 
-  const incomingLedgerAt =
-    typeof input.ledgerUpdatedAt === 'number' && Number.isFinite(input.ledgerUpdatedAt)
-      ? Math.floor(input.ledgerUpdatedAt)
-      : Date.now();
+    const incomingLedgerAt =
+      typeof input.ledgerUpdatedAt === 'number' && Number.isFinite(input.ledgerUpdatedAt)
+        ? Math.floor(input.ledgerUpdatedAt)
+        : Date.now();
 
-  const pendingTrades = input.pendingLiveTradesJson
-    ? decodePendingTradesJson(input.pendingLiveTradesJson).map((t) => ({
-        ...t,
-        stakeDeducted: true,
-      }))
-    : undefined;
+    const pendingTrades = input.pendingLiveTradesJson
+      ? decodePendingTradesJson(input.pendingLiveTradesJson).map((t) => ({
+          ...t,
+          stakeDeducted: true,
+        }))
+      : undefined;
 
-  if (existingItem && existingItem.ledgerUpdatedAt > incomingLedgerAt) {
-    // Even if Postgres ledger_updated_at is slightly ahead due to clock skew,
-    // allow safe metadata & pending_live_trades cleanup when live_balance is NOT overwritten.
-    if (input.skipLiveBalanceOverwrite && (pendingTrades !== undefined || input.activeMode)) {
-      const safePatch: Record<string, unknown> = {
+    if (existingItem && existingItem.ledgerUpdatedAt > incomingLedgerAt) {
+      // Even if Postgres ledger_updated_at is slightly ahead due to clock skew,
+      // allow safe metadata & pending_live_trades cleanup when live_balance is NOT overwritten.
+      if (input.skipLiveBalanceOverwrite && (pendingTrades !== undefined || input.activeMode)) {
+        const safePatch: Record<string, unknown> = {
+          active_mode: input.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
+          demo_balance: safeFiniteBalance(input.demoBalance, existingItem.demoBalance ?? 10000),
+          updated_at: new Date().toISOString(),
+        };
+        if (pendingTrades !== undefined) {
+          safePatch.pending_live_trades = pendingTrades;
+        }
+        const { data: patchedRow } = await client
+          .from('profiles')
+          .update(safePatch)
+          .eq('id', existingItem.uid)
+          .select('*')
+          .maybeSingle();
+        if (patchedRow) {
+          return profileRowToUserAccount(patchedRow as Record<string, unknown>);
+        }
+      }
+      return existingItem;
+    }
+
+    let nextLive = roundUsd(Math.max(0, Number(input.liveBalance) || 0));
+    if (input.skipLiveBalanceOverwrite && existingItem) {
+      nextLive = existingItem.liveBalance;
+    } else if (
+      existingItem &&
+      existingItem.liveBalance > 0 &&
+      nextLive === 0 &&
+      !input.allowZeroLiveOverwrite
+    ) {
+      nextLive = existingItem.liveBalance;
+    }
+
+    const nextDemo = safeFiniteBalance(input.demoBalance, existingItem?.demoBalance ?? 10000);
+    const targetId = existingItem?.uid || cleanUid;
+    const depositedMethods = Array.isArray(input.depositedMethodIds)
+      ? Array.from(new Set(input.depositedMethodIds)).slice(0, 20)
+      : existingItem?.depositedMethodIds ?? [];
+
+    if (existingItem) {
+      const updateOnlyPayload: Record<string, unknown> = {
+        display_name: (input.fullName || existingItem.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
         active_mode: input.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
-        demo_balance: roundUsd(Math.max(0, Number(input.demoBalance) || 10000)),
+        demo_balance: nextDemo,
+        ...(input.skipLiveBalanceOverwrite ? {} : { live_balance: nextLive }),
+        deposited_method_ids: depositedMethods,
+        ledger_updated_at: Math.max(existingItem.ledgerUpdatedAt ?? 0, incomingLedgerAt),
         updated_at: new Date().toISOString(),
       };
       if (pendingTrades !== undefined) {
-        safePatch.pending_live_trades = pendingTrades;
+        updateOnlyPayload.pending_live_trades = pendingTrades;
       }
-      const { data: patchedRow } = await client
+      const { data, error } = await client
         .from('profiles')
-        .update(safePatch)
-        .eq('id', existingItem.uid)
+        .update(updateOnlyPayload)
+        .eq('id', targetId)
         .select('*')
         .maybeSingle();
-      if (patchedRow) {
-        return profileRowToUserAccount(patchedRow as Record<string, unknown>);
-      }
+      if (error || !data) return existingItem;
+      return profileRowToUserAccount(data as Record<string, unknown>);
     }
-    return existingItem;
-  }
 
-  let nextLive = roundUsd(Math.max(0, Number(input.liveBalance) || 0));
-  if (input.skipLiveBalanceOverwrite && existingItem) {
-    nextLive = existingItem.liveBalance;
-  } else if (
-    existingItem &&
-    existingItem.liveBalance > 0 &&
-    nextLive === 0 &&
-    !input.allowZeroLiveOverwrite
-  ) {
-    nextLive = existingItem.liveBalance;
-  }
-
-  const nextDemo = roundUsd(Math.max(0, Number(input.demoBalance) || 10000));
-  const targetId = existingItem?.uid || cleanUid;
-  const depositedMethods = Array.isArray(input.depositedMethodIds)
-    ? Array.from(new Set(input.depositedMethodIds)).slice(0, 20)
-    : existingItem?.depositedMethodIds ?? [];
-
-  if (existingItem) {
-    const updateOnlyPayload: Record<string, unknown> = {
+    const insertPayload: Record<string, unknown> = {
+      id: targetId,
       email: cleanEmail,
-      display_name: (input.fullName || existingItem.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
+      display_name: (input.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
       active_mode: input.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
       demo_balance: nextDemo,
-      ...(input.skipLiveBalanceOverwrite ? {} : { live_balance: nextLive }),
+      live_balance: nextLive,
       deposited_method_ids: depositedMethods,
-      ledger_updated_at: Math.max(existingItem.ledgerUpdatedAt ?? 0, incomingLedgerAt),
+      ledger_updated_at: incomingLedgerAt,
       updated_at: new Date().toISOString(),
     };
     if (pendingTrades !== undefined) {
-      updateOnlyPayload.pending_live_trades = pendingTrades;
+      insertPayload.pending_live_trades = pendingTrades;
     }
+
     const { data, error } = await client
       .from('profiles')
-      .update(updateOnlyPayload)
-      .eq('id', targetId)
+      .upsert(insertPayload, { onConflict: 'id' })
       .select('*')
       .maybeSingle();
-    if (error || !data) return existingItem;
+
+    if (error || !data) {
+      const retryRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+      return profileRowToUserAccount(retryRow) ?? existingItem;
+    }
     return profileRowToUserAccount(data as Record<string, unknown>);
+  } catch {
+    return null;
   }
-
-  const insertPayload: Record<string, unknown> = {
-    id: targetId,
-    email: cleanEmail,
-    display_name: (input.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
-    active_mode: input.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
-    demo_balance: nextDemo,
-    live_balance: nextLive,
-    deposited_method_ids: depositedMethods,
-    ledger_updated_at: incomingLedgerAt,
-    updated_at: new Date().toISOString(),
-  };
-  if (pendingTrades !== undefined) {
-    insertPayload.pending_live_trades = pendingTrades;
-  }
-
-  const { data, error } = await client
-    .from('profiles')
-    .upsert(insertPayload, { onConflict: 'id' })
-    .select('*')
-    .maybeSingle();
-
-  if (error || !data) return existingItem;
-  return profileRowToUserAccount(data as Record<string, unknown>);
 }
 
 export async function loadUserSubcollectionsFromSupabase(
@@ -1149,20 +1261,20 @@ export async function loadUserSubcollectionsFromSupabase(
   const cleanEmail = normalizeEmail(fallbackUser.userEmail);
   if (!cleanUid && !cleanEmail) return empty;
 
-  const { primary: resolved, allIds, allEmails } = await resolveProfileRows(client, {
-    uid: cleanUid,
-    email: cleanEmail,
-  });
-
-  const walletFilters: string[] = [];
-  if (allIds.length > 0) walletFilters.push(`user_id.in.(${allIds.join(',')})`);
-  if (allEmails.length > 0) walletFilters.push(`user_email.in.(${allEmails.join(',')})`);
-
-  const tradeFilters: string[] = [];
-  if (allIds.length > 0) tradeFilters.push(`user_id.in.(${allIds.join(',')})`);
-  if (allEmails.length > 0) tradeFilters.push(`email.in.(${allEmails.join(',')})`);
-
   try {
+    const { primary: resolved, allIds, allEmails } = await resolveProfileRows(client, {
+      uid: cleanUid,
+      email: cleanEmail,
+    });
+
+    const walletFilters: string[] = [];
+    if (allIds.length > 0) walletFilters.push(`user_id.in.(${encodePostgrestInList(allIds)})`);
+    if (allEmails.length > 0) walletFilters.push(`user_email.in.(${encodePostgrestInList(allEmails)})`);
+
+    const tradeFilters: string[] = [];
+    if (allIds.length > 0) tradeFilters.push(`user_id.in.(${encodePostgrestInList(allIds)})`);
+    if (allEmails.length > 0) tradeFilters.push(`email.in.(${encodePostgrestInList(allEmails)})`);
+
     const [walletRes, tradesRes] = await Promise.all([
       walletFilters.length > 0
         ? client
@@ -1358,8 +1470,12 @@ export async function syncUserDepositsBatchToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 export async function syncUserWithdrawalsBatchToSupabase(
@@ -1390,8 +1506,12 @@ export async function syncUserWithdrawalsBatchToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 // ============================================================================
@@ -1429,34 +1549,38 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
   const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
   const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
 
-  const { error } = await client.from('leaderboard_daily').upsert(
-    {
-      id: rowId,
-      day_key: dayKey,
-      user_id: params.uid.trim(),
-      display_name: cleanName,
-      country: cleanCountry,
-      net_profit_usd: roundUsd(netProfitUsd),
-      trades_count: todaysTrades.length,
-      win_count: winCount,
-      turnover_usd: roundUsd(turnoverUsd),
-      is_public_leaderboard: true,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  try {
+    const { error } = await client.from('leaderboard_daily').upsert(
+      {
+        id: rowId,
+        day_key: dayKey,
+        user_id: params.uid.trim(),
+        display_name: cleanName,
+        country: cleanCountry,
+        net_profit_usd: roundUsd(netProfitUsd),
+        trades_count: todaysTrades.length,
+        win_count: winCount,
+        turnover_usd: roundUsd(turnoverUsd),
+        is_public_leaderboard: true,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'day_key,user_id' }
+    );
 
-  if (error) return null;
-  return {
-    uid: params.uid.trim(),
-    dayKey,
-    displayName: cleanName,
-    country: cleanCountry,
-    netProfitUsd: roundUsd(netProfitUsd),
-    tradesCount: todaysTrades.length,
-    winCount,
-    turnoverUsd: roundUsd(turnoverUsd),
-  };
+    if (error) return null;
+    return {
+      uid: params.uid.trim(),
+      dayKey,
+      displayName: cleanName,
+      country: cleanCountry,
+      netProfitUsd: roundUsd(netProfitUsd),
+      tradesCount: todaysTrades.length,
+      winCount,
+      turnoverUsd: roundUsd(turnoverUsd),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function loadDailyLeaderboardFromSupabase(
@@ -1465,31 +1589,35 @@ export async function loadDailyLeaderboardFromSupabase(
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('leaderboard_daily')
-    .select('*')
-    .eq('day_key', dayKey)
-    .eq('is_public_leaderboard', true)
-    .order('net_profit_usd', { ascending: false })
-    .limit(100);
+  try {
+    const { data, error } = await client
+      .from('leaderboard_daily')
+      .select('*')
+      .eq('day_key', dayKey)
+      .eq('is_public_leaderboard', true)
+      .order('net_profit_usd', { ascending: false })
+      .limit(100);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: CloudRestoredLeaderboardDailyEntry[] = [];
-  for (const row of data as Record<string, unknown>[]) {
-    const uid = typeof row.user_id === 'string' ? row.user_id : '';
-    if (!uid) continue;
-    out.push({
-      uid,
-      dayKey: typeof row.day_key === 'string' ? row.day_key : dayKey,
-      displayName: typeof row.display_name === 'string' ? row.display_name : 'Trader',
-      country: typeof row.country === 'string' ? row.country : 'BD',
-      netProfitUsd: roundUsd(toNum(row.net_profit_usd, 0)),
-      tradesCount: Math.max(0, Math.floor(toNum(row.trades_count, 0))),
-      winCount: Math.max(0, Math.floor(toNum(row.win_count, 0))),
-      turnoverUsd: roundUsd(Math.max(0, toNum(row.turnover_usd, 0))),
-    });
+    if (error || !Array.isArray(data)) return [];
+    const out: CloudRestoredLeaderboardDailyEntry[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const uid = typeof row.user_id === 'string' ? row.user_id : '';
+      if (!uid) continue;
+      out.push({
+        uid,
+        dayKey: typeof row.day_key === 'string' ? row.day_key : dayKey,
+        displayName: typeof row.display_name === 'string' ? row.display_name : 'Trader',
+        country: typeof row.country === 'string' ? row.country : 'BD',
+        netProfitUsd: roundUsd(toNum(row.net_profit_usd, 0)),
+        tradesCount: Math.max(0, Math.floor(toNum(row.trades_count, 0))),
+        winCount: Math.max(0, Math.floor(toNum(row.win_count, 0))),
+        turnoverUsd: roundUsd(Math.max(0, toNum(row.turnover_usd, 0))),
+      });
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 // ============================================================================
@@ -1505,48 +1633,52 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
   const client = getSupabaseClient();
   if (!client) return null;
 
-  const { data, error } = await client
-    .from('platform_settings')
-    .select('*')
-    .eq('id', 'default')
-    .maybeSingle();
+  try {
+    const { data, error } = await client
+      .from('platform_settings')
+      .select('*')
+      .eq('id', 'default')
+      .maybeSingle();
 
-  if (error || !data) return null;
-  const raw = data as Record<string, unknown>;
-  const normalizedOtcControls =
-    raw.otc_controls && typeof raw.otc_controls === 'object'
-      ? (Object.fromEntries(
-          OTC_SYMBOLS.map((sym) => {
-            const rawEntry = (raw.otc_controls as Record<string, unknown>)[sym];
-            const entry =
-              rawEntry && typeof rawEntry === 'object'
-                ? (rawEntry as Partial<OtcControlMap[typeof sym]>)
-                : {};
-            return [
-              sym,
-              {
-                ...DEFAULT_OTC_CONTROLS[sym],
-                ...entry,
-                symbol: sym,
-                srtrMode: typeof entry.srtrMode === 'boolean' ? entry.srtrMode : false,
-              },
-            ];
-          })
-        ) as OtcControlMap)
-      : undefined;
+    if (error || !data) return null;
+    const raw = data as Record<string, unknown>;
+    const normalizedOtcControls =
+      raw.otc_controls && typeof raw.otc_controls === 'object'
+        ? (Object.fromEntries(
+            OTC_SYMBOLS.map((sym) => {
+              const rawEntry = (raw.otc_controls as Record<string, unknown>)[sym];
+              const entry =
+                rawEntry && typeof rawEntry === 'object'
+                  ? (rawEntry as Partial<OtcControlMap[typeof sym]>)
+                  : {};
+              return [
+                sym,
+                {
+                  ...DEFAULT_OTC_CONTROLS[sym],
+                  ...entry,
+                  symbol: sym,
+                  srtrMode: typeof entry.srtrMode === 'boolean' ? entry.srtrMode : false,
+                },
+              ];
+            })
+          ) as OtcControlMap)
+        : undefined;
 
-  return {
-    payouts:
-      raw.payouts && typeof raw.payouts === 'object'
-        ? ({ ...DEFAULT_ASSET_PAYOUTS, ...(raw.payouts as AssetPayoutMap) })
-        : undefined,
-    otcControls: normalizedOtcControls,
-    otpSettings:
-      raw.otp_settings && typeof raw.otp_settings === 'object' && Object.keys(raw.otp_settings as object).length > 0
-        ? (raw.otp_settings as OtpSecuritySettings)
-        : undefined,
-    settingsUpdatedAt: toNum(raw.settings_updated_at, 0) || undefined,
-  };
+    return {
+      payouts:
+        raw.payouts && typeof raw.payouts === 'object'
+          ? ({ ...DEFAULT_ASSET_PAYOUTS, ...(raw.payouts as AssetPayoutMap) })
+          : undefined,
+      otcControls: normalizedOtcControls,
+      otpSettings:
+        raw.otp_settings && typeof raw.otp_settings === 'object' && Object.keys(raw.otp_settings as object).length > 0
+          ? (raw.otp_settings as OtpSecuritySettings)
+          : undefined,
+      settingsUpdatedAt: toNum(raw.settings_updated_at, 0) || undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function savePlatformSettingsToSupabase(
@@ -1557,59 +1689,67 @@ export async function savePlatformSettingsToSupabase(
   const client = getSupabaseClient();
   if (!client) return;
 
-  const existing = await client
-    .from('platform_settings')
-    .select('id, settings_updated_at')
-    .eq('id', 'default')
-    .maybeSingle();
-
-  const existingUpdatedAt = toNum(
-    (existing.data as { settings_updated_at?: unknown } | null)?.settings_updated_at,
-    0
-  );
-  const nextUpdatedAt = Math.floor(settingsUpdatedAt ?? Date.now());
-  if (existingUpdatedAt > 0 && nextUpdatedAt > 0 && existingUpdatedAt > nextUpdatedAt) {
-    return;
-  }
-
-  if (existing.data) {
-    await client
+  try {
+    const existing = await client
       .from('platform_settings')
-      .update({
-        payouts,
-        otc_controls: otcControls,
-        settings_updated_at: nextUpdatedAt,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', 'default');
-  } else {
-    await client.from('platform_settings').upsert(
-      {
-        id: 'default',
-        payouts,
-        otc_controls: otcControls,
-        settings_updated_at: nextUpdatedAt,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
+      .select('id, settings_updated_at')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    const existingUpdatedAt = toNum(
+      (existing.data as { settings_updated_at?: unknown } | null)?.settings_updated_at,
+      0
     );
+    const nextUpdatedAt = Math.floor(settingsUpdatedAt ?? Date.now());
+    if (existingUpdatedAt > 0 && nextUpdatedAt > 0 && existingUpdatedAt > nextUpdatedAt) {
+      return;
+    }
+
+    if (existing.data) {
+      await client
+        .from('platform_settings')
+        .update({
+          payouts,
+          otc_controls: otcControls,
+          settings_updated_at: nextUpdatedAt,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', 'default');
+    } else {
+      await client.from('platform_settings').upsert(
+        {
+          id: 'default',
+          payouts,
+          otc_controls: otcControls,
+          settings_updated_at: nextUpdatedAt,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+    }
+  } catch {
+    // Non-fatal; caller retains local settings state
   }
 }
 
 export async function loadAdminSecurityFromSupabase(): Promise<{ passcodeHash: string } | null> {
   const client = getSupabaseClient();
   if (!client) return null;
-  const { data, error } = await client
-    .from('platform_settings')
-    .select('admin_passcode_hash')
-    .eq('id', 'default')
-    .maybeSingle();
-  if (error || !data) return null;
-  const hash = (data as { admin_passcode_hash?: unknown }).admin_passcode_hash;
-  if (typeof hash === 'string' && hash.trim().length >= 10) {
-    return { passcodeHash: hash.trim() };
+  try {
+    const { data, error } = await client
+      .from('platform_settings')
+      .select('admin_passcode_hash')
+      .eq('id', 'default')
+      .maybeSingle();
+    if (error || !data) return null;
+    const hash = (data as { admin_passcode_hash?: unknown }).admin_passcode_hash;
+    if (typeof hash === 'string' && hash.trim().length >= 10) {
+      return { passcodeHash: hash.trim() };
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 export async function saveAdminSecurityToSupabase(
@@ -1619,38 +1759,42 @@ export async function saveAdminSecurityToSupabase(
   const cleanHash = passcodeHash.trim();
   if (!client || cleanHash.length < 10) return 'failed';
 
-  const { data: existingRow } = await client
-    .from('platform_settings')
-    .select('id, admin_passcode_hash')
-    .eq('id', 'default')
-    .maybeSingle();
-
-  const existingHash = (existingRow as { admin_passcode_hash?: unknown } | null)
-    ?.admin_passcode_hash;
-  if (typeof existingHash === 'string' && existingHash.trim().length >= 10) {
-    return 'already_exists';
-  }
-
-  if (existingRow) {
-    const { error } = await client
+  try {
+    const { data: existingRow } = await client
       .from('platform_settings')
-      .update({
+      .select('id, admin_passcode_hash')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    const existingHash = (existingRow as { admin_passcode_hash?: unknown } | null)
+      ?.admin_passcode_hash;
+    if (typeof existingHash === 'string' && existingHash.trim().length >= 10) {
+      return 'already_exists';
+    }
+
+    if (existingRow) {
+      const { error } = await client
+        .from('platform_settings')
+        .update({
+          admin_passcode_hash: cleanHash,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', 'default');
+      return error ? 'failed' : 'saved';
+    }
+
+    const { error } = await client.from('platform_settings').upsert(
+      {
+        id: 'default',
         admin_passcode_hash: cleanHash,
         updated_at: new Date().toISOString(),
-      })
-      .eq('id', 'default');
+      },
+      { onConflict: 'id' }
+    );
     return error ? 'failed' : 'saved';
+  } catch {
+    return 'failed';
   }
-
-  const { error } = await client.from('platform_settings').upsert(
-    {
-      id: 'default',
-      admin_passcode_hash: cleanHash,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
-  return error ? 'failed' : 'saved';
 }
 
 // ============================================================================
@@ -1663,19 +1807,23 @@ export async function loadPaymentMethodsFromSupabase(): Promise<
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('payment_methods')
-    .select('*')
-    .order('sort_order', { ascending: true })
-    .limit(100);
+  try {
+    const { data, error } = await client
+      .from('payment_methods')
+      .select('*')
+      .order('sort_order', { ascending: true })
+      .limit(100);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: Array<PaymentMethodConfig & { sortOrder?: number }> = [];
-  for (const row of data as Record<string, unknown>[]) {
-    const parsed = paymentMethodRowToConfig(row);
-    if (parsed) out.push(parsed);
+    if (error || !Array.isArray(data)) return [];
+    const out: Array<PaymentMethodConfig & { sortOrder?: number }> = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = paymentMethodRowToConfig(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 export async function savePaymentMethodToSupabase(
@@ -1685,28 +1833,32 @@ export async function savePaymentMethodToSupabase(
   const client = getSupabaseClient();
   if (!client) return;
 
-  await client.from('payment_methods').upsert(
-    {
-      id: method.id,
-      label: method.label,
-      network_name: method.networkName,
-      address: method.address,
-      min_amount: roundUsd(Math.max(1, method.minAmount)),
-      confirmations: method.confirmations,
-      enabled: method.enabled,
-      allow_deposit: method.allowDeposit,
-      allow_withdraw: method.allowWithdraw,
-      kind: method.kind,
-      has_custom_scanner: Boolean(method.hasCustomScanner),
-      scanner_updated_at: method.scannerUpdatedAt ? Math.floor(method.scannerUpdatedAt) : null,
-      category: inferPaymentMethodCategory(method),
-      popular: Boolean(method.popular),
-      icon_key: method.iconKey ?? null,
-      sort_order: sortOrder,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  try {
+    await client.from('payment_methods').upsert(
+      {
+        id: method.id,
+        label: method.label,
+        network_name: method.networkName,
+        address: method.address,
+        min_amount: roundUsd(Math.max(1, method.minAmount)),
+        confirmations: method.confirmations,
+        enabled: method.enabled,
+        allow_deposit: method.allowDeposit,
+        allow_withdraw: method.allowWithdraw,
+        kind: method.kind,
+        has_custom_scanner: Boolean(method.hasCustomScanner),
+        scanner_updated_at: method.scannerUpdatedAt ? Math.floor(method.scannerUpdatedAt) : null,
+        category: inferPaymentMethodCategory(method),
+        popular: Boolean(method.popular),
+        icon_key: method.iconKey ?? null,
+        sort_order: sortOrder,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function syncAllPaymentMethodsToSupabase(
@@ -1735,14 +1887,22 @@ export async function syncAllPaymentMethodsToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('payment_methods').upsert(rows, { onConflict: 'id' });
-  return { uploadedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('payment_methods').upsert(rows, { onConflict: 'id' });
+    return { uploadedCount: error ? 0 : rows.length };
+  } catch {
+    return { uploadedCount: 0 };
+  }
 }
 
 export async function deletePaymentMethodFromSupabase(methodId: string): Promise<void> {
   const client = getSupabaseClient();
   if (!client || !methodId) return;
-  await client.from('payment_methods').delete().eq('id', methodId);
+  try {
+    await client.from('payment_methods').delete().eq('id', methodId);
+  } catch {
+    // Non-fatal
+  }
 }
 
 // ============================================================================
@@ -1753,23 +1913,27 @@ export async function loadNotificationsFromSupabase(): Promise<AdminBroadcastNot
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('notifications')
-    .select('*')
-    .order('created_at_ms', { ascending: false })
-    .limit(50);
+  try {
+    const { data, error } = await client
+      .from('notifications')
+      .select('*')
+      .order('created_at_ms', { ascending: false })
+      .limit(50);
 
-  if (error || !Array.isArray(data)) return [];
-  return (data as Record<string, unknown>[])
-    .filter((r) => typeof r.id === 'string' && typeof r.title === 'string')
-    .map((r) => ({
-      id: String(r.id),
-      title: String(r.title),
-      message: String(r.message ?? ''),
-      category:
-        r.category === 'IMPORTANT' || r.category === 'PROMO' ? r.category : 'INFO',
-      createdAt: parseTimestampMs(r.created_at_ms) ?? Date.now(),
-    }));
+    if (error || !Array.isArray(data)) return [];
+    return (data as Record<string, unknown>[])
+      .filter((r) => typeof r.id === 'string' && typeof r.title === 'string')
+      .map((r) => ({
+        id: String(r.id),
+        title: String(r.title),
+        message: String(r.message ?? ''),
+        category:
+          r.category === 'IMPORTANT' || r.category === 'PROMO' ? r.category : 'INFO',
+        createdAt: parseTimestampMs(r.created_at_ms) ?? Date.now(),
+      }));
+  } catch {
+    return [];
+  }
 }
 
 export async function saveNotificationToSupabase(
@@ -1777,23 +1941,31 @@ export async function saveNotificationToSupabase(
 ): Promise<void> {
   const client = getSupabaseClient();
   if (!client) return;
-  await client.from('notifications').upsert(
-    {
-      id: notif.id,
-      title: notif.title,
-      message: notif.message,
-      category: notif.category,
-      created_at_ms: Math.floor(notif.createdAt || Date.now()),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  try {
+    await client.from('notifications').upsert(
+      {
+        id: notif.id,
+        title: notif.title,
+        message: notif.message,
+        category: notif.category,
+        created_at_ms: Math.floor(notif.createdAt || Date.now()),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function deleteNotificationFromSupabase(notifId: string): Promise<void> {
   const client = getSupabaseClient();
   if (!client || !notifId) return;
-  await client.from('notifications').delete().eq('id', notifId);
+  try {
+    await client.from('notifications').delete().eq('id', notifId);
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function syncAllNotificationsToSupabase(
@@ -1811,8 +1983,12 @@ export async function syncAllNotificationsToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('notifications').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('notifications').upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 // ============================================================================
@@ -1823,49 +1999,74 @@ export async function loadBonusCodesFromSupabase(): Promise<BonusPromoCode[]> {
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('bonus_codes')
-    .select('*')
-    .order('created_at_ms', { ascending: false })
-    .limit(100);
+  try {
+    const { data, error } = await client
+      .from('bonus_codes')
+      .select('*')
+      .order('created_at_ms', { ascending: false })
+      .limit(100);
 
-  if (error || !Array.isArray(data)) return [];
-  return (data as Record<string, unknown>[])
-    .filter((r) => typeof r.id === 'string' && typeof r.code === 'string')
-    .map((r) => ({
-      id: String(r.id),
-      code: String(r.code).toUpperCase(),
-      bonusPercent: toNum(r.bonus_percent, 10),
-      minDeposit: roundUsd(Math.max(1, toNum(r.min_deposit, 10))),
-      enabled: r.enabled !== false,
-      createdAt: parseTimestampMs(r.created_at_ms) ?? Date.now(),
-      updatedAt: parseTimestampMs(r.updated_at_ms) ?? Date.now(),
-    }));
+    if (error || !Array.isArray(data)) return [];
+    return (data as Record<string, unknown>[])
+      .filter((r) => typeof r.id === 'string' && typeof r.code === 'string')
+      .map((r) => ({
+        id: String(r.id),
+        code: String(r.code).toUpperCase(),
+        bonusPercent: toNum(r.bonus_percent, 10),
+        minDeposit: roundUsd(Math.max(1, toNum(r.min_deposit, 10))),
+        enabled: r.enabled !== false,
+        createdAt: parseTimestampMs(r.created_at_ms) ?? Date.now(),
+        updatedAt: parseTimestampMs(r.updated_at_ms) ?? Date.now(),
+      }));
+  } catch {
+    return [];
+  }
 }
 
 export async function saveBonusCodeToSupabase(promo: BonusPromoCode): Promise<void> {
   const client = getSupabaseClient();
   if (!client) return;
 
-  await client.from('bonus_codes').upsert(
-    {
-      id: promo.id,
-      code: promo.code.toUpperCase(),
-      bonus_percent: promo.bonusPercent,
-      min_deposit: roundUsd(Math.max(1, promo.minDeposit)),
-      enabled: promo.enabled,
-      created_at_ms: Math.floor(promo.createdAt || Date.now()),
-      updated_at_ms: Math.floor(promo.updatedAt || Date.now()),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  try {
+    const upperCode = promo.code.toUpperCase();
+    const { error } = await client.from('bonus_codes').upsert(
+      {
+        id: promo.id,
+        code: upperCode,
+        bonus_percent: promo.bonusPercent,
+        min_deposit: roundUsd(Math.max(1, promo.minDeposit)),
+        enabled: promo.enabled,
+        created_at_ms: Math.floor(promo.createdAt || Date.now()),
+        updated_at_ms: Math.floor(promo.updatedAt || Date.now()),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'code' }
+    );
+    if (error) {
+      await client
+        .from('bonus_codes')
+        .update({
+          bonus_percent: promo.bonusPercent,
+          min_deposit: roundUsd(Math.max(1, promo.minDeposit)),
+          enabled: promo.enabled,
+          updated_at_ms: Math.floor(promo.updatedAt || Date.now()),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('code', upperCode);
+    }
+  } catch {
+    // Non-fatal: keep local state intact
+  }
 }
 
 export async function deleteBonusCodeFromSupabase(codeId: string): Promise<void> {
   const client = getSupabaseClient();
   if (!client || !codeId) return;
-  await client.from('bonus_codes').delete().eq('id', codeId);
+  try {
+    await client.from('bonus_codes').delete().eq('id', codeId);
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function syncAllBonusCodesToSupabase(
@@ -1874,9 +2075,20 @@ export async function syncAllBonusCodesToSupabase(
   const client = getSupabaseClient();
   if (!client || codes.length === 0) return { syncedCount: 0 };
 
-  const rows = codes.slice(0, 100).map((promo) => ({
+  // Deduplicate by uppercase code before bulk upsert so Postgres never hits 23505 within the same batch
+  const byCode = new Map<string, BonusPromoCode>();
+  for (const promo of codes.slice(0, 100)) {
+    const key = promo.code.trim().toUpperCase();
+    if (!key) continue;
+    const prev = byCode.get(key);
+    if (!prev || promo.updatedAt >= prev.updatedAt) {
+      byCode.set(key, promo);
+    }
+  }
+
+  const rows = Array.from(byCode.values()).map((promo) => ({
     id: promo.id,
-    code: promo.code.toUpperCase(),
+    code: promo.code.trim().toUpperCase(),
     bonus_percent: promo.bonusPercent,
     min_deposit: roundUsd(Math.max(1, promo.minDeposit)),
     enabled: promo.enabled,
@@ -1885,8 +2097,12 @@ export async function syncAllBonusCodesToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('bonus_codes').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('bonus_codes').upsert(rows, { onConflict: 'code' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 // ============================================================================
@@ -1897,117 +2113,155 @@ export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]>
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('profiles')
-    .select('*')
-    .order('updated_at', { ascending: false })
-    .limit(250);
+  try {
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(250);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: CloudRestoredUser[] = [];
-  for (const row of data as Record<string, unknown>[]) {
-    const parsed = profileRowToCloudRestoredUser(row);
-    if (parsed) out.push(parsed);
+    if (error || !Array.isArray(data)) return [];
+    const out: CloudRestoredUser[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = profileRowToCloudRestoredUser(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserAccount[]> {
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('profiles')
-    .select('*')
-    .order('updated_at', { ascending: false })
-    .limit(250);
+  try {
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(250);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: CloudRestoredUserAccount[] = [];
-  for (const row of data as Record<string, unknown>[]) {
-    const parsed = profileRowToUserAccount(row);
-    if (parsed) out.push(parsed);
+    if (error || !Array.isArray(data)) return [];
+    const out: CloudRestoredUserAccount[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = profileRowToUserAccount(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 export async function loadAdminQuotexUsersFromSupabase(): Promise<QuotexUserDoc[]> {
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('profiles')
-    .select('*')
-    .order('updated_at', { ascending: false })
-    .limit(250);
+  try {
+    const { data, error } = await client
+      .from('profiles')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(250);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: QuotexUserDoc[] = [];
-  for (const row of data as Record<string, unknown>[]) {
-    const parsed = profileRowToQuotexUser(row);
-    if (parsed) out.push(parsed);
+    if (error || !Array.isArray(data)) return [];
+    const out: QuotexUserDoc[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = profileRowToQuotexUser(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 export async function syncAdminUsersToSupabase(
-  traders: AdminUserBackupInput[]
+  traders: AdminUserBackupInput[],
+  options?: { skipLiveBalanceOverwrite?: boolean }
 ): Promise<{ syncedCount: number }> {
   const client = getSupabaseClient();
   if (!client || traders.length === 0) return { syncedCount: 0 };
 
-  const existing = await loadUserAccountsFromSupabase();
-  const byId = new Map(existing.map((u) => [u.uid, u]));
-  const byEmail = new Map(existing.map((u) => [canonicalizeEmail(u.email), u]));
+  try {
+    const existing = await loadUserAccountsFromSupabase();
+    const byId = new Map(existing.map((u) => [u.uid, u]));
+    const byEmail = new Map(existing.map((u) => [canonicalizeEmail(u.email), u]));
+    const byExactEmail = new Map(existing.map((u) => [u.email.trim().toLowerCase(), u]));
 
-  let syncedCount = 0;
-  for (const trader of traders.slice(0, 250)) {
-    const cleanEmail = normalizeEmail(trader.email);
-    if (!cleanEmail) continue;
-    const prev = byId.get(trader.id) ?? byEmail.get(canonicalizeEmail(cleanEmail));
-    const targetId = prev?.uid || trader.id;
+    let syncedCount = 0;
+    for (const trader of traders.slice(0, 250)) {
+      const cleanEmail = normalizeEmail(trader.email);
+      if (!cleanEmail) continue;
+      const prev =
+        byId.get(trader.id) ??
+        byExactEmail.get(cleanEmail) ??
+        byEmail.get(canonicalizeEmail(cleanEmail));
+      const targetId = prev?.uid || trader.id;
+      const prevLedgerAt = prev?.ledgerUpdatedAt ?? 0;
+      const incomingLedgerAt = Math.floor(trader.ledgerUpdatedAt ?? 0);
 
-    let liveBalance = roundUsd(Math.max(0, Number(trader.liveBalance) || 0));
-    if (
-      prev &&
-      prev.liveBalance > 0 &&
-      liveBalance === 0 &&
-      trader.hasLiveDebitActivity !== true
-    ) {
-      liveBalance = prev.liveBalance;
+      // CRITICAL: Never let a stale admin/server cache snapshot overwrite a newer live_balance or active trade balance in Supabase!
+      const incomingIsStale = Boolean(prev && prevLedgerAt > incomingLedgerAt);
+      const preserveExistingLive = Boolean(options?.skipLiveBalanceOverwrite && prev);
+
+      let liveBalance = (incomingIsStale || preserveExistingLive) && prev
+        ? prev.liveBalance
+        : roundUsd(Math.max(0, Number(trader.liveBalance) || 0));
+      if (
+        !incomingIsStale &&
+        !preserveExistingLive &&
+        prev &&
+        prev.liveBalance > 0 &&
+        liveBalance === 0 &&
+        trader.hasLiveDebitActivity !== true
+      ) {
+        liveBalance = prev.liveBalance;
+      }
+
+      const demoBalance = (incomingIsStale || preserveExistingLive) && prev
+        ? prev.demoBalance
+        : safeFiniteBalance(trader.demoBalance, prev?.demoBalance ?? 10000);
+      const activeMode =
+        (incomingIsStale || preserveExistingLive) && prev
+          ? prev.activeMode
+          : trader.activeMode === 'LIVE'
+            ? 'LIVE'
+            : 'DEMO';
+
+      const ledgerUpdatedAt = Math.max(prevLedgerAt, incomingLedgerAt);
+      const depositedMethods = Array.isArray(trader.depositedMethodIds)
+        ? Array.from(new Set([...(prev?.depositedMethodIds ?? []), ...trader.depositedMethodIds])).slice(0, 20)
+        : prev?.depositedMethodIds ?? [];
+
+      const { error } = await client.from('profiles').upsert(
+        {
+          id: targetId,
+          email: prev?.email || cleanEmail,
+          display_name: (trader.fullName || prev?.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
+          country: (trader.country || 'BD').trim().slice(0, 60) || 'BD',
+          phone: trader.phone || '',
+          date_of_birth: trader.dateOfBirth || '',
+          kyc_status: trader.kycStatus || 'UNVERIFIED',
+          kyc_submission: trader.kycSubmission ?? null,
+          active_mode: activeMode,
+          demo_balance: demoBalance,
+          live_balance: liveBalance,
+          deposited_method_ids: depositedMethods,
+          ledger_updated_at: ledgerUpdatedAt,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+      if (!error) syncedCount += 1;
     }
 
-    const ledgerUpdatedAt = Math.max(
-      prev?.ledgerUpdatedAt ?? 0,
-      Math.floor(trader.ledgerUpdatedAt ?? 0)
-    );
-    const depositedMethods = Array.isArray(trader.depositedMethodIds)
-      ? Array.from(new Set([...(prev?.depositedMethodIds ?? []), ...trader.depositedMethodIds])).slice(0, 20)
-      : prev?.depositedMethodIds ?? [];
-
-    const { error } = await client.from('profiles').upsert(
-      {
-        id: targetId,
-        email: cleanEmail,
-        display_name: (trader.fullName || prev?.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
-        country: (trader.country || 'BD').trim().slice(0, 60) || 'BD',
-        phone: trader.phone || '',
-        date_of_birth: trader.dateOfBirth || '',
-        kyc_status: trader.kycStatus || 'UNVERIFIED',
-        kyc_submission: trader.kycSubmission ?? null,
-        active_mode: trader.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
-        demo_balance: roundUsd(Math.max(0, Number(trader.demoBalance) || 10000)),
-        live_balance: liveBalance,
-        deposited_method_ids: depositedMethods,
-        ledger_updated_at: ledgerUpdatedAt,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-    if (!error) syncedCount += 1;
+    return { syncedCount };
+  } catch {
+    return { syncedCount: 0 };
   }
-
-  return { syncedCount };
 }
 
 export async function saveKycRegistryToSupabase(params: {
@@ -2022,52 +2276,60 @@ export async function saveKycRegistryToSupabase(params: {
   const cleanEmail = normalizeEmail(params.email);
   if (!client || !cleanEmail) return;
 
-  const existing = await resolveProfileRow(client, { email: cleanEmail });
-  if (!existing) return;
+  try {
+    const existing = await resolveProfileRow(client, { email: cleanEmail });
+    if (!existing) return;
 
-  const prevSub =
-    existing.kyc_submission && typeof existing.kyc_submission === 'object'
-      ? (existing.kyc_submission as Record<string, unknown>)
-      : {};
+    const prevSub =
+      existing.kyc_submission && typeof existing.kyc_submission === 'object'
+        ? (existing.kyc_submission as Record<string, unknown>)
+        : {};
 
-  await client
-    .from('profiles')
-    .update({
-      kyc_status: params.kycStatus,
-      kyc_submission: {
-        ...prevSub,
-        ...(params.documentType ? { documentType: params.documentType } : {}),
-        ...(params.maskedDocumentNumber
-          ? { maskedDocumentNumber: params.maskedDocumentNumber }
-          : {}),
-        ...(params.issuingCountry ? { issuingCountry: params.issuingCountry } : {}),
-        submittedAt:
-          typeof prevSub.submittedAt === 'number'
-            ? prevSub.submittedAt
-            : params.verifiedAt ?? Date.now(),
-      },
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', String(existing.id));
+    await client
+      .from('profiles')
+      .update({
+        kyc_status: params.kycStatus,
+        kyc_submission: {
+          ...prevSub,
+          ...(params.documentType ? { documentType: params.documentType } : {}),
+          ...(params.maskedDocumentNumber
+            ? { maskedDocumentNumber: params.maskedDocumentNumber }
+            : {}),
+          ...(params.issuingCountry ? { issuingCountry: params.issuingCountry } : {}),
+          submittedAt:
+            typeof prevSub.submittedAt === 'number'
+              ? prevSub.submittedAt
+              : params.verifiedAt ?? Date.now(),
+        },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', String(existing.id));
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function loadWalletRequestsFromSupabase(): Promise<CloudRestoredWalletRequest[]> {
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('wallet_requests')
-    .select('*')
-    .order('created_at_ms', { ascending: false })
-    .limit(250);
+  try {
+    const { data, error } = await client
+      .from('wallet_requests')
+      .select('*')
+      .order('created_at_ms', { ascending: false })
+      .limit(250);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: CloudRestoredWalletRequest[] = [];
-  for (const row of data as Record<string, unknown>[]) {
-    const item = walletRequestRowToItem(row);
-    if (item) out.push(item);
+    if (error || !Array.isArray(data)) return [];
+    const out: CloudRestoredWalletRequest[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const item = walletRequestRowToItem(row);
+      if (item) out.push(item);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 export async function syncWalletRequestsToSupabase(
@@ -2097,8 +2359,12 @@ export async function syncWalletRequestsToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 export async function syncAdminWalletReviewToUserAccountSupabase(params: {
@@ -2108,42 +2374,51 @@ export async function syncAdminWalletReviewToUserAccountSupabase(params: {
   depositedMethodIds?: string[];
   depositRequest?: CryptoDepositRequest;
   withdrawalRequest?: CryptoWithdrawalRequest;
+  skipLiveBalanceOverwrite?: boolean;
 }): Promise<void> {
   const client = getSupabaseClient();
   const cleanEmail = normalizeEmail(params.userEmail);
   if (!client || !cleanEmail) return;
 
-  const existing = await resolveProfileRow(client, { email: cleanEmail });
-  if (existing) {
-    const nextLive = roundUsd(Math.max(0, Number(params.liveBalance) || 0));
-    const prevMethods = Array.isArray(existing.deposited_method_ids)
-      ? existing.deposited_method_ids.filter((m): m is string => typeof m === 'string')
-      : [];
-    const nextMethods = Array.isArray(params.depositedMethodIds)
-      ? Array.from(new Set([...prevMethods, ...params.depositedMethodIds])).slice(0, 20)
-      : prevMethods;
+  try {
+    const existing = await resolveProfileRow(client, { email: cleanEmail });
+    if (existing) {
+      const nextLive = roundUsd(Math.max(0, Number(params.liveBalance) || 0));
+      const prevMethods = Array.isArray(existing.deposited_method_ids)
+        ? existing.deposited_method_ids.filter((m): m is string => typeof m === 'string')
+        : [];
+      const nextMethods = Array.isArray(params.depositedMethodIds)
+        ? Array.from(new Set([...prevMethods, ...params.depositedMethodIds])).slice(0, 20)
+        : prevMethods;
 
-    await client
-      .from('profiles')
-      .update({
-        live_balance: nextLive,
+      const patchPayload: Record<string, unknown> = {
         deposited_method_ids: nextMethods,
         ledger_updated_at: Math.max(
           toNum(existing.ledger_updated_at, 0),
           Math.floor(params.ledgerUpdatedAt || Date.now())
         ),
         updated_at: new Date().toISOString(),
-      })
-      .eq('id', String(existing.id));
-  }
+      };
+      if (!params.skipLiveBalanceOverwrite) {
+        patchPayload.live_balance = nextLive;
+      }
 
-  if (params.depositRequest) {
-    await syncUserDepositsBatchToSupabase(params.depositRequest.userId, [params.depositRequest]);
-  }
-  if (params.withdrawalRequest) {
-    await syncUserWithdrawalsBatchToSupabase(params.withdrawalRequest.userId, [
-      params.withdrawalRequest,
-    ]);
+      await client
+        .from('profiles')
+        .update(patchPayload)
+        .eq('id', String(existing.id));
+    }
+
+    if (params.depositRequest) {
+      await syncUserDepositsBatchToSupabase(params.depositRequest.userId, [params.depositRequest]);
+    }
+    if (params.withdrawalRequest) {
+      await syncUserWithdrawalsBatchToSupabase(params.withdrawalRequest.userId, [
+        params.withdrawalRequest,
+      ]);
+    }
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -2155,19 +2430,23 @@ export async function loadAffiliateProgramConfigFromSupabase(): Promise<Affiliat
   const client = getSupabaseClient();
   if (!client) return null;
 
-  const { data, error } = await client
-    .from('affiliates')
-    .select('data')
-    .eq('id', AFFILIATE_PROGRAM_ROW_ID)
-    .maybeSingle();
+  try {
+    const { data, error } = await client
+      .from('affiliates')
+      .select('data')
+      .eq('id', AFFILIATE_PROGRAM_ROW_ID)
+      .maybeSingle();
 
-  if (error || !data) return null;
-  const raw = (data as { data?: unknown }).data;
-  if (!raw || typeof raw !== 'object') return null;
-  return (
-    cloudAffiliateProgramConfigDocToItem(raw as Record<string, unknown>) ??
-    DEFAULT_AFFILIATE_PROGRAM_SETTINGS
-  );
+    if (error || !data) return null;
+    const raw = (data as { data?: unknown }).data;
+    if (!raw || typeof raw !== 'object') return null;
+    return (
+      cloudAffiliateProgramConfigDocToItem(raw as Record<string, unknown>) ??
+      DEFAULT_AFFILIATE_PROGRAM_SETTINGS
+    );
+  } catch {
+    return null;
+  }
 }
 
 export async function saveAffiliateProgramConfigToSupabase(
@@ -2176,34 +2455,42 @@ export async function saveAffiliateProgramConfigToSupabase(
   const client = getSupabaseClient();
   if (!client) return;
 
-  await client.from('affiliates').upsert(
-    {
-      id: AFFILIATE_PROGRAM_ROW_ID,
-      data: settings,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  try {
+    await client.from('affiliates').upsert(
+      {
+        id: AFFILIATE_PROGRAM_ROW_ID,
+        data: settings,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function loadAffiliatesFromSupabase(): Promise<AffiliatePartner[]> {
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('affiliates')
-    .select('id, data')
-    .neq('id', AFFILIATE_PROGRAM_ROW_ID)
-    .limit(200);
+  try {
+    const { data, error } = await client
+      .from('affiliates')
+      .select('id, data')
+      .neq('id', AFFILIATE_PROGRAM_ROW_ID)
+      .limit(200);
 
-  if (error || !Array.isArray(data)) return [];
-  const out: AffiliatePartner[] = [];
-  for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
-    if (!row.data) continue;
-    const item = cloudAdminAffiliateDocToItem(row.data);
-    if (item) out.push(item);
+    if (error || !Array.isArray(data)) return [];
+    const out: AffiliatePartner[] = [];
+    for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
+      if (!row.data) continue;
+      const item = cloudAdminAffiliateDocToItem(row.data);
+      if (item) out.push(item);
+    }
+    return out;
+  } catch {
+    return [];
   }
-  return out;
 }
 
 export async function syncAllAffiliatesToSupabase(
@@ -2218,24 +2505,32 @@ export async function syncAllAffiliatesToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('affiliates').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('affiliates').upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 export async function loadAffiliatePayoutsFromSupabase(): Promise<AffiliatePayoutRequest[]> {
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client.from('affiliate_payouts').select('id, data').limit(200);
-  if (error || !Array.isArray(data)) return [];
-  const out: AffiliatePayoutRequest[] = [];
-  for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
-    if (!row.data) continue;
-    const item = cloudAdminAffiliatePayoutDocToItem(row.data);
-    if (item) out.push(item);
+  try {
+    const { data, error } = await client.from('affiliate_payouts').select('id, data').limit(200);
+    if (error || !Array.isArray(data)) return [];
+    const out: AffiliatePayoutRequest[] = [];
+    for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
+      if (!row.data) continue;
+      const item = cloudAdminAffiliatePayoutDocToItem(row.data);
+      if (item) out.push(item);
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    return out;
+  } catch {
+    return [];
   }
-  out.sort((a, b) => b.createdAt - a.createdAt);
-  return out;
 }
 
 export async function syncAllAffiliatePayoutsToSupabase(
@@ -2250,8 +2545,12 @@ export async function syncAllAffiliatePayoutsToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client.from('affiliate_payouts').upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client.from('affiliate_payouts').upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 export async function loadAffiliateAttributionsFromSupabase(): Promise<
@@ -2260,19 +2559,23 @@ export async function loadAffiliateAttributionsFromSupabase(): Promise<
   const client = getSupabaseClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from('affiliate_attributions')
-    .select('id, data')
-    .limit(250);
-  if (error || !Array.isArray(data)) return [];
-  const out: AffiliateReferralAttribution[] = [];
-  for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
-    if (!row.data) continue;
-    const item = cloudAdminAffiliateAttributionDocToItem(row.data);
-    if (item) out.push(item);
+  try {
+    const { data, error } = await client
+      .from('affiliate_attributions')
+      .select('id, data')
+      .limit(250);
+    if (error || !Array.isArray(data)) return [];
+    const out: AffiliateReferralAttribution[] = [];
+    for (const row of data as Array<{ id: string; data?: Record<string, unknown> }>) {
+      if (!row.data) continue;
+      const item = cloudAdminAffiliateAttributionDocToItem(row.data);
+      if (item) out.push(item);
+    }
+    out.sort((a, b) => b.registeredAt - a.registeredAt);
+    return out;
+  } catch {
+    return [];
   }
-  out.sort((a, b) => b.registeredAt - a.registeredAt);
-  return out;
 }
 
 export async function syncAllAffiliateAttributionsToSupabase(
@@ -2287,10 +2590,14 @@ export async function syncAllAffiliateAttributionsToSupabase(
     updated_at: new Date().toISOString(),
   }));
 
-  const { error } = await client
-    .from('affiliate_attributions')
-    .upsert(rows, { onConflict: 'id' });
-  return { syncedCount: error ? 0 : rows.length };
+  try {
+    const { error } = await client
+      .from('affiliate_attributions')
+      .upsert(rows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : rows.length };
+  } catch {
+    return { syncedCount: 0 };
+  }
 }
 
 // ============================================================================
@@ -2336,16 +2643,20 @@ export function subscribeSupabaseUserRealtime(
   const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
 
   const refresh = async () => {
-    const { primary: row, allIds } = await resolveProfileRows(client, {
-      uid: params.uid,
-      email: params.email,
-    });
-    for (const id of allIds) knownIds.add(id);
-    if (!row) return;
-    const qUser = profileRowToQuotexUser(row);
-    if (qUser) onDoc(qUser);
-    const acc = profileRowToUserAccount(row);
-    if (acc && onAccount) onAccount(acc);
+    try {
+      const { primary: row, allIds } = await resolveProfileRows(client, {
+        uid: params.uid,
+        email: params.email,
+      });
+      for (const id of allIds) knownIds.add(id);
+      if (!row) return;
+      const qUser = profileRowToQuotexUser(row);
+      if (qUser) onDoc(qUser);
+      const acc = profileRowToUserAccount(row);
+      if (acc && onAccount) onAccount(acc);
+    } catch {
+      // Non-fatal: keep local state
+    }
   };
 
   void refresh();
@@ -2373,31 +2684,35 @@ export function subscribeSupabaseTradesRealtime(
   const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
 
   const refresh = async () => {
-    const { allIds, allEmails } = await resolveProfileRows(client, {
-      uid: cleanUid,
-      email: cleanEmail,
-    });
-    for (const id of allIds) knownIds.add(id);
-    const filters: string[] = [];
-    if (allIds.length > 0) filters.push(`user_id.in.(${allIds.join(',')})`);
-    if (allEmails.length > 0) filters.push(`email.in.(${allEmails.join(',')})`);
-    if (filters.length === 0) return;
+    try {
+      const { allIds, allEmails } = await resolveProfileRows(client, {
+        uid: cleanUid,
+        email: cleanEmail,
+      });
+      for (const id of allIds) knownIds.add(id);
+      const filters: string[] = [];
+      if (allIds.length > 0) filters.push(`user_id.in.(${encodePostgrestInList(allIds)})`);
+      if (allEmails.length > 0) filters.push(`email.in.(${encodePostgrestInList(allEmails)})`);
+      if (filters.length === 0) return;
 
-    const { data, error } = await client
-      .from('trades')
-      .select('*')
-      .or(filters.join(','))
-      .order('settled_at', { ascending: false })
-      .limit(500);
-    if (error || !Array.isArray(data)) return;
+      const { data, error } = await client
+        .from('trades')
+        .select('*')
+        .or(filters.join(','))
+        .order('settled_at', { ascending: false })
+        .limit(500);
+      if (error || !Array.isArray(data)) return;
 
-    const out: QuotexTradeDoc[] = [];
-    for (const row of data as Record<string, unknown>[]) {
-      const parsed = tradeRowToQuotexTradeDoc(row);
-      if (parsed) out.push(parsed);
+      const out: QuotexTradeDoc[] = [];
+      for (const row of data as Record<string, unknown>[]) {
+        const parsed = tradeRowToQuotexTradeDoc(row);
+        if (parsed) out.push(parsed);
+      }
+      out.sort((a, b) => (b.settledAt ?? b.createdAtMs) - (a.settledAt ?? a.createdAtMs));
+      onTrades(out);
+    } catch {
+      // Non-fatal
     }
-    out.sort((a, b) => (b.settledAt ?? b.createdAtMs) - (a.settledAt ?? a.createdAtMs));
-    onTrades(out);
   };
 
   void refresh();
@@ -2425,24 +2740,28 @@ export function subscribeSupabaseDailyBalancesRealtime(
   const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
 
   const refresh = async () => {
-    const { allIds } = await resolveProfileRows(client, { uid: cleanUid, email: cleanEmail });
-    for (const id of allIds) knownIds.add(id);
-    if (allIds.length === 0) return;
+    try {
+      const { allIds } = await resolveProfileRows(client, { uid: cleanUid, email: cleanEmail });
+      for (const id of allIds) knownIds.add(id);
+      if (allIds.length === 0) return;
 
-    const { data, error } = await client
-      .from('daily_balances')
-      .select('*')
-      .in('user_id', allIds)
-      .order('date_key', { ascending: false })
-      .limit(60);
-    if (error || !Array.isArray(data)) return;
+      const { data, error } = await client
+        .from('daily_balances')
+        .select('*')
+        .in('user_id', allIds)
+        .order('date_key', { ascending: false })
+        .limit(60);
+      if (error || !Array.isArray(data)) return;
 
-    const out: DailyBalanceDoc[] = [];
-    for (const row of data as Record<string, unknown>[]) {
-      const parsed = dailyBalanceRowToDoc(row);
-      if (parsed) out.push(parsed);
+      const out: DailyBalanceDoc[] = [];
+      for (const row of data as Record<string, unknown>[]) {
+        const parsed = dailyBalanceRowToDoc(row);
+        if (parsed) out.push(parsed);
+      }
+      onDailyBalances(out);
+    } catch {
+      // Non-fatal
     }
-    onDailyBalances(out);
   };
 
   void refresh();
@@ -2465,8 +2784,12 @@ export function subscribeDailyLeaderboardFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const entries = await loadDailyLeaderboardFromSupabase(dayKey);
-    onEntries(entries);
+    try {
+      const entries = await loadDailyLeaderboardFromSupabase(dayKey);
+      onEntries(entries);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2482,19 +2805,23 @@ export function subscribeSupabaseLeaderboardUsersRealtime(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const { data, error } = await client
-      .from('profiles')
-      .select('*')
-      .eq('is_public_leaderboard', true)
-      .order('total_profit', { ascending: false })
-      .limit(50);
-    if (error || !Array.isArray(data)) return;
-    const out: QuotexUserDoc[] = [];
-    for (const row of data as Record<string, unknown>[]) {
-      const parsed = profileRowToQuotexUser(row);
-      if (parsed) out.push(parsed);
+    try {
+      const { data, error } = await client
+        .from('profiles')
+        .select('*')
+        .eq('is_public_leaderboard', true)
+        .order('total_profit', { ascending: false })
+        .limit(50);
+      if (error || !Array.isArray(data)) return;
+      const out: QuotexUserDoc[] = [];
+      for (const row of data as Record<string, unknown>[]) {
+        const parsed = profileRowToQuotexUser(row);
+        if (parsed) out.push(parsed);
+      }
+      onUsers(out);
+    } catch {
+      // Non-fatal
     }
-    onUsers(out);
   };
 
   void refresh();
@@ -2514,8 +2841,12 @@ export function subscribePlatformSettingsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const settings = await loadPlatformSettingsFromSupabase();
-    if (settings) onData(settings);
+    try {
+      const settings = await loadPlatformSettingsFromSupabase();
+      if (settings) onData(settings);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2531,8 +2862,12 @@ export function subscribePaymentMethodsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const methods = await loadPaymentMethodsFromSupabase();
-    if (methods.length > 0) onMethods(methods);
+    try {
+      const methods = await loadPaymentMethodsFromSupabase();
+      if (methods.length > 0) onMethods(methods);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2548,8 +2883,12 @@ export function subscribeNotificationsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const items = await loadNotificationsFromSupabase();
-    onNotifications(items);
+    try {
+      const items = await loadNotificationsFromSupabase();
+      if (items.length > 0) onNotifications(items);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2565,8 +2904,12 @@ export function subscribeBonusCodesFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const codes = await loadBonusCodesFromSupabase();
-    onCodes(codes);
+    try {
+      const codes = await loadBonusCodesFromSupabase();
+      if (codes.length > 0) onCodes(codes);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2582,8 +2925,12 @@ export function subscribeAffiliateProgramConfigFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const cfg = await loadAffiliateProgramConfigFromSupabase();
-    if (cfg) onConfig(cfg);
+    try {
+      const cfg = await loadAffiliateProgramConfigFromSupabase();
+      if (cfg) onConfig(cfg);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2599,8 +2946,12 @@ export function subscribeAdminUsersFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const users = await loadAdminUsersFromSupabase();
-    onUsers(users);
+    try {
+      const users = await loadAdminUsersFromSupabase();
+      if (users.length > 0) onUsers(users);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2616,8 +2967,12 @@ export function subscribeAdminUserAccountsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const accounts = await loadUserAccountsFromSupabase();
-    onAccounts(accounts);
+    try {
+      const accounts = await loadUserAccountsFromSupabase();
+      if (accounts.length > 0) onAccounts(accounts);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2633,8 +2988,12 @@ export function subscribeAdminQuotexUsersRealtimeFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const users = await loadAdminQuotexUsersFromSupabase();
-    onUsers(users);
+    try {
+      const users = await loadAdminQuotexUsersFromSupabase();
+      if (users.length > 0) onUsers(users);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2650,8 +3009,12 @@ export function subscribeWalletRequestsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const items = await loadWalletRequestsFromSupabase();
-    onRequests(items);
+    try {
+      const items = await loadWalletRequestsFromSupabase();
+      if (items.length > 0) onRequests(items);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2667,8 +3030,12 @@ export function subscribeAdminAffiliatesFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const partners = await loadAffiliatesFromSupabase();
-    onPartners(partners);
+    try {
+      const partners = await loadAffiliatesFromSupabase();
+      if (partners.length > 0) onPartners(partners);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2684,8 +3051,12 @@ export function subscribeAdminAffiliatePayoutsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const payouts = await loadAffiliatePayoutsFromSupabase();
-    onPayouts(payouts);
+    try {
+      const payouts = await loadAffiliatePayoutsFromSupabase();
+      if (payouts.length > 0) onPayouts(payouts);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
@@ -2701,8 +3072,12 @@ export function subscribeAdminAffiliateAttributionsFromSupabase(
   if (!client) return () => {};
 
   const refresh = async () => {
-    const attributions = await loadAffiliateAttributionsFromSupabase();
-    onAttributions(attributions);
+    try {
+      const attributions = await loadAffiliateAttributionsFromSupabase();
+      if (attributions.length > 0) onAttributions(attributions);
+    } catch {
+      // Non-fatal
+    }
   };
 
   void refresh();
