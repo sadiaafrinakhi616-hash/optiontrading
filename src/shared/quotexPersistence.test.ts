@@ -318,5 +318,158 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
     assert.equal(sBigLoss.newBalance, 0);
     assert.equal(computeAvailableLiveBalance(sBigLoss.newBalance, [{ amount: 50 }]), 0);
   });
+
+  it('keeps LOSS deducted, credits WIN 90%, refunds DRAW, and locks daily openingBalance when stakeAlreadyDeducted=true', () => {
+    const t0 = Date.UTC(2026, 11, 15, 6, 0, 0);
+
+    // Initial balance $18,005.46 -> user opens $5,000 LIVE trade (deducted immediately -> $13,005.46)
+    const afterOpen1 = 18005.46 - 5000;
+    assert.equal(afterOpen1, 13005.46);
+    assert.equal(
+      computeAvailableLiveBalance(afterOpen1, [{ amount: 5000, stakeDeducted: true }]),
+      13005.46
+    );
+
+    // 1) $5,000 LOSS settles -> balance stays $13,005.46 (NOT reverted to $18,005.46!), totalProfit = -5000
+    const lossSettle = computeAtomicQuotexSettlement({
+      uid: 'u_gmail_1',
+      tradeId: 'trd_loss_5k',
+      email: 'shifatfx86@gmail.com',
+      emailVerified: true,
+      displayName: 'shifatfx86',
+      country: 'BD',
+      pair: 'EUR/USD (OTC)',
+      direction: 'BUY',
+      amount: 5000,
+      payoutPercent: 90,
+      entryPrice: 1.095,
+      exitPrice: 1.091,
+      settledAtMs: t0,
+      stakeAlreadyDeducted: true,
+      otherOpenDeductedStakes: 0,
+      existingUser: {
+        balance: afterOpen1,
+        totalProfit: 0,
+        totalTurnover: 0,
+        wins: 0,
+        losses: 0,
+        displayName: 'shifatfx86',
+        country: 'BD',
+      },
+      existingDailyBalance: null,
+    });
+
+    assert.equal(lossSettle.result, 'LOSS');
+    assert.equal(lossSettle.pnl, -5000);
+    assert.equal(lossSettle.newBalance, 13005.46);
+    assert.equal(lossSettle.nextUser.balance, 13005.46);
+    assert.equal(lossSettle.nextUser.totalProfit, -5000);
+    assert.equal(lossSettle.nextUser.losses, 1);
+    assert.equal(lossSettle.nextUser.email, 'shifatfx86@gmail.com');
+    assert.equal(lossSettle.nextUser.emailVerified, true);
+    assert.equal(lossSettle.nextDailyBalance.openingBalance, 18005.46);
+    assert.equal(lossSettle.nextDailyBalance.closingBalance, 13005.46);
+    assert.equal(lossSettle.nextDailyBalance.netPnl, -5000);
+
+    // 2) User opens $1,000 LIVE trade at 90% payout (deducted -> $12,005.46), then settles WIN (+$1,900 credited -> $13,905.46)
+    const afterOpen2 = lossSettle.newBalance - 1000;
+    const winSettle = computeAtomicQuotexSettlement({
+      uid: 'u_gmail_1',
+      tradeId: 'trd_win_1k',
+      email: 'shifatfx86@gmail.com',
+      emailVerified: true,
+      displayName: 'shifatfx86',
+      country: 'BD',
+      pair: 'EUR/USD (OTC)',
+      direction: 'BUY',
+      amount: 1000,
+      payoutPercent: 90,
+      entryPrice: 1.091,
+      exitPrice: 1.094,
+      settledAtMs: t0 + 60_000,
+      stakeAlreadyDeducted: true,
+      otherOpenDeductedStakes: 0,
+      existingUser: {
+        ...lossSettle.nextUser,
+        balance: afterOpen2,
+      },
+      existingDailyBalance: lossSettle.nextDailyBalance,
+    });
+
+    assert.equal(winSettle.result, 'WIN');
+    assert.equal(winSettle.pnl, 900);
+    assert.equal(winSettle.newBalance, 13905.46);
+    assert.equal(winSettle.nextUser.totalProfit, -4100);
+    assert.equal(winSettle.nextUser.wins, 1);
+    assert.equal(winSettle.nextDailyBalance.openingBalance, 18005.46);
+    assert.equal(winSettle.nextDailyBalance.closingBalance, 13905.46);
+    assert.equal(winSettle.nextDailyBalance.netPnl, -4100);
+
+    // 3) Standalone $1,000 @ 90% WIN leaderboard entry ranks #1 with +900 netProfit
+    const standaloneWin = computeAtomicQuotexSettlement({
+      uid: 'u_fresh',
+      tradeId: 'trd_fresh_win',
+      displayName: 'shifatfx86',
+      country: 'BD',
+      pair: 'EUR/USD (OTC)',
+      direction: 'BUY',
+      amount: 1000,
+      payoutPercent: 90,
+      entryPrice: 1.091,
+      exitPrice: 1.094,
+      settledAtMs: t0 + 120_000,
+      stakeAlreadyDeducted: true,
+      existingUser: {
+        balance: 9000,
+        totalProfit: 0,
+        totalTurnover: 0,
+        wins: 0,
+        losses: 0,
+        displayName: 'shifatfx86',
+        country: 'BD',
+      },
+      existingDailyBalance: null,
+    });
+    assert.equal(standaloneWin.newBalance, 10900);
+    const lb = quotexUsersToLeaderboardEntries([standaloneWin.nextUser], 'u_fresh');
+    assert.equal(lb[0].rank, 1);
+    assert.equal(lb[0].netProfit, 900);
+    assert.equal(lb[0].isCurrentUser, true);
+
+    // 4) DRAW refunds exact $500 stake when stakeAlreadyDeducted=true
+    const drawSettle = computeAtomicQuotexSettlement({
+      uid: 'u_fresh',
+      tradeId: 'trd_draw_500',
+      displayName: 'shifatfx86',
+      country: 'BD',
+      pair: 'EUR/USD (OTC)',
+      direction: 'BUY',
+      amount: 500,
+      payoutPercent: 90,
+      entryPrice: 1.091,
+      exitPrice: 1.091,
+      settledAtMs: t0 + 180_000,
+      stakeAlreadyDeducted: true,
+      existingUser: {
+        ...standaloneWin.nextUser,
+        balance: standaloneWin.newBalance - 500,
+      },
+      existingDailyBalance: standaloneWin.nextDailyBalance,
+    });
+    assert.equal(drawSettle.result, 'DRAW');
+    assert.equal(drawSettle.newBalance, 10900);
+  });
+
+  it('avoids double-deducting active trades already marked stakeDeducted=true', () => {
+    assert.equal(
+      computeAvailableLiveBalance(13005.46, [
+        { amount: 5000, stakeDeducted: true },
+        { amount: 1000, stakeDeducted: false },
+        { amount: 250 },
+      ]),
+      11755.46
+    );
+  });
 });
+
 

@@ -1374,7 +1374,7 @@
     },
     "QuotexUser": {
       "title": "Quotex Live Trader Balance & Stats",
-      "description": "Non-PII authoritative live account balance and cumulative trading stats used for atomic settlements and live leaderboard.",
+      "description": "Owner-private authoritative live account balance, verified Gmail identity, cumulative profit, turnover, wins/losses, and standing.",
       "type": "object",
       "properties": {
         "uid": {
@@ -1383,6 +1383,12 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_-]+$"
         },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "emailVerified": { "type": "boolean" },
         "displayName": {
           "type": "string",
           "minLength": 1,

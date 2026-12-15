@@ -35,6 +35,14 @@ import {
   type CloudRestoredWalletRequest,
 } from '../shared/firestorePayload.ts';
 import type { CloudTraderImportItem } from './authStore.ts';
+import {
+  quotexTradeDocToClosedTrade,
+  roundUsd,
+  type QuotexTradeDirection,
+  type QuotexTradeDoc,
+  type QuotexTradeResult,
+  type QuotexUserDoc,
+} from '../shared/quotexPersistence.ts';
 import type {
   AccountMode,
   ActiveTrade,
@@ -406,6 +414,158 @@ export async function fetchCloudUserAccountWithIdTokenRest(
   if (decoded.isUserAccount !== true) return null;
 
   return cloudUserAccountDocToItem(decoded);
+}
+
+export async function fetchQuotexUserWithIdTokenRest(
+  firebaseUid: string,
+  idToken: string
+): Promise<QuotexUserDoc | null> {
+  const cfg = readFirebaseClientConfig();
+  const cleanUid = firebaseUid.trim();
+  const cleanToken = idToken.trim();
+  if (!cfg || !cleanUid || !cleanToken) return null;
+
+  const base = buildDocBaseUrl(cfg);
+  const url = `${base}/users/${encodeURIComponent(cleanUid)}?key=${encodeURIComponent(cfg.apiKey)}`;
+  const res = await fetchJsonWithTimeout(url, {
+    Authorization: `Bearer ${cleanToken}`,
+  });
+  if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+    return null;
+  }
+
+  const docItem = res.json as FirestoreRestDocument;
+  if (!docItem.fields) return null;
+  const decoded = decodeFirestoreFields(docItem.fields);
+  const balance =
+    typeof decoded.balance === 'number' && Number.isFinite(decoded.balance)
+      ? roundUsd(Math.max(0, decoded.balance))
+      : 0;
+  const totalProfit =
+    typeof decoded.totalProfit === 'number' && Number.isFinite(decoded.totalProfit)
+      ? roundUsd(decoded.totalProfit)
+      : 0;
+  const totalTurnover =
+    typeof decoded.totalTurnover === 'number' && Number.isFinite(decoded.totalTurnover)
+      ? roundUsd(Math.max(0, decoded.totalTurnover))
+      : 0;
+  const wins =
+    typeof decoded.wins === 'number' && Number.isFinite(decoded.wins)
+      ? Math.max(0, Math.floor(decoded.wins))
+      : 0;
+  const losses =
+    typeof decoded.losses === 'number' && Number.isFinite(decoded.losses)
+      ? Math.max(0, Math.floor(decoded.losses))
+      : 0;
+
+  return {
+    uid: typeof decoded.uid === 'string' && decoded.uid.trim() ? decoded.uid.trim() : cleanUid,
+    ...(typeof decoded.email === 'string' && decoded.email.trim()
+      ? { email: decoded.email.trim().toLowerCase().slice(0, 160) }
+      : {}),
+    ...(decoded.emailVerified === true ? { emailVerified: true } : {}),
+    displayName:
+      typeof decoded.displayName === 'string' && decoded.displayName.trim()
+        ? decoded.displayName.trim().slice(0, 80)
+        : 'Trader',
+    country:
+      typeof decoded.country === 'string' && decoded.country.trim()
+        ? decoded.country.trim().slice(0, 60)
+        : 'BD',
+    balance,
+    totalProfit,
+    totalTurnover,
+    wins,
+    losses,
+    isPublicLeaderboard: true,
+    createdAtMs: typeof decoded.createdAt === 'number' ? decoded.createdAt : undefined,
+    updatedAtMs: typeof decoded.updatedAt === 'number' ? decoded.updatedAt : undefined,
+  };
+}
+
+export async function fetchQuotexTradesWithIdTokenRest(
+  firebaseUid: string,
+  idToken: string
+): Promise<ClosedTrade[]> {
+  const cfg = readFirebaseClientConfig();
+  const cleanUid = firebaseUid.trim();
+  const cleanToken = idToken.trim();
+  if (!cfg || !cleanUid || !cleanToken) return [];
+
+  const base = buildDocBaseUrl(cfg);
+  const userPath = `${base}/users/${encodeURIComponent(cleanUid)}`;
+  const tradeRes = await fetchLatestSubcollectionDocsWithIdTokenRest(
+    userPath,
+    'trades',
+    'createdAt',
+    150,
+    cfg.apiKey,
+    { Authorization: `Bearer ${cleanToken}` },
+    2
+  );
+  if (tradeRes.status !== 200 || tradeRes.docs.length === 0) return [];
+
+  const closed: ClosedTrade[] = [];
+  for (const d of tradeRes.docs) {
+    if (!d.fields) continue;
+    const raw = decodeFirestoreFields(d.fields);
+    const amount =
+      typeof raw.amount === 'number' && Number.isFinite(raw.amount) ? roundUsd(raw.amount) : 0;
+    const entryPrice =
+      typeof raw.entryPrice === 'number' && Number.isFinite(raw.entryPrice) ? raw.entryPrice : 0;
+    const exitPrice =
+      typeof raw.exitPrice === 'number' && Number.isFinite(raw.exitPrice) ? raw.exitPrice : 0;
+    if (amount <= 0 || entryPrice <= 0 || exitPrice <= 0) continue;
+
+    const docNameParts = typeof d.name === 'string' ? d.name.split('/') : [];
+    const fallbackId = docNameParts[docNameParts.length - 1] || '';
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fallbackId;
+    if (!id) continue;
+
+    const direction: QuotexTradeDirection = raw.direction === 'SELL' ? 'SELL' : 'BUY';
+    const result: QuotexTradeResult =
+      raw.result === 'WIN' ? 'WIN' : raw.result === 'LOSS' ? 'LOSS' : 'DRAW';
+    const settledAt =
+      typeof raw.settledAt === 'number' && Number.isFinite(raw.settledAt)
+        ? Math.floor(raw.settledAt)
+        : undefined;
+    const createdAtMs =
+      typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+        ? Math.floor(raw.createdAt)
+        : settledAt ?? Date.now();
+
+    const tradeDoc: QuotexTradeDoc = {
+      id,
+      uid: cleanUid,
+      ...(typeof raw.symbol === 'string' && raw.symbol.trim() ? { symbol: raw.symbol.trim() } : {}),
+      pair: typeof raw.pair === 'string' && raw.pair.trim() ? raw.pair.trim() : 'EUR/USD (OTC)',
+      direction,
+      amount,
+      payoutPercent:
+        typeof raw.payoutPercent === 'number' && Number.isFinite(raw.payoutPercent)
+          ? raw.payoutPercent
+          : 85,
+      entryPrice,
+      exitPrice,
+      result,
+      pnl: typeof raw.pnl === 'number' && Number.isFinite(raw.pnl) ? roundUsd(raw.pnl) : 0,
+      balanceAfter:
+        typeof raw.balanceAfter === 'number' && Number.isFinite(raw.balanceAfter)
+          ? roundUsd(Math.max(0, raw.balanceAfter))
+          : 0,
+      ...(typeof raw.openedAt === 'number' && Number.isFinite(raw.openedAt)
+        ? { openedAt: Math.floor(raw.openedAt) }
+        : {}),
+      ...(typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt)
+        ? { expiresAt: Math.floor(raw.expiresAt) }
+        : {}),
+      ...(settledAt !== undefined ? { settledAt } : {}),
+      createdAtMs,
+    };
+    closed.push(quotexTradeDocToClosedTrade(tradeDoc));
+  }
+  closed.sort((a, b) => b.settledAt - a.settledAt);
+  return closed;
 }
 
 let cachedMetadataToken: { token: string; expiresAt: number } | null = null;
@@ -1732,6 +1892,32 @@ export async function syncAdminWalletReviewWithIdTokenRest(params: {
       ],
       cleanToken
     );
+
+    // Keep users/{targetUid}.balance in sync when admin approves/rejects deposits or withdrawals
+    const existingQuotexUserStatus = await fetchDocStatusWithIdTokenRest(
+      cfg,
+      `users/${encodeURIComponent(targetUid)}`,
+      cleanToken
+    ).catch(() => null);
+    if (existingQuotexUserStatus?.exists) {
+      await commitWritesWithIdTokenRest(
+        cfg,
+        [
+          {
+            update: {
+              name: buildResourceDocName(cfg, `users/${targetUid}`),
+              fields: encodeFirestoreFields({
+                balance: Math.max(0, Math.round(params.liveBalance * 100) / 100),
+              }),
+            },
+            updateMask: { fieldPaths: ['balance'] },
+            updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            currentDocument: { exists: true },
+          },
+        ],
+        cleanToken
+      ).catch(() => false);
+    }
 
     if (params.depositRequest) {
       const depPayload = sanitizeUserDepositForCloud(params.depositRequest, targetUid, adminUid);

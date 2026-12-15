@@ -8,10 +8,16 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  updateDoc,
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isFirestoreQuotaPaused, OperationType } from '../firebase';
+import {
+  cloudLeaderboardDailyDocToItem,
+  getUtcDayKey,
+  type CloudRestoredLeaderboardDailyEntry,
+} from '../shared/firestorePayload';
 import {
   computeAtomicQuotexSettlement,
   roundUsd,
@@ -42,6 +48,13 @@ function parseFirestoreTimestampMs(val: unknown): number | undefined {
   return undefined;
 }
 
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === 'permission-denied') return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return msg.toLowerCase().includes('missing or insufficient permissions');
+}
+
 function parseQuotexUserDoc(uid: string, raw: Record<string, unknown> | undefined): QuotexUserDoc | null {
   if (!raw || typeof raw !== 'object') return null;
   const displayName =
@@ -49,6 +62,11 @@ function parseQuotexUserDoc(uid: string, raw: Record<string, unknown> | undefine
       ? raw.displayName.trim().slice(0, 80)
       : 'Trader';
   const country = typeof raw.country === 'string' && raw.country.trim().length > 0 ? raw.country.trim().slice(0, 60) : 'BD';
+  const email =
+    typeof raw.email === 'string' && raw.email.trim().length > 0
+      ? raw.email.trim().toLowerCase().slice(0, 160)
+      : undefined;
+  const emailVerified = raw.emailVerified === true;
   const balance = typeof raw.balance === 'number' && Number.isFinite(raw.balance) ? roundUsd(Math.max(0, raw.balance)) : 0;
   const totalProfit = typeof raw.totalProfit === 'number' && Number.isFinite(raw.totalProfit) ? roundUsd(raw.totalProfit) : 0;
   const totalTurnover = typeof raw.totalTurnover === 'number' && Number.isFinite(raw.totalTurnover) ? roundUsd(Math.max(0, raw.totalTurnover)) : 0;
@@ -57,6 +75,8 @@ function parseQuotexUserDoc(uid: string, raw: Record<string, unknown> | undefine
 
   return {
     uid: typeof raw.uid === 'string' && raw.uid.trim() ? raw.uid.trim() : uid,
+    ...(email ? { email } : {}),
+    ...(emailVerified ? { emailVerified: true } : {}),
     displayName,
     country,
     balance,
@@ -155,10 +175,13 @@ function isSignedInMatchingUid(uid: string): boolean {
 
 /**
  * Ensures `users/{uid}` exists ONLY if confirmed missing on Firestore server.
- * Never overwrites an existing document with initial/default state.
+ * Never overwrites an existing document's saved balance or stats.
+ * Attaches verified Gmail identity (`email`, `emailVerified`) when available.
  */
 export async function ensureQuotexUserInitialized(params: {
   uid: string;
+  email?: string;
+  emailVerified?: boolean;
   displayName: string;
   country?: string;
   seedInitialBalance?: number;
@@ -168,52 +191,222 @@ export async function ensureQuotexUserInitialized(params: {
   }
   const docPath = `users/${params.uid}`;
   const userRef = doc(db, 'users', params.uid);
+  const cleanEmail =
+    typeof params.email === 'string' && params.email.trim().length > 0
+      ? params.email.trim().toLowerCase().slice(0, 160)
+      : undefined;
+  const isVerified = params.emailVerified === true && Boolean(cleanEmail);
 
   try {
     const serverSnap = await getDocFromServer(userRef);
     if (serverSnap.exists()) {
-      return parseQuotexUserDoc(params.uid, serverSnap.data() as Record<string, unknown>);
+      const existing = parseQuotexUserDoc(params.uid, serverSnap.data() as Record<string, unknown>);
+      if (
+        existing &&
+        isVerified &&
+        cleanEmail &&
+        (existing.email !== cleanEmail || existing.emailVerified !== true)
+      ) {
+        void updateDoc(userRef, {
+          email: cleanEmail,
+          emailVerified: true,
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+      }
+      return existing;
     }
 
     const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
     const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
     const initialBalance = roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0));
 
-    return await runTransaction(db, async (tx) => {
-      const txSnap = await tx.get(userRef);
-      if (txSnap.exists()) {
-        return parseQuotexUserDoc(params.uid, txSnap.data() as Record<string, unknown>);
+    const runInitTx = async (includeEmailFields: boolean): Promise<QuotexUserDoc | null> =>
+      runTransaction(db, async (tx) => {
+        const txSnap = await tx.get(userRef);
+        if (txSnap.exists()) {
+          return parseQuotexUserDoc(params.uid, txSnap.data() as Record<string, unknown>);
+        }
+        const emailAddon =
+          includeEmailFields && cleanEmail
+            ? { email: cleanEmail, ...(isVerified ? { emailVerified: true } : {}) }
+            : {};
+        const newDoc = {
+          uid: params.uid,
+          ...emailAddon,
+          displayName: cleanName,
+          country: cleanCountry,
+          balance: initialBalance,
+          totalProfit: 0,
+          totalTurnover: 0,
+          wins: 0,
+          losses: 0,
+          isPublicLeaderboard: true as const,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        tx.set(userRef, newDoc);
+        return {
+          uid: params.uid,
+          ...(includeEmailFields && cleanEmail ? { email: cleanEmail } : {}),
+          ...(includeEmailFields && isVerified ? { emailVerified: true } : {}),
+          displayName: cleanName,
+          country: cleanCountry,
+          balance: initialBalance,
+          totalProfit: 0,
+          totalTurnover: 0,
+          wins: 0,
+          losses: 0,
+          isPublicLeaderboard: true,
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        };
+      });
+
+    try {
+      return await runInitTx(Boolean(cleanEmail));
+    } catch (txErr) {
+      if (cleanEmail && isPermissionDeniedError(txErr)) {
+        return await runInitTx(false);
       }
-      const newDoc = {
-        uid: params.uid,
-        displayName: cleanName,
-        country: cleanCountry,
-        balance: initialBalance,
-        totalProfit: 0,
-        totalTurnover: 0,
-        wins: 0,
-        losses: 0,
-        isPublicLeaderboard: true as const,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      tx.set(userRef, newDoc);
-      return {
-        uid: params.uid,
-        displayName: cleanName,
-        country: cleanCountry,
-        balance: initialBalance,
-        totalProfit: 0,
-        totalTurnover: 0,
-        wins: 0,
-        losses: 0,
-        isPublicLeaderboard: true,
-        createdAtMs: Date.now(),
-        updatedAtMs: Date.now(),
-      };
-    });
+      throw txErr;
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export type OpenLiveTradeFirestoreResult =
+  | {
+      ok: true;
+      newBalance: number;
+      nextUser: QuotexUserDoc;
+    }
+  | {
+      ok: false;
+      reason: 'INSUFFICIENT_BALANCE' | 'UNAVAILABLE';
+      currentBalance: number;
+    };
+
+/**
+ * Atomically deducts `amount` from `users/{uid}.balance` when a LIVE trade opens,
+ * verifying sufficient balance before committing.
+ */
+export async function openLiveTradeInFirestore(params: {
+  uid: string;
+  amount: number;
+  displayName: string;
+  country?: string;
+  email?: string;
+  emailVerified?: boolean;
+  seedInitialBalance?: number;
+}): Promise<OpenLiveTradeFirestoreResult> {
+  if (!isSignedInMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
+    return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
+  }
+  const safeAmount = roundUsd(Math.max(0.01, Number(params.amount) || 0));
+  const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
+  const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
+  const cleanEmail =
+    typeof params.email === 'string' && params.email.trim().length > 0
+      ? params.email.trim().toLowerCase().slice(0, 160)
+      : undefined;
+  const isVerified = params.emailVerified === true && Boolean(cleanEmail);
+  const userRef = doc(db, 'users', params.uid);
+
+  const runOpenTx = async (includeEmailFields: boolean): Promise<OpenLiveTradeFirestoreResult> =>
+    runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      const existing = snap.exists()
+        ? parseQuotexUserDoc(params.uid, snap.data() as Record<string, unknown>)
+        : null;
+
+      const currentBalance =
+        existing &&
+        !(
+          existing.balance === 0 &&
+          existing.wins === 0 &&
+          existing.losses === 0 &&
+          existing.totalTurnover === 0 &&
+          typeof params.seedInitialBalance === 'number' &&
+          Number.isFinite(params.seedInitialBalance) &&
+          params.seedInitialBalance > 0
+        )
+          ? existing.balance
+          : roundUsd(Math.max(0, Number(params.seedInitialBalance ?? existing?.balance ?? 0) || 0));
+
+      if (currentBalance < safeAmount) {
+        return {
+          ok: false,
+          reason: 'INSUFFICIENT_BALANCE',
+          currentBalance,
+        };
+      }
+
+      const newBalance = roundUsd(Math.max(0, currentBalance - safeAmount));
+      const emailAddon =
+        includeEmailFields && cleanEmail
+          ? { email: cleanEmail, ...(isVerified ? { emailVerified: true } : {}) }
+          : {};
+
+      if (!snap.exists()) {
+        tx.set(userRef, {
+          uid: params.uid,
+          ...emailAddon,
+          displayName: cleanName,
+          country: cleanCountry,
+          balance: newBalance,
+          totalProfit: 0,
+          totalTurnover: 0,
+          wins: 0,
+          losses: 0,
+          isPublicLeaderboard: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(userRef, {
+          ...emailAddon,
+          displayName: cleanName,
+          country: cleanCountry,
+          balance: newBalance,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const nextUser: QuotexUserDoc = {
+        uid: params.uid,
+        ...(cleanEmail ? { email: cleanEmail } : existing?.email ? { email: existing.email } : {}),
+        ...(isVerified || existing?.emailVerified ? { emailVerified: true } : {}),
+        displayName: cleanName,
+        country: cleanCountry,
+        balance: newBalance,
+        totalProfit: existing?.totalProfit ?? 0,
+        totalTurnover: existing?.totalTurnover ?? 0,
+        wins: existing?.wins ?? 0,
+        losses: existing?.losses ?? 0,
+        isPublicLeaderboard: true,
+        createdAtMs: existing?.createdAtMs ?? Date.now(),
+        updatedAtMs: Date.now(),
+      };
+
+      return {
+        ok: true,
+        newBalance,
+        nextUser,
+      };
+    });
+
+  try {
+    return await runOpenTx(Boolean(cleanEmail));
+  } catch (err) {
+    if (cleanEmail && isPermissionDeniedError(err)) {
+      try {
+        return await runOpenTx(false);
+      } catch {
+        return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
+      }
+    }
+    return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
   }
 }
 
@@ -221,7 +414,8 @@ export async function ensureQuotexUserInitialized(params: {
  * Atomic Quotex-style LIVE trade settlement in a single Firestore `runTransaction`:
  * 1. Idempotency guard via `users/{uid}/trades/{tradeId}`
  * 2. Reads authoritative `users/{uid}` balance + UTC `dailyBalances/{YYYY-MM-DD}`
- * 3. Updates `users/{uid}` stats & balance, inserts immutable trade, updates ONLY today's UTC daily row
+ * 3. Updates `users/{uid}` stats & balance (honoring `stakeAlreadyDeducted` so LOSS stays deducted),
+ *    inserts immutable trade, updates ONLY today's UTC daily row
  */
 export async function settleTradeAtomicallyInFirestore(
   params: Omit<AtomicTradeComputationInput, 'existingUser' | 'existingDailyBalance'>
@@ -250,8 +444,8 @@ export async function settleTradeAtomicallyInFirestore(
   const tradeRef = doc(db, 'users', params.uid, 'trades', tradeId);
   const dailyRef = doc(db, 'users', params.uid, 'dailyBalances', tmpComputation.dateKey);
 
-  try {
-    return await runTransaction(db, async (tx) => {
+  const runSettleTx = async (includeEmailFields: boolean): Promise<AtomicTradeComputationOutput | null> =>
+    runTransaction(db, async (tx) => {
       // Perform all reads strictly before writes
       const [userSnap, tradeSnap, dailySnap] = await Promise.all([
         tx.get(userRef),
@@ -280,6 +474,8 @@ export async function settleTradeAtomicallyInFirestore(
             newBalance: existingUser.balance,
             nextUser: {
               uid: existingUser.uid,
+              ...(existingUser.email ? { email: existingUser.email } : {}),
+              ...(existingUser.emailVerified ? { emailVerified: true } : {}),
               displayName: existingUser.displayName,
               country: existingUser.country,
               balance: existingUser.balance,
@@ -327,9 +523,18 @@ export async function settleTradeAtomicallyInFirestore(
         existingDailyBalance,
       });
 
+      const emailAddon =
+        includeEmailFields && settled.nextUser.email
+          ? {
+              email: settled.nextUser.email,
+              ...(settled.nextUser.emailVerified ? { emailVerified: true } : {}),
+            }
+          : {};
+
       if (!userSnap.exists()) {
         tx.set(userRef, {
           uid: settled.nextUser.uid,
+          ...emailAddon,
           displayName: settled.nextUser.displayName,
           country: settled.nextUser.country,
           balance: settled.nextUser.balance,
@@ -343,6 +548,7 @@ export async function settleTradeAtomicallyInFirestore(
         });
       } else {
         tx.update(userRef, {
+          ...emailAddon,
           displayName: settled.nextUser.displayName,
           country: settled.nextUser.country,
           balance: settled.nextUser.balance,
@@ -383,7 +589,17 @@ export async function settleTradeAtomicallyInFirestore(
 
       return settled;
     });
+
+  try {
+    return await runSettleTx(Boolean(params.email));
   } catch (error) {
+    if (params.email && isPermissionDeniedError(error)) {
+      try {
+        return await runSettleTx(false);
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.WRITE, `users/${params.uid}/trades/${tradeId}`);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, `users/${params.uid}/trades/${tradeId}`);
   }
 }
@@ -554,6 +770,32 @@ export function subscribeDailyBalancesRealtime(
   );
 }
 
+export function subscribeDailyLeaderboardRealtime(
+  onEntries: (entries: CloudRestoredLeaderboardDailyEntry[]) => void,
+  dayKey: string = getUtcDayKey()
+): Unsubscribe {
+  const q = query(
+    collection(db, 'leaderboardDaily'),
+    where('dayKey', '==', dayKey),
+    where('isPublicLeaderboard', '==', true),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: CloudRestoredLeaderboardDailyEntry[] = [];
+      for (const d of snap.docs) {
+        const parsed = cloudLeaderboardDailyDocToItem(d.data() as Record<string, unknown>);
+        if (parsed) out.push(parsed);
+      }
+      onEntries(out);
+    },
+    () => {
+      // Non-fatal: fallback to REST/local leaderboard on transient listener issues
+    }
+  );
+}
+
 export function subscribeQuotexLeaderboardRealtime(
   onUsers: (users: QuotexUserDoc[]) => void
 ): Unsubscribe {
@@ -569,7 +811,8 @@ export function subscribeQuotexLeaderboardRealtime(
       onUsers(out);
     },
     () => {
-      // Non-fatal: fallback to REST leaderboard on transient public listener issues
+      // Non-fatal: `users` collection is private to owner/admin once tightened rules are active;
+      // public leaderboard uses `subscribeDailyLeaderboardRealtime` (`leaderboardDaily`).
     }
   );
 }

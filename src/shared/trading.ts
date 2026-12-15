@@ -403,6 +403,7 @@ export interface ActiveTrade {
   openedAt: number;
   expiresAt: number;
   durationSeconds: ExpirationSeconds;
+  stakeDeducted?: boolean;
 }
 
 export interface ClosedTrade extends ActiveTrade {

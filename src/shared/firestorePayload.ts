@@ -1534,6 +1534,7 @@ export function encodePendingTradesJson(trades: readonly ActiveTrade[]): string 
       openedAt,
       expiresAt,
       durationSeconds: isValidExpiration(tr.durationSeconds) ? tr.durationSeconds : 60,
+      ...(tr.stakeDeducted === true ? { stakeDeducted: true } : {}),
     });
     if (compact.length >= 30) break;
   }
@@ -1589,6 +1590,7 @@ export function decodePendingTradesJson(raw: unknown): ActiveTrade[] {
         openedAt,
         expiresAt,
         durationSeconds: isValidExpiration(tr.durationSeconds) ? tr.durationSeconds : 60,
+        ...(tr.stakeDeducted === true ? { stakeDeducted: true } : {}),
       });
       if (result.length >= 30) break;
     }

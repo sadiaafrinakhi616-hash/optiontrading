@@ -11,6 +11,8 @@ export type QuotexTradeResult = 'WIN' | 'LOSS' | 'DRAW';
 
 export interface QuotexUserDoc {
   uid: string;
+  email?: string;
+  emailVerified?: boolean;
   displayName: string;
   country: string;
   balance: number;
@@ -113,6 +115,8 @@ export function calculateTradeSettlement(params: {
 export interface AtomicTradeComputationInput {
   uid: string;
   tradeId: string;
+  email?: string;
+  emailVerified?: boolean;
   displayName: string;
   country?: string;
   symbol?: string;
@@ -126,9 +130,11 @@ export interface AtomicTradeComputationInput {
   expiresAt?: number;
   settledAtMs?: number;
   seedInitialBalance?: number;
+  stakeAlreadyDeducted?: boolean;
+  otherOpenDeductedStakes?: number;
   existingUser: Pick<
     QuotexUserDoc,
-    'balance' | 'totalProfit' | 'totalTurnover' | 'wins' | 'losses' | 'displayName' | 'country'
+    'balance' | 'totalProfit' | 'totalTurnover' | 'wins' | 'losses' | 'displayName' | 'country' | 'email' | 'emailVerified'
   > | null;
   existingDailyBalance: Pick<
     DailyBalanceDoc,
@@ -149,7 +155,11 @@ export interface AtomicTradeComputationOutput {
 /**
  * Pure Quotex atomic settlement state transition.
  * Guarantees:
- * - Balance updates strictly from existing authoritative balance + exact PnL
+ * - Balance updates strictly from existing authoritative balance + exact settlement payout
+ * - When `stakeAlreadyDeducted` is true (stake was deducted from balance on trade open):
+ *   - LOSS keeps balance unchanged (stake stays deducted -> +0 returned)
+ *   - WIN credits stake + profit (`amount + pnl`)
+ *   - DRAW refunds stake (`amount`)
  * - Daily openingBalance is locked on the first trade of that UTC date and never overwritten
  * - Only the trade's UTC YYYY-MM-DD document is created/updated
  */
@@ -172,14 +182,28 @@ export function computeAtomicQuotexSettlement(
     entryPrice: input.entryPrice,
     exitPrice: input.exitPrice,
   });
-  const newBalance = roundUsd(Math.max(0, currentBalance + pnl));
+
+  const stakeAlreadyDeducted = input.stakeAlreadyDeducted === true;
+  const creditReturn = stakeAlreadyDeducted
+    ? result === 'WIN'
+      ? roundUsd(amount + pnl)
+      : result === 'DRAW'
+        ? amount
+        : 0
+    : pnl;
+  const newBalance = roundUsd(Math.max(0, currentBalance + creditReturn));
 
   const cleanName =
     (input.displayName || input.existingUser?.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
   const cleanCountry = (input.country ?? input.existingUser?.country ?? 'BD').trim().slice(0, 60);
+  const rawEmail = (input.email ?? input.existingUser?.email ?? '').trim().toLowerCase().slice(0, 160);
+  const verifiedFlag =
+    input.emailVerified === true || input.existingUser?.emailVerified === true;
 
   const nextUser: Omit<QuotexUserDoc, 'createdAtMs' | 'updatedAtMs'> = {
     uid: input.uid,
+    ...(rawEmail ? { email: rawEmail } : {}),
+    ...(verifiedFlag ? { emailVerified: true } : {}),
     displayName: cleanName,
     country: cleanCountry,
     balance: newBalance,
@@ -218,9 +242,21 @@ export function computeAtomicQuotexSettlement(
       ? input.existingDailyBalance
       : null;
 
+  const initialOpeningBalance = stakeAlreadyDeducted
+    ? roundUsd(
+        currentBalance +
+          amount +
+          (typeof input.otherOpenDeductedStakes === 'number' &&
+          Number.isFinite(input.otherOpenDeductedStakes) &&
+          input.otherOpenDeductedStakes > 0
+            ? input.otherOpenDeductedStakes
+            : 0)
+      )
+    : currentBalance;
+
   const nextDailyBalance: Omit<DailyBalanceDoc, 'createdAtMs' | 'updatedAtMs'> = {
     dateKey,
-    openingBalance: prevDaily ? roundUsd(prevDaily.openingBalance) : currentBalance,
+    openingBalance: prevDaily ? roundUsd(prevDaily.openingBalance) : initialOpeningBalance,
     closingBalance: newBalance,
     netPnl: roundUsd((prevDaily?.netPnl ?? 0) + pnl),
     tradesCount: (prevDaily?.tradesCount ?? 0) + 1,
@@ -239,14 +275,17 @@ export function computeAtomicQuotexSettlement(
 
 /**
  * Computes available Live trading balance displayed in UI by subtracting
- * in-flight active live trade stakes from the authoritative Firestore settled balance.
+ * only un-deducted in-flight active live trade stakes from the authoritative Firestore balance.
  */
 export function computeAvailableLiveBalance(
   authoritativeSettledBalance: number,
-  activeLiveTrades: readonly Pick<ActiveTrade, 'amount'>[]
+  activeLiveTrades: readonly Pick<ActiveTrade, 'amount' | 'stakeDeducted'>[]
 ): number {
   const openStakes = activeLiveTrades.reduce(
-    (sum, t) => sum + (Number.isFinite(t.amount) && t.amount > 0 ? t.amount : 0),
+    (sum, t) =>
+      t.stakeDeducted === true
+        ? sum
+        : sum + (Number.isFinite(t.amount) && t.amount > 0 ? t.amount : 0),
     0
   );
   return roundUsd(Math.max(0, authoritativeSettledBalance - openStakes));

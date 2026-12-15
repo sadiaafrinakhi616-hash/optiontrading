@@ -104,6 +104,8 @@ import {
   fetchCloudUserAccountWithIdTokenRest,
   fetchCloudUserSubcollectionsWithIdTokenRest,
   fetchCloudWalletRequestsWithMetadataRest,
+  fetchQuotexTradesWithIdTokenRest,
+  fetchQuotexUserWithIdTokenRest,
   getCloudDatabaseConfigServer,
   lookupCloudKycRegistryRest,
   probePublicFirestoreConnectionRest,
@@ -113,6 +115,7 @@ import {
   syncUserWalletMutationWithIdTokenRest,
   verifyFirebaseIdTokenRest,
 } from './firestoreRestHydrate.ts';
+import { computeAvailableLiveBalance } from '../shared/quotexPersistence.ts';
 import {
   atomicWriteJsonFile,
   preserveCorruptFileIfPresent,
@@ -1236,31 +1239,60 @@ export async function createBrokerApp(
 
     const hydrateTask = (async () => {
       try {
-        const [cloudUserAccount, cloudSubcollections] = await Promise.all([
-          fetchCloudUserAccountWithIdTokenRest(verified.uid, idToken).catch(() => null),
-          fetchCloudUserSubcollectionsWithIdTokenRest(verified.uid, idToken, {
-            userId: user.id,
-            userName: user.fullName,
-            userEmail: user.email,
-          }).catch(() => null),
-          syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
-        ]);
+        const [cloudUserAccount, cloudSubcollections, quotexUserDoc, quotexClosedTrades] =
+          await Promise.all([
+            fetchCloudUserAccountWithIdTokenRest(verified.uid, idToken).catch(() => null),
+            fetchCloudUserSubcollectionsWithIdTokenRest(verified.uid, idToken, {
+              userId: user.id,
+              userName: user.fullName,
+              userEmail: user.email,
+            }).catch(() => null),
+            fetchQuotexUserWithIdTokenRest(verified.uid, idToken).catch(() => null),
+            fetchQuotexTradesWithIdTokenRest(verified.uid, idToken).catch(() => []),
+            syncUserKycFromCloudIfNeeded(user, false).catch(() => {}),
+          ]);
 
-        // Merge subcollections BEFORE userAccount so hasRealLiveDebitOrTradeActivity detects real live losses/trades!
-        if (cloudSubcollections) {
-          mergeCloudUserWalletRequestsIntoPlatform(
-            user,
-            cloudSubcollections.deposits,
-            cloudSubcollections.withdrawals
-          );
+        // Merge subcollections & users/{uid}/trades BEFORE userAccount so live trades/losses are detected accurately
+        if (cloudSubcollections || quotexClosedTrades.length > 0) {
+          if (cloudSubcollections) {
+            mergeCloudUserWalletRequestsIntoPlatform(
+              user,
+              cloudSubcollections.deposits,
+              cloudSubcollections.withdrawals
+            );
+          }
           mergeCloudUserSubcollectionsIntoLocal(user, {
-            transactions: cloudSubcollections.transactions,
-            demoClosedTrades: cloudSubcollections.demoClosedTrades,
-            liveClosedTrades: cloudSubcollections.liveClosedTrades,
+            transactions: cloudSubcollections?.transactions ?? [],
+            demoClosedTrades: cloudSubcollections?.demoClosedTrades ?? [],
+            liveClosedTrades: [
+              ...(quotexClosedTrades ?? []),
+              ...(cloudSubcollections?.liveClosedTrades ?? []),
+            ],
           });
         }
         if (cloudUserAccount) {
           mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
+        }
+        if (quotexUserDoc) {
+          const quotexUpdatedAt = quotexUserDoc.updatedAtMs ?? 0;
+          const localUpdatedAt = user.account.ledgerUpdatedAt ?? 0;
+          const quotexHasActivity =
+            quotexUserDoc.wins + quotexUserDoc.losses > 0 ||
+            quotexUserDoc.totalTurnover > 0 ||
+            quotexUserDoc.balance > 0;
+          const shouldAdoptQuotexBalance =
+            quotexHasActivity &&
+            (quotexUpdatedAt >= localUpdatedAt ||
+              !cloudUserAccount ||
+              quotexClosedTrades.length > 0);
+          if (shouldAdoptQuotexBalance && quotexUpdatedAt >= localUpdatedAt) {
+            user.account.live.balance = computeAvailableLiveBalance(
+              quotexUserDoc.balance,
+              user.account.live.activeTrades
+            );
+            user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, quotexUpdatedAt);
+            saveUsersToDisk();
+          }
         }
         reconcileMissingApprovedDepositBalances(store, () => saveState(store));
         userCloudHydrationCache.set(verified.uid, Date.now());
@@ -1773,29 +1805,58 @@ export async function createBrokerApp(
         const cleanIdToken = idToken.trim();
         verifiedFirebaseRequestAuth.set(req, { uid: verifiedUser.localId, idToken: cleanIdToken });
         userFirebaseUidByEmail.set(canonicalizeEmail(user.email), verifiedUser.localId);
-        const [cloudUserAccount, cloudSubcollections] = await Promise.all([
-          fetchCloudUserAccountWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => null),
-          fetchCloudUserSubcollectionsWithIdTokenRest(verifiedUser.localId, cleanIdToken, {
-            userId: user.id,
-            userName: user.fullName,
-            userEmail: user.email,
-          }).catch(() => null),
-        ]);
-        // Merge subcollections BEFORE userAccount so live trade/debit activity is detected accurately
-        if (cloudSubcollections) {
-          mergeCloudUserWalletRequestsIntoPlatform(
-            user,
-            cloudSubcollections.deposits,
-            cloudSubcollections.withdrawals
-          );
+        const [cloudUserAccount, cloudSubcollections, quotexUserDoc, quotexClosedTrades] =
+          await Promise.all([
+            fetchCloudUserAccountWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(
+              () => null
+            ),
+            fetchCloudUserSubcollectionsWithIdTokenRest(verifiedUser.localId, cleanIdToken, {
+              userId: user.id,
+              userName: user.fullName,
+              userEmail: user.email,
+            }).catch(() => null),
+            fetchQuotexUserWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => null),
+            fetchQuotexTradesWithIdTokenRest(verifiedUser.localId, cleanIdToken).catch(() => []),
+          ]);
+        // Merge subcollections & users/{uid}/trades BEFORE userAccount so live trade/debit activity is detected accurately
+        if (cloudSubcollections || quotexClosedTrades.length > 0) {
+          if (cloudSubcollections) {
+            mergeCloudUserWalletRequestsIntoPlatform(
+              user,
+              cloudSubcollections.deposits,
+              cloudSubcollections.withdrawals
+            );
+          }
           mergeCloudUserSubcollectionsIntoLocal(user, {
-            transactions: cloudSubcollections.transactions,
-            demoClosedTrades: cloudSubcollections.demoClosedTrades,
-            liveClosedTrades: cloudSubcollections.liveClosedTrades,
+            transactions: cloudSubcollections?.transactions ?? [],
+            demoClosedTrades: cloudSubcollections?.demoClosedTrades ?? [],
+            liveClosedTrades: [
+              ...(quotexClosedTrades ?? []),
+              ...(cloudSubcollections?.liveClosedTrades ?? []),
+            ],
           });
         }
         if (cloudUserAccount) {
           mergeCloudUserAccountIntoLocal(user, cloudUserAccount);
+        }
+        if (quotexUserDoc) {
+          const quotexUpdatedAt = quotexUserDoc.updatedAtMs ?? 0;
+          const localUpdatedAt = user.account.ledgerUpdatedAt ?? 0;
+          const quotexHasActivity =
+            quotexUserDoc.wins + quotexUserDoc.losses > 0 ||
+            quotexUserDoc.totalTurnover > 0 ||
+            quotexUserDoc.balance > 0;
+          if (
+            quotexHasActivity &&
+            (quotexUpdatedAt >= localUpdatedAt || !cloudUserAccount)
+          ) {
+            user.account.live.balance = computeAvailableLiveBalance(
+              quotexUserDoc.balance,
+              user.account.live.activeTrades
+            );
+            user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, quotexUpdatedAt);
+            saveUsersToDisk();
+          }
         }
         userCloudHydrationCache.set(verifiedUser.localId, Date.now());
       }
