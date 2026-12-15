@@ -66,9 +66,12 @@ import {
   syncUserWithdrawalsBatchToCloud,
 } from './utils/firebaseConfigStore';
 import {
+  computeAtomicQuotexSettlement,
   computeAvailableLiveBalance,
+  getUtcDateKey,
   quotexTradeDocToClosedTrade,
   quotexUsersToLeaderboardEntries,
+  roundUsd,
   type DailyBalanceDoc,
   type QuotexTradeDoc,
   type QuotexUserDoc,
@@ -428,6 +431,9 @@ export default function App() {
   const quotexServerMissingUidRef = useRef<string | null>(null);
   const quotexInitAttemptedUidRef = useRef<string | null>(null);
   const settledTradeIdsRef = useRef<Set<string>>(new Set());
+  const pendingCloudSettlementIdsRef = useRef<Set<string>>(new Set());
+  const lastLocalLiveSettleAtRef = useRef<number>(0);
+  const hasExplicitlyLoggedOutRef = useRef<boolean>(false);
   const ledgerUpdatedAtRef = useRef<number>(0);
   const lastSavedCloudLedgerAtRef = useRef<number>(0);
   const ensuredCloudAccountUidRef = useRef<string | null>(null);
@@ -875,7 +881,22 @@ export default function App() {
             const quotexIds = new Set(quotexClosedTrades.map((t) => t.id));
             reconciled.activeTrades = reconciled.activeTrades.filter((t) => !quotexIds.has(t.id));
           }
-          if (activeQuotexUser) {
+          const hasPendingCloudSettle = pendingCloudSettlementIdsRef.current.size > 0;
+          const quotexTradeIdsSet = new Set(quotexTradesRef.current.map((qt) => qt.id));
+          const quotexHasRecentLocalSettled = reconciled.closedTrades
+            .slice(0, 15)
+            .every((t) => !settledTradeIdsRef.current.has(t.id) || quotexTradeIdsSet.has(t.id));
+          const canUseQuotexLiveBalance = Boolean(
+            activeQuotexUser &&
+              !hasPendingCloudSettle &&
+              quotexHasRecentLocalSettled &&
+              (activeQuotexUser.updatedAtMs ?? 0) >= lastLocalLiveSettleAtRef.current &&
+              (activeQuotexUser.balance > 0 ||
+                activeQuotexUser.wins > 0 ||
+                activeQuotexUser.losses > 0 ||
+                reconciled.liveBalance === 0)
+          );
+          if (canUseQuotexLiveBalance && activeQuotexUser) {
             const availableLive = computeAvailableLiveBalance(
               activeQuotexUser.balance,
               reconciled.activeTrades
@@ -1387,10 +1408,13 @@ export default function App() {
       quotexHydratedUidRef.current = null;
       quotexServerMissingUidRef.current = null;
       quotexInitAttemptedUidRef.current = null;
-      settledTradeIdsRef.current.clear();
-      setQuotexUser(null);
-      setQuotexTrades([]);
-      setDailyBalances([]);
+      if (hasExplicitlyLoggedOutRef.current || !currentUserRef.current) {
+        settledTradeIdsRef.current.clear();
+        pendingCloudSettlementIdsRef.current.clear();
+        setQuotexUser(null);
+        setQuotexTrades([]);
+        setDailyBalances([]);
+      }
       return;
     }
 
@@ -1399,6 +1423,18 @@ export default function App() {
       (docData) => {
         quotexHydratedUidRef.current = uid;
         quotexServerMissingUidRef.current = null;
+        const prevQ = quotexUserRef.current;
+        const isEmptySwitchDoc =
+          prevQ &&
+          prevQ.uid !== docData.uid &&
+          docData.balance === 0 &&
+          docData.wins === 0 &&
+          docData.losses === 0 &&
+          docData.totalProfit === 0 &&
+          (prevQ.balance > 0 || prevQ.wins > 0 || prevQ.losses > 0 || prevQ.totalProfit !== 0);
+        if (isEmptySwitchDoc && !hasExplicitlyLoggedOutRef.current && currentUserRef.current) {
+          return;
+        }
         setQuotexUser(docData);
       },
       () => {
@@ -1431,12 +1467,26 @@ export default function App() {
     const unsubTrades = subscribeQuotexTradesRealtime(uid, (trades) => {
       for (const t of trades) {
         settledTradeIdsRef.current.add(t.id);
+        pendingCloudSettlementIdsRef.current.delete(t.id);
       }
-      setQuotexTrades(trades);
+      if (trades.length > 0) {
+        setQuotexTrades(trades);
+      }
     });
 
     const unsubDaily = subscribeDailyBalancesRealtime(uid, (rows) => {
-      setDailyBalances(rows);
+      if (rows.length > 0) {
+        setDailyBalances((prev) => {
+          const byDate = new Map(prev.map((d) => [d.dateKey, d]));
+          for (const r of rows) {
+            const existing = byDate.get(r.dateKey);
+            if (!existing || r.tradesCount >= existing.tradesCount) {
+              byDate.set(r.dateKey, r);
+            }
+          }
+          return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+        });
+      }
     });
 
     return () => {
@@ -1475,21 +1525,32 @@ export default function App() {
   useEffect(() => {
     if (!firebaseActiveUser?.uid || !quotexUser) return;
     if (quotexHydratedUidRef.current !== firebaseActiveUser.uid) return;
+    if (pendingCloudSettlementIdsRef.current.size > 0) return;
 
     const convertedClosed = quotexTrades.map(quotexTradeDocToClosedTrade);
 
-    // If user had an approved deposit on legacy store while new `users/{uid}` started at $0 with zero trades, preserve & backfill once
+    // If user had a live balance (e.g., approved deposit or prior session before auth switch) while `users/{uid}` is un-traded at $0, preserve & backfill once
     if (
       quotexUser.balance === 0 &&
       quotexTrades.length === 0 &&
+      quotexUser.wins === 0 &&
+      quotexUser.losses === 0 &&
       accountRef.current.liveBalance > 0 &&
-      recentDeposits.some((d) => d.status === 'APPROVED') &&
+      (recentDeposits.some((d) => d.status === 'APPROVED') ||
+        lastLocalLiveSettleAtRef.current > (quotexUser.updatedAtMs ?? 0)) &&
       !recentWithdrawals.some((w) => w.status !== 'REJECTED')
     ) {
       void syncAuthoritativeBalanceToQuotexUser({
         targetUid: quotexUser.uid,
         balance: accountRef.current.liveBalance,
       });
+      return;
+    }
+
+    if (
+      lastLocalLiveSettleAtRef.current > (quotexUser.updatedAtMs ?? 0) &&
+      quotexUser.balance < accountRef.current.liveBalance
+    ) {
       return;
     }
 
@@ -1931,16 +1992,20 @@ export default function App() {
     });
   }, [mergeLiveClosedTradesList, syncDemoLedger]);
 
-  // Periodic settlement check for expired active trades
+  // Instant 0ms expiry settlement + background atomic Firestore/server persistence
   useEffect(() => {
     if (account.activeTrades.length === 0) return;
 
-    const timer = window.setInterval(async () => {
-      if (settlingRef.current) return;
-      const now = Date.now();
+    let cancelled = false;
+
+    const runSettlementCheck = async () => {
+      if (cancelled || settlingRef.current) return;
+      const now = Date.now() + clockOffsetMsRef.current;
       const activeModeSnapshot = accountRef.current.accountMode;
       const expiredTrades = accountRef.current.activeTrades.filter(
-        (t) => t.expiresAt <= now && (activeModeSnapshot === 'DEMO' || !settledTradeIdsRef.current.has(t.id))
+        (t) =>
+          t.expiresAt <= now &&
+          (activeModeSnapshot === 'DEMO' || !settledTradeIdsRef.current.has(t.id))
       );
       if (expiredTrades.length === 0) return;
 
@@ -1956,56 +2021,98 @@ export default function App() {
           ASSETS.map((a) => [a.symbol, quotesRef.current[a.symbol].price])
         ) as Record<AssetSymbol, number>;
         const activeFb = firebaseActiveUserRef.current;
+        const curUser = currentUserRef.current;
+        const activeUid = activeFb?.uid ?? quotexUserRef.current?.uid ?? curUser?.id ?? 'live-trader';
+        const displayName =
+          curUser?.fullName?.trim() ||
+          activeFb?.displayName?.trim() ||
+          quotexUserRef.current?.displayName ||
+          'Trader';
+        const country = curUser?.country || quotexUserRef.current?.country || 'BD';
 
         for (const t of expiredTrades) {
           settledTradeIdsRef.current.add(t.id);
+          pendingCloudSettlementIdsRef.current.add(t.id);
         }
 
-        const settledOutputs: Array<NonNullable<Awaited<ReturnType<typeof settleTradeAtomicallyInFirestore>>>> = [];
-
-        if (activeFb) {
-          const curUser = currentUserRef.current;
-          const totalOpenLiveStakes = accountRef.current.activeTrades.reduce(
-            (sum, item) => sum + item.amount,
-            0
-          );
-          const seedLiveBalance = quotexUserRef.current
+        const totalOpenLiveStakes = accountRef.current.activeTrades.reduce(
+          (sum, item) => sum + item.amount,
+          0
+        );
+        const preSettleLiveTotal = Math.max(
+          0,
+          roundUsd(accountRef.current.liveBalance + totalOpenLiveStakes)
+        );
+        const seedLiveBalance =
+          quotexUserRef.current &&
+          (quotexUserRef.current.balance > 0 ||
+            quotexUserRef.current.wins > 0 ||
+            quotexUserRef.current.losses > 0)
             ? quotexUserRef.current.balance
-            : Math.max(
-                0,
-                Math.round((accountRef.current.liveBalance + totalOpenLiveStakes) * 100) / 100
-              );
+            : preSettleLiveTotal;
 
-          for (const trade of expiredTrades) {
-            const exitPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
-            const settled = await settleTradeAtomicallyInFirestore({
-              uid: activeFb.uid,
-              tradeId: trade.id,
-              displayName: curUser?.fullName || activeFb.displayName,
-              country: curUser?.country || 'BD',
-              symbol: trade.symbol,
-              pair: trade.pair,
-              direction: trade.direction,
-              amount: trade.amount,
-              payoutPercent: trade.payoutPercent,
-              entryPrice: trade.entryPrice,
-              exitPrice,
-              openedAt: trade.openedAt,
-              expiresAt: trade.expiresAt,
-              settledAtMs: now,
-              seedInitialBalance: seedLiveBalance,
-            }).catch(() => null);
-            if (settled) {
-              settledOutputs.push(settled);
+        // 1) SYNCHRONOUSLY compute and apply exact Quotex settlement to UI state at 0ms expiry
+        const optimisticOutputs: Array<
+          ReturnType<typeof computeAtomicQuotexSettlement>
+        > = [];
+        let rollingUser: Pick<
+          QuotexUserDoc,
+          'balance' | 'totalProfit' | 'totalTurnover' | 'wins' | 'losses' | 'displayName' | 'country'
+        > | null = quotexUserRef.current
+          ? {
+              ...quotexUserRef.current,
+              balance: seedLiveBalance,
             }
-          }
+          : null;
+
+        const todayKey = getUtcDateKey(now);
+        const existingTodayRow = dailyBalances.find((d) => d.dateKey === todayKey) ?? null;
+        let rollingDaily: Pick<
+          DailyBalanceDoc,
+          'dateKey' | 'openingBalance' | 'closingBalance' | 'netPnl' | 'tradesCount'
+        > | null = existingTodayRow;
+
+        for (const trade of expiredTrades) {
+          const exitPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
+          const computed = computeAtomicQuotexSettlement({
+            uid: activeUid,
+            tradeId: trade.id,
+            displayName,
+            country,
+            symbol: trade.symbol,
+            pair: trade.pair,
+            direction: trade.direction,
+            amount: trade.amount,
+            payoutPercent: trade.payoutPercent,
+            entryPrice: trade.entryPrice,
+            exitPrice,
+            openedAt: trade.openedAt,
+            expiresAt: trade.expiresAt,
+            settledAtMs: now,
+            seedInitialBalance: seedLiveBalance,
+            existingUser: rollingUser,
+            existingDailyBalance: rollingDaily,
+          });
+          optimisticOutputs.push(computed);
+          rollingUser = {
+            balance: computed.nextUser.balance,
+            totalProfit: computed.nextUser.totalProfit,
+            totalTurnover: computed.nextUser.totalTurnover,
+            wins: computed.nextUser.wins,
+            losses: computed.nextUser.losses,
+            displayName: computed.nextUser.displayName,
+            country: computed.nextUser.country,
+          };
+          rollingDaily = computed.nextDailyBalance;
         }
 
-        if (settledOutputs.length > 0) {
-          const lastSettled = settledOutputs[settledOutputs.length - 1];
-          const settledClosed = settledOutputs.map((s) => quotexTradeDocToClosedTrade(s.nextTrade));
-          const settledIds = new Set(settledOutputs.map((s) => s.nextTrade.id));
-          const newTxs: WalletTransaction[] = settledOutputs.map((s) => ({
+        if (optimisticOutputs.length > 0) {
+          const lastOptimistic = optimisticOutputs[optimisticOutputs.length - 1];
+          const settledClosed = optimisticOutputs.map((s) =>
+            quotexTradeDocToClosedTrade(s.nextTrade)
+          );
+          const settledIds = new Set(optimisticOutputs.map((s) => s.nextTrade.id));
+          const newTxs: WalletTransaction[] = optimisticOutputs.map((s) => ({
             id: `tx-settle-${s.nextTrade.id}`,
             type:
               s.result === 'WIN'
@@ -2016,7 +2123,7 @@ export default function App() {
             amount:
               s.result === 'LOSS'
                 ? -s.nextTrade.amount
-                : Math.round((s.nextTrade.amount + s.pnl) * 100) / 100,
+                : roundUsd(s.nextTrade.amount + s.pnl),
             balanceAfter: s.newBalance,
             methodOrAsset: `${s.nextTrade.pair} (${s.nextTrade.direction})`,
             status: 'COMPLETED',
@@ -2029,15 +2136,20 @@ export default function App() {
                   : `Expired out of the money (-$${s.nextTrade.amount.toFixed(2)})`,
           }));
 
-          if (activeFb) {
-            quotexHydratedUidRef.current = activeFb.uid;
-          }
-          quotexUserRef.current = lastSettled.nextUser;
-          setQuotexUser(lastSettled.nextUser);
+          lastLocalLiveSettleAtRef.current = Math.max(lastLocalLiveSettleAtRef.current + 1, now);
+          ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, now);
+
+          const nextQuotexUserDoc: QuotexUserDoc = {
+            ...lastOptimistic.nextUser,
+            createdAtMs: quotexUserRef.current?.createdAtMs ?? now,
+            updatedAtMs: now,
+          };
+          quotexUserRef.current = nextQuotexUserDoc;
+          setQuotexUser(nextQuotexUserDoc);
 
           setQuotexTrades((prev) => {
             const byId = new Map(prev.map((t) => [t.id, t]));
-            for (const s of settledOutputs) {
+            for (const s of optimisticOutputs) {
               byId.set(s.nextTrade.id, s.nextTrade);
             }
             const nextList = Array.from(byId.values()).sort(
@@ -2049,19 +2161,26 @@ export default function App() {
 
           setDailyBalances((prev) => {
             const byDate = new Map(prev.map((d) => [d.dateKey, d]));
-            for (const s of settledOutputs) {
-              byDate.set(s.nextDailyBalance.dateKey, s.nextDailyBalance);
+            for (const s of optimisticOutputs) {
+              byDate.set(s.nextDailyBalance.dateKey, {
+                ...s.nextDailyBalance,
+                updatedAtMs: now,
+              });
             }
             return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
           });
 
-          ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, now);
           setAccount((prev) => {
             const remainingActive = prev.activeTrades.filter((t) => !settledIds.has(t.id));
             const nextClosed = mergeClosedTradesById(settledClosed, prev.closedTrades, 400);
-            const nextTransactions = mergeWalletTransactionsById(newTxs, prev.transactions, 250, 120);
+            const nextTransactions = mergeWalletTransactionsById(
+              newTxs,
+              prev.transactions,
+              250,
+              120
+            );
             const availableLive = computeAvailableLiveBalance(
-              lastSettled.nextUser.balance,
+              lastOptimistic.nextUser.balance,
               prev.accountMode === 'LIVE' ? remainingActive : []
             );
             latestLiveClosedTradesRef.current = mergeLiveClosedTradesList(
@@ -2086,8 +2205,72 @@ export default function App() {
             accountRef.current = updated;
             return updated;
           });
+        }
+
+        // 2) Persist atomically to Cloud Firestore & backend in background (without blocking UI balance)
+        const settledOutputs: Array<
+          NonNullable<Awaited<ReturnType<typeof settleTradeAtomicallyInFirestore>>>
+        > = [];
+
+        if (activeFb) {
+          for (const trade of expiredTrades) {
+            const exitPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
+            const settled = await settleTradeAtomicallyInFirestore({
+              uid: activeFb.uid,
+              tradeId: trade.id,
+              displayName,
+              country,
+              symbol: trade.symbol,
+              pair: trade.pair,
+              direction: trade.direction,
+              amount: trade.amount,
+              payoutPercent: trade.payoutPercent,
+              entryPrice: trade.entryPrice,
+              exitPrice,
+              openedAt: trade.openedAt,
+              expiresAt: trade.expiresAt,
+              settledAtMs: now,
+              seedInitialBalance: seedLiveBalance,
+            }).catch(() => null);
+            pendingCloudSettlementIdsRef.current.delete(trade.id);
+            if (settled) {
+              settledOutputs.push(settled);
+            }
+          }
         } else {
-          settleExpiredTradesLocally();
+          for (const trade of expiredTrades) {
+            pendingCloudSettlementIdsRef.current.delete(trade.id);
+          }
+        }
+
+        if (settledOutputs.length > 0 && activeFb) {
+          const lastSettled = settledOutputs[settledOutputs.length - 1];
+          quotexHydratedUidRef.current = activeFb.uid;
+          const persistedUser: QuotexUserDoc = {
+            ...lastSettled.nextUser,
+            createdAtMs: quotexUserRef.current?.createdAtMs ?? now,
+            updatedAtMs: Math.max(now, Date.now()),
+          };
+          quotexUserRef.current = persistedUser;
+          setQuotexUser(persistedUser);
+          setQuotexTrades((prev) => {
+            const byId = new Map(prev.map((t) => [t.id, t]));
+            for (const s of settledOutputs) {
+              byId.set(s.nextTrade.id, s.nextTrade);
+            }
+            const nextList = Array.from(byId.values()).sort(
+              (a, b) => (b.settledAt ?? b.createdAtMs) - (a.settledAt ?? a.createdAtMs)
+            );
+            quotexTradesRef.current = nextList;
+            return nextList;
+          });
+          setDailyBalances((prev) => {
+            const byDate = new Map(prev.map((d) => [d.dateKey, d]));
+            for (const s of settledOutputs) {
+              byDate.set(s.nextDailyBalance.dateKey, s.nextDailyBalance);
+            }
+            return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+          });
         }
 
         if (!staticHostDetectedRef.current || hasExternalApiBase()) {
@@ -2104,19 +2287,34 @@ export default function App() {
           }
         }
       } catch {
-        if (settledTradeIdsRef.current.size > 0 && accountRef.current.activeTrades.some((t) => t.expiresAt <= Date.now())) {
-          settleExpiredTradesLocally();
+        for (const t of expiredTrades) {
+          pendingCloudSettlementIdsRef.current.delete(t.id);
         }
       } finally {
         settlingRef.current = false;
       }
-    }, 500);
+    };
 
-    return () => clearInterval(timer);
+    const alignedNow = Date.now() + clockOffsetMsRef.current;
+    const earliestExpiresAt = Math.min(...account.activeTrades.map((t) => t.expiresAt));
+    const msUntilExpiry = Math.max(0, earliestExpiresAt - alignedNow);
+    const exactTimer = window.setTimeout(() => {
+      void runSettlementCheck();
+    }, msUntilExpiry);
+    const intervalTimer = window.setInterval(() => {
+      void runSettlementCheck();
+    }, 150);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(exactTimer);
+      window.clearInterval(intervalTimer);
+    };
   }, [
     account.activeTrades,
     apiFetch,
     applyAccountState,
+    dailyBalances,
     mergeLiveClosedTradesList,
     settleExpiredTradesLocally,
   ]);
@@ -2237,6 +2435,9 @@ export default function App() {
       throw new Error(parsed.error ?? 'Unable to sign in.');
     }
     if (json.otpRequired === false && json.user && json.token) {
+      hasExplicitlyLoggedOutRef.current = false;
+      pendingCloudSettlementIdsRef.current.clear();
+      lastLocalLiveSettleAtRef.current = 0;
       authTokenRef.current = json.token;
       ledgerUpdatedAtRef.current = 0;
       lastSavedCloudLedgerAtRef.current = 0;
@@ -2286,6 +2487,9 @@ export default function App() {
     if (!parsed.ok || !json?.user || !json.token) {
       throw new Error(parsed.error ?? 'Invalid OTP code.');
     }
+    hasExplicitlyLoggedOutRef.current = false;
+    pendingCloudSettlementIdsRef.current.clear();
+    lastLocalLiveSettleAtRef.current = 0;
     authTokenRef.current = json.token;
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
@@ -2361,6 +2565,9 @@ export default function App() {
     if (!parsed.ok || !json?.user || !json.token) {
       throw new Error(parsed.error ?? 'Failed to create account.');
     }
+    hasExplicitlyLoggedOutRef.current = false;
+    pendingCloudSettlementIdsRef.current.clear();
+    lastLocalLiveSettleAtRef.current = 0;
     authTokenRef.current = json.token;
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
@@ -2549,13 +2756,23 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    hasExplicitlyLoggedOutRef.current = true;
     hasHydratedUserAccountRef.current = false;
     accountStateOwnerRef.current = null;
     walletRequestsOwnerRef.current = null;
     currentUserRef.current = null;
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
+    lastLocalLiveSettleAtRef.current = 0;
     ensuredCloudAccountUidRef.current = null;
+    quotexHydratedUidRef.current = null;
+    quotexServerMissingUidRef.current = null;
+    quotexInitAttemptedUidRef.current = null;
+    settledTradeIdsRef.current.clear();
+    pendingCloudSettlementIdsRef.current.clear();
+    setQuotexUser(null);
+    setQuotexTrades([]);
+    setDailyBalances([]);
     latestLiveClosedTradesRef.current = [];
     lastCloudSyncSigsRef.current = {
       deposits: '',
@@ -3130,39 +3347,173 @@ export default function App() {
   );
 
   const reconciledLeaderboardEntries = useMemo(() => {
-    if (quotexLeaderboardUsers.length > 0) {
-      const mergedUsers =
-        quotexUser && !quotexLeaderboardUsers.some((u) => u.uid === quotexUser.uid)
-          ? [...quotexLeaderboardUsers, quotexUser]
-          : quotexLeaderboardUsers;
-      return quotexUsersToLeaderboardEntries(mergedUsers, firebaseActiveUser?.uid ?? null);
+    const adjustedNowMs = Date.now() + clockOffsetMs;
+    const bounds = getLeaderboardWindowBounds(adjustedNowMs);
+    const todayKey = getUtcDayKey(bounds.periodStartMs);
+    const activeTraderName =
+      user?.fullName?.trim() ||
+      quotexUser?.displayName?.trim() ||
+      firebaseActiveUser?.displayName?.trim() ||
+      'You (Active Trader)';
+    const activeTraderCountry = user?.country || quotexUser?.country || 'BD';
+    const activeUid = firebaseActiveUser?.uid ?? quotexUser?.uid ?? user?.id ?? null;
+
+    const quotexClosed = quotexTrades.map(quotexTradeDocToClosedTrade);
+    const liveTrades = mergeClosedTradesById(
+      quotexClosed,
+      mergeLiveClosedTradesList(
+        latestLiveClosedTradesRef.current,
+        account.accountMode === 'LIVE' ? account.closedTrades : []
+      ),
+      400
+    );
+
+    const otherFirestoreUsers = quotexLeaderboardUsers.filter((u) => {
+      if (activeUid && u.uid === activeUid) return false;
+      if (quotexUser?.uid && u.uid === quotexUser.uid) return false;
+      if (u.displayName.trim().toLowerCase() === activeTraderName.trim().toLowerCase()) return false;
+      const hasActivity = u.wins + u.losses > 0 || u.totalProfit !== 0;
+      if (!hasActivity) return false;
+      if (typeof u.updatedAtMs === 'number' && u.updatedAtMs < bounds.periodStartMs) {
+        return false;
+      }
+      return true;
+    });
+    const firestoreOtherEntries = quotexUsersToLeaderboardEntries(otherFirestoreUsers, null);
+    const combinedOtherEntries = [
+      ...firestoreOtherEntries,
+      ...account.leaderboard.filter((e) => !e.isCurrentUser),
+    ];
+
+    const todayTrades = liveTrades.filter(
+      (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
+    );
+    const todayDailyRow = dailyBalances.find((d) => d.dateKey === todayKey);
+
+    if (
+      todayTrades.length === 0 &&
+      ((todayDailyRow && todayDailyRow.tradesCount > 0) ||
+        (quotexUser &&
+          (quotexUser.wins + quotexUser.losses > 0 || quotexUser.totalProfit !== 0) &&
+          typeof quotexUser.updatedAtMs === 'number' &&
+          quotexUser.updatedAtMs >= bounds.periodStartMs))
+    ) {
+      const syntheticNetProfit =
+        todayDailyRow && todayDailyRow.tradesCount > 0
+          ? todayDailyRow.netPnl
+          : quotexUser!.totalProfit;
+      const syntheticTradesCount =
+        todayDailyRow && todayDailyRow.tradesCount > 0
+          ? todayDailyRow.tradesCount
+          : Math.max(1, (quotexUser?.wins ?? 0) + (quotexUser?.losses ?? 0));
+      const totalWl = (quotexUser?.wins ?? 0) + (quotexUser?.losses ?? 0);
+      const syntheticWinRate =
+        totalWl > 0
+          ? Math.round(((quotexUser?.wins ?? 0) / totalWl) * 1000) / 10
+          : syntheticNetProfit > 0
+            ? 100
+            : 0;
+      const base = reconcileCurrentUserLeaderboardEntries({
+        entries: combinedOtherEntries,
+        userId: user?.id || activeUid || 'current-user',
+        traderName: activeTraderName,
+        country: activeTraderCountry,
+        liveClosedTrades: [],
+        nowMs: adjustedNowMs,
+      });
+      const replaced = base.map((entry) =>
+        entry.isCurrentUser
+          ? {
+              ...entry,
+              tradesCount: syntheticTradesCount,
+              winRate: syntheticWinRate,
+              netProfit: roundUsd(syntheticNetProfit),
+              grossProfit24h: syntheticNetProfit > 0 ? roundUsd(syntheticNetProfit) : 0,
+              grossLoss24h: syntheticNetProfit < 0 ? roundUsd(Math.abs(syntheticNetProfit)) : 0,
+            }
+          : entry
+      );
+      const winners = replaced
+        .filter((e) => e.tradesCount > 0 && e.netProfit > 0)
+        .sort((a, b) => b.netProfit - a.netProfit);
+      const others = replaced
+        .filter((e) => !(e.tradesCount > 0 && e.netProfit > 0))
+        .sort((a, b) => b.netProfit - a.netProfit);
+      return [...winners, ...others].map((entry, idx) => ({ ...entry, rank: idx + 1 }));
     }
-    if (!user || (account.accountMode !== 'LIVE' && latestLiveClosedTradesRef.current.length === 0)) {
-      return account.leaderboard;
-    }
-    const liveTrades =
-      account.accountMode === 'LIVE'
-        ? mergeLiveClosedTradesList(latestLiveClosedTradesRef.current, account.closedTrades)
-        : latestLiveClosedTradesRef.current;
+
     return reconcileCurrentUserLeaderboardEntries({
-      entries: account.leaderboard,
-      userId: user.id,
-      traderName: user.fullName,
-      country: user.country,
+      entries: combinedOtherEntries,
+      userId: user?.id || activeUid || 'current-user',
+      traderName: activeTraderName,
+      country: activeTraderCountry,
       liveClosedTrades: liveTrades,
-      nowMs: Date.now() + clockOffsetMs,
+      nowMs: adjustedNowMs,
     });
   }, [
     account.accountMode,
     account.closedTrades,
     account.leaderboard,
     clockOffsetMs,
+    dailyBalances,
+    firebaseActiveUser?.displayName,
     firebaseActiveUser?.uid,
     mergeLiveClosedTradesList,
     quotexLeaderboardUsers,
+    quotexTrades,
     quotexUser,
     user,
   ]);
+
+  const effectiveLeaderboardResetAt = useMemo(() => {
+    const adjustedNow = Date.now() + clockOffsetMs;
+    const nextWindowReset = getLeaderboardWindowBounds(adjustedNow).nextResetAtMs;
+    if (
+      typeof account.leaderboardResetAt === 'number' &&
+      Number.isFinite(account.leaderboardResetAt) &&
+      account.leaderboardResetAt > adjustedNow
+    ) {
+      return account.leaderboardResetAt;
+    }
+    return nextWindowReset;
+  }, [account.leaderboardResetAt, clockOffsetMs]);
+
+  const effectiveDailyBalances = useMemo(() => {
+    if (dailyBalances.length > 0) return dailyBalances;
+    const liveTrades = mergeLiveClosedTradesList(
+      latestLiveClosedTradesRef.current,
+      account.accountMode === 'LIVE' ? account.closedTrades : []
+    );
+    if (liveTrades.length === 0) return [];
+    const byDate = new Map<string, { trades: ClosedTrade[] }>();
+    for (const t of liveTrades) {
+      const key = getUtcDateKey(t.settledAt);
+      const bucket = byDate.get(key);
+      if (bucket) bucket.trades.push(t);
+      else byDate.set(key, { trades: [t] });
+    }
+    const rows: DailyBalanceDoc[] = [];
+    for (const [dateKey, bucket] of byDate.entries()) {
+      let netPnl = 0;
+      for (const t of bucket.trades) {
+        netPnl += t.profitLoss;
+      }
+      const roundedPnl = roundUsd(netPnl);
+      const closingBalance =
+        dateKey === getUtcDateKey(Date.now() + clockOffsetMs)
+          ? roundUsd(account.liveBalance)
+          : roundUsd(Math.max(0, account.liveBalance));
+      const openingBalance = roundUsd(Math.max(0, closingBalance - roundedPnl));
+      rows.push({
+        dateKey,
+        openingBalance,
+        closingBalance,
+        netPnl: roundedPnl,
+        tradesCount: bucket.trades.length,
+      });
+    }
+    return rows.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+  }, [account.accountMode, account.closedTrades, account.liveBalance, clockOffsetMs, dailyBalances, mergeLiveClosedTradesList]);
 
   if (isAdminRoute && !authChecked) {
     return (
@@ -3339,7 +3690,7 @@ export default function App() {
               <LeaderboardView
                 entries={reconciledLeaderboardEntries}
                 user={user}
-                resetAtMs={account.leaderboardResetAt}
+                resetAtMs={effectiveLeaderboardResetAt}
                 clockOffsetMs={clockOffsetMs}
                 onAutoRefresh={() => void refreshLeaderboardState()}
                 onClose={() => setLeaderboardOpen(false)}
@@ -3356,7 +3707,7 @@ export default function App() {
                 <LeaderboardView
                   entries={reconciledLeaderboardEntries}
                   user={user}
-                  resetAtMs={account.leaderboardResetAt}
+                  resetAtMs={effectiveLeaderboardResetAt}
                   clockOffsetMs={clockOffsetMs}
                   onAutoRefresh={() => void refreshLeaderboardState()}
                   onClose={() => setLeaderboardOpen(false)}
@@ -3458,6 +3809,7 @@ export default function App() {
                 quotes={quotes}
                 oneClickTrade={platformSettings.oneClickTrade}
                 timezoneOffsetMinutes={platformSettings.timezoneOffsetMinutes}
+                clockOffsetMs={clockOffsetMs}
                 language={platformSettings.language}
               />
             </>
@@ -3475,7 +3827,7 @@ export default function App() {
                     )
                   : account.transactions
               }
-              dailyBalances={account.accountMode === 'LIVE' ? dailyBalances : []}
+              dailyBalances={account.accountMode === 'LIVE' ? effectiveDailyBalances : []}
             />
           )}
 
@@ -3546,6 +3898,7 @@ export default function App() {
               quotes={quotes}
               defaultTab={account.activeTrades.length > 0 ? 'active' : 'closed'}
               drawerMode
+              clockOffsetMs={clockOffsetMs}
             />
           </div>
         </div>

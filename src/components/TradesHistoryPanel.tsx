@@ -17,6 +17,7 @@ interface TradesHistoryPanelProps {
   quotes: Record<AssetSymbol, TickerQuote>;
   defaultTab?: 'active' | 'closed';
   drawerMode?: boolean;
+  clockOffsetMs?: number;
 }
 
 export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
@@ -25,6 +26,7 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
   quotes,
   defaultTab = 'active',
   drawerMode = false,
+  clockOffsetMs = 0,
 }) => {
   const [tab, setTab] = useState<'active' | 'closed'>(defaultTab);
   const [isExpanded, setIsExpanded] = useState(true);
@@ -153,7 +155,7 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
                     trade.amount,
                     trade.payoutPercent
                   );
-                  const remainingMs = Math.max(0, trade.expiresAt - nowMs);
+                  const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
                   return (
                     <div key={`mob-act-${trade.id}`} className="px-4 py-2.5 flex items-center justify-between gap-3">
@@ -224,7 +226,7 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
                     trade.amount,
                     trade.payoutPercent
                   );
-                  const remainingMs = Math.max(0, trade.expiresAt - nowMs);
+                  const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
 
                   return (

@@ -56,6 +56,7 @@ interface TradeExecutionPanelProps {
   quotes?: Record<AssetSymbol, TickerQuote>;
   oneClickTrade?: boolean;
   timezoneOffsetMinutes?: number;
+  clockOffsetMs?: number;
   language?: PlatformLanguage;
 }
 
@@ -106,6 +107,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   quotes,
   oneClickTrade = true,
   timezoneOffsetMinutes = 0,
+  clockOffsetMs = 0,
   language = 'en',
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -141,7 +143,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   const isRealWeekendClosed = isRealPair && !forexMarketOpen;
 
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    const id = setInterval(() => setNowMs(Date.now()), 250);
     return () => clearInterval(id);
   }, []);
 
@@ -893,7 +895,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                     trade.amount,
                     trade.payoutPercent
                   );
-                  const remainingMs = Math.max(0, trade.expiresAt - nowMs);
+                  const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
                   const isExpanded = expandedTradeId === trade.id;
 

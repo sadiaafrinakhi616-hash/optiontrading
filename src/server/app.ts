@@ -753,8 +753,9 @@ export async function createBrokerApp(
           return;
         }
         const clientHint = clientPrices?.[sym];
+        const control = getOtcControl(sym);
         if (
-          isServerless &&
+          (isServerless || control.controlMode === 'NEUTRAL') &&
           getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
           typeof clientHint === 'number' &&
           Number.isFinite(clientHint) &&

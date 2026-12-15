@@ -304,11 +304,26 @@ export async function settleTradeAtomicallyInFirestore(
         return null;
       }
 
+      const effectiveExistingUser =
+        existingUser &&
+        existingUser.balance === 0 &&
+        existingUser.wins === 0 &&
+        existingUser.losses === 0 &&
+        existingUser.totalTurnover === 0 &&
+        typeof params.seedInitialBalance === 'number' &&
+        Number.isFinite(params.seedInitialBalance) &&
+        params.seedInitialBalance > 0
+          ? {
+              ...existingUser,
+              balance: roundUsd(params.seedInitialBalance),
+            }
+          : existingUser;
+
       const settled = computeAtomicQuotexSettlement({
         ...params,
         tradeId,
         settledAtMs,
-        existingUser,
+        existingUser: effectiveExistingUser,
         existingDailyBalance,
       });
 
