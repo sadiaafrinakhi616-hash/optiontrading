@@ -1973,6 +1973,263 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function isValidDateKey(dateKey) {
+      return dateKey is string
+        && dateKey.size() == 10
+        && dateKey.matches('^20[0-9]{2}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidQuotexUser(data, uid) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'balance',
+          'totalProfit',
+          'totalTurnover',
+          'wins',
+          'losses',
+          'isPublicLeaderboard',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'country',
+          'balance',
+          'totalProfit',
+          'totalTurnover',
+          'wins',
+          'losses',
+          'isPublicLeaderboard',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && (!('country' in data) || (data.country is string && data.country.size() <= 60))
+        && data.balance is number
+        && data.balance >= 0
+        && data.balance <= 1000000000
+        && data.totalProfit is number
+        && data.totalProfit >= -1000000000
+        && data.totalProfit <= 1000000000
+        && data.totalTurnover is number
+        && data.totalTurnover >= 0
+        && data.totalTurnover <= 1000000000
+        && data.wins is number
+        && data.wins >= 0
+        && data.losses is number
+        && data.losses >= 0
+        && data.isPublicLeaderboard == true
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuotexTrade(data, uid, tradeId) {
+      return data.keys().hasAll([
+          'id',
+          'uid',
+          'pair',
+          'direction',
+          'amount',
+          'payoutPercent',
+          'entryPrice',
+          'exitPrice',
+          'result',
+          'pnl',
+          'balanceAfter',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'uid',
+          'symbol',
+          'pair',
+          'direction',
+          'amount',
+          'payoutPercent',
+          'entryPrice',
+          'exitPrice',
+          'result',
+          'pnl',
+          'balanceAfter',
+          'openedAt',
+          'expiresAt',
+          'settledAt',
+          'createdAt'
+        ])
+        && data.id is string
+        && data.id == tradeId
+        && isValidRequestId(data.id)
+        && data.uid is string
+        && data.uid == uid
+        && isValidId(data.uid)
+        && (!('symbol' in data) || (data.symbol is string && data.symbol.size() >= 2 && data.symbol.size() <= 24))
+        && data.pair is string
+        && data.pair.size() >= 2
+        && data.pair.size() <= 40
+        && data.direction in ['BUY', 'SELL']
+        && data.amount is number
+        && data.amount > 0
+        && data.amount <= 100000
+        && data.payoutPercent is number
+        && data.payoutPercent >= 1
+        && data.payoutPercent <= 200
+        && data.entryPrice is number
+        && data.entryPrice > 0
+        && data.exitPrice is number
+        && data.exitPrice > 0
+        && data.result in ['WIN', 'LOSS', 'DRAW']
+        && data.pnl is number
+        && data.pnl >= -100000
+        && data.pnl <= 200000
+        && data.balanceAfter is number
+        && data.balanceAfter >= 0
+        && data.balanceAfter <= 1000000000
+        && (!('openedAt' in data) || (data.openedAt is number && data.openedAt >= 0))
+        && (!('expiresAt' in data) || (data.expiresAt is number && data.expiresAt >= 0))
+        && (!('settledAt' in data) || (data.settledAt is number && data.settledAt >= 0))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDailyBalance(data, dateKey) {
+      return data.keys().hasAll([
+          'dateKey',
+          'openingBalance',
+          'closingBalance',
+          'netPnl',
+          'tradesCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'dateKey',
+          'openingBalance',
+          'closingBalance',
+          'netPnl',
+          'tradesCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidDateKey(data.dateKey)
+        && data.dateKey == dateKey
+        && data.openingBalance is number
+        && data.openingBalance >= 0
+        && data.openingBalance <= 1000000000
+        && data.closingBalance is number
+        && data.closingBalance >= 0
+        && data.closingBalance <= 1000000000
+        && data.netPnl is number
+        && data.netPnl >= -1000000000
+        && data.netPnl <= 1000000000
+        && data.tradesCount is number
+        && data.tradesCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid)
+        && (resource == null
+          || resource.data.isPublicLeaderboard == true
+          || (isVerifiedUser() && (request.auth.uid == uid || isAdmin())));
+      allow list: if resource.data.isPublicLeaderboard == true;
+
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidQuotexUser(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidQuotexUser(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (request.auth.uid == uid || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'country',
+          'balance',
+          'totalProfit',
+          'totalTurnover',
+          'wins',
+          'losses',
+          'isPublicLeaderboard',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      match /trades/{tradeId} {
+        allow get: if isVerifiedUser()
+          && isValidId(uid)
+          && isValidRequestId(tradeId)
+          && (request.auth.uid == uid || isAdmin())
+          && (resource == null || resource.data.uid == uid);
+        allow list: if isVerifiedUser()
+          && isValidId(uid)
+          && (request.auth.uid == uid || isAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(uid)
+          && isValidRequestId(tradeId)
+          && request.auth.uid == uid
+          && isValidQuotexTrade(incoming(), uid, tradeId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+
+        allow update, delete: if false;
+      }
+
+      match /dailyBalances/{dateKey} {
+        allow get: if isVerifiedUser()
+          && isValidId(uid)
+          && isValidDateKey(dateKey)
+          && (request.auth.uid == uid || isAdmin())
+          && (resource == null || resource.data.dateKey == dateKey);
+        allow list: if isVerifiedUser()
+          && isValidId(uid)
+          && (request.auth.uid == uid || isAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(uid)
+          && isValidDateKey(dateKey)
+          && request.auth.uid == uid
+          && isValidDailyBalance(incoming(), dateKey)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+
+        allow update: if isVerifiedUser()
+          && isValidId(uid)
+          && isValidDateKey(dateKey)
+          && request.auth.uid == uid
+          && isValidDailyBalance(incoming(), dateKey)
+          && incoming().dateKey == existing().dateKey
+          && incoming().openingBalance == existing().openingBalance
+          && incoming().tradesCount >= existing().tradesCount
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'closingBalance',
+            'netPnl',
+            'tradesCount',
+            'updatedAt'
+          ])
+          && existsAfter(/databases/$(database)/documents/users/$(uid));
+
+        allow delete: if false;
+      }
+    }
+
     match /test/{testId} {
       allow get: if isValidId(testId) && testId == 'connection';
       allow list, create, update, delete: if false;

@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onIdTokenChanged, type User as FirebaseUser } from 'firebase/auth';
-import { auth } from '../firebase';
+import {
+  auth,
+  getCloudDatabaseInfo,
+  getLastCloudConnectionStatus,
+  testConnection,
+} from '../firebase';
 import {
   Activity,
   ArrowDownToLine,
@@ -103,6 +108,7 @@ import {
   deleteBonusCodeFromCloud,
   deleteNotificationFromCloud,
   deletePaymentMethodFromCloud,
+  loadAdminSecurityFromCloud,
   loadAdminUsersFromCloud,
   loadAffiliateAttributionsFromCloud,
   loadAffiliatePayoutsFromCloud,
@@ -318,6 +324,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [idleTimeoutMs, setIdleTimeoutMs] = useState<number>(DEFAULT_IDLE_LOCK_MS);
   const [statusLoading, setStatusLoading] = useState(true);
   const [configured, setConfigured] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [restoringCloudPasscode, setRestoringCloudPasscode] = useState(false);
+  const cloudDbInfo = getCloudDatabaseInfo();
+  const [cloudDbConnected, setCloudDbConnected] = useState<boolean>(
+    () => getLastCloudConnectionStatus() ?? cloudDbInfo.configured
+  );
 
   // Auth form state
   const [passcode, setPasscode] = useState('');
@@ -455,6 +467,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const hasCheckedStatusRef = useRef(false);
   const statusLoadingRef = useRef(true);
   statusLoadingRef.current = statusLoading;
+  const pendingStatusRecheckRef = useRef(false);
   const checkAdminStatusRef = useRef<() => Promise<void>>(async () => {});
   const recheckedAdminTokenForUidRef = useRef<string | null>(null);
 
@@ -555,6 +568,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void testConnection(true)
+      .then((ok) => {
+        if (active && ok) setCloudDbConnected(true);
+      })
+      .catch(() => undefined);
+
     const unsubToken = onIdTokenChanged(auth, (fbUser) => {
       if (!fbUser || !fbUser.emailVerified) {
         activeAdminFirebaseIdToken = null;
@@ -569,14 +589,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           if (auth.currentUser?.uid === fbUser.uid) {
             activeAdminFirebaseIdToken = tok;
             const sig = `${fbUser.uid}:${tok.slice(-16)}`;
-            if (
-              !adminTokenRef.current &&
-              isOwnerAdminEmail(fbUser.email) &&
-              !statusLoadingRef.current &&
-              recheckedAdminTokenForUidRef.current !== sig
-            ) {
-              recheckedAdminTokenForUidRef.current = sig;
-              void checkAdminStatusRef.current();
+            if (!adminTokenRef.current && isOwnerAdminEmail(fbUser.email)) {
+              if (statusLoadingRef.current) {
+                pendingStatusRecheckRef.current = true;
+              } else if (recheckedAdminTokenForUidRef.current !== sig) {
+                recheckedAdminTokenForUidRef.current = sig;
+                void checkAdminStatusRef.current();
+              }
             }
           }
         })
@@ -592,13 +611,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     });
     return () => {
+      active = false;
       unsubToken();
       unsub();
     };
   }, []);
 
   const checkAdminStatus = useCallback(async () => {
+    statusLoadingRef.current = true;
     setStatusLoading(true);
+    setStatusError(null);
     try {
       const maybeReady = (auth as unknown as { authStateReady?: () => Promise<void> }).authStateReady;
       if (typeof maybeReady === 'function') {
@@ -645,6 +667,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         authenticated?: boolean;
         idleTimeoutMs?: number;
         adminToken?: string;
+        cloudDatabase?: {
+          configured?: boolean;
+          connected?: boolean;
+          projectId?: string;
+          databaseId?: string;
+        };
       }>(res, 'Unable to verify admin backend status.');
       if (adminTokenRef.current) {
         return;
@@ -652,6 +680,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (parsed.ok && parsed.data) {
         const data = parsed.data;
         setConfigured(Boolean(data.configured));
+        setStatusError(null);
+        if (data.cloudDatabase?.connected || data.cloudDatabase?.configured) {
+          setCloudDbConnected(Boolean(data.cloudDatabase.connected ?? cloudDbInfo.configured));
+        }
         if (typeof data.idleTimeoutMs === 'number' && data.idleTimeoutMs > 0) {
           setIdleTimeoutMs(data.idleTimeoutMs);
         }
@@ -664,16 +696,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           clearSensitiveDashboardState();
         }
       } else if (parsed.isBackendUnavailable) {
-        setAuthError(
-          'Admin API server is not connected on this static host. Ensure /api/* rewrites are deployed (vercel.json / netlify.toml) or set VITE_API_BASE_URL to your backend server.'
+        setStatusError(
+          'Admin API server is not connected on this host. Ensure /api/* rewrites are deployed or set VITE_API_BASE_URL.'
         );
+      } else {
+        setStatusError(parsed.error ?? 'Unable to verify admin status. Please retry.');
       }
     } catch {
-      // Leave status screen interactive
+      setStatusError('Network error checking admin access. Please retry.');
     } finally {
+      statusLoadingRef.current = false;
       setStatusLoading(false);
+      if (pendingStatusRecheckRef.current && !adminTokenRef.current) {
+        pendingStatusRecheckRef.current = false;
+        void checkAdminStatusRef.current();
+      }
     }
-  }, [clearSensitiveDashboardState]);
+  }, [clearSensitiveDashboardState, cloudDbInfo.configured]);
   checkAdminStatusRef.current = checkAdminStatus;
 
   useEffect(() => {
@@ -1767,6 +1806,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleRestoreCloudPasscode = async () => {
+    setAuthError(null);
+    setRestoringCloudPasscode(true);
+    try {
+      let currentFb = auth.currentUser;
+      if (!currentFb || !currentFb.emailVerified || !isOwnerAdminEmail(currentFb.email)) {
+        await signInAdminWithGoogle();
+        currentFb = auth.currentUser;
+      }
+      if (currentFb && currentFb.emailVerified) {
+        const tok = await currentFb.getIdToken().catch(() => null);
+        if (tok) {
+          activeAdminFirebaseIdToken = tok;
+          activeAdminFirebaseUid = currentFb.uid;
+        }
+      }
+      await loadAdminSecurityFromCloud().catch(() => null);
+      const res = await adminFetch('/api/admin/cloud-sync/security', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const json = await readAdminJson<{
+        configured?: boolean;
+        restoredFromCloud?: boolean;
+        error?: string;
+      }>(res, 'Could not check Cloud passcode.');
+      if (json.configured) {
+        setConfigured(true);
+        setLockNotice('Saved passcode restored from Cloud Database. Enter your passcode to unlock.');
+      } else {
+        setAuthError(
+          'No saved passcode exists yet in Cloud Database for this owner account. Create one below.'
+        );
+      }
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Unable to restore passcode from Cloud Database.'
+      );
+    } finally {
+      setRestoringCloudPasscode(false);
+    }
+  };
+
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -1812,6 +1894,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (typeof json.idleTimeoutMs === 'number' && json.idleTimeoutMs > 0) {
         setIdleTimeoutMs(json.idleTimeoutMs);
       }
+      void adminFetch('/api/admin/cloud-sync/security', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      }).catch(() => undefined);
       markAdminTabUnlocked(true);
       setConfigured(true);
       setPasscode('');
@@ -2439,16 +2525,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   {statusLoading
                     ? 'Checking Admin Access...'
-                    : configured
-                      ? 'Owner Admin Sign In'
-                      : 'Claim Owner Admin Access'}
+                    : statusError
+                      ? 'Admin Access Verification'
+                      : configured
+                        ? 'Owner Admin Sign In'
+                        : 'Claim Owner Admin Access'}
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  {configured
-                    ? 'Enter your platform admin passcode to unlock. Panel auto-locks on exit.'
-                    : 'Set an initial owner passcode (min 8 characters) to lock and protect /admin.'}
+                  {statusError
+                    ? 'Retry status verification before entering or updating your admin passcode.'
+                    : configured
+                      ? 'Enter your platform admin passcode to unlock. Panel auto-locks on exit.'
+                      : 'Set an initial owner passcode (min 8 characters) to lock and protect /admin.'}
                 </p>
               </div>
+            </div>
+
+            <div
+              data-testid="admin-lock-cloud-status"
+              className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${
+                cloudDbConnected
+                  ? 'bg-[#00c853]/10 border-[#00c853]/30 text-[#00c853]'
+                  : 'bg-amber-500/10 border-amber-400/35 text-amber-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {cloudDbConnected ? (
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="font-semibold truncate">
+                  {cloudDbConnected ? 'Cloud Database Connected' : 'Connecting Cloud Database...'}
+                </span>
+              </div>
+              {cloudDbInfo.projectId && (
+                <span className="text-[10px] font-mono text-slate-400 truncate">
+                  {cloudDbInfo.projectId}
+                </span>
+              )}
             </div>
 
             {lockNotice && !authError && (
@@ -2460,7 +2575,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
-            {!statusLoading && !configured && (
+            {!statusLoading && statusError && (
+              <div className="flex flex-col gap-3">
+                <div
+                  role="alert"
+                  className="text-xs text-[#ff6b81] bg-[#ff1744]/10 border border-[#ff1744]/30 rounded-lg px-3 py-2"
+                >
+                  {statusError}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void checkAdminStatus()}
+                  className="h-10 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Status Check</span>
+                </button>
+              </div>
+            )}
+
+            {!statusLoading && !statusError && !configured && (
               <form onSubmit={(e) => void handleBootstrap(e)} className="flex flex-col gap-4">
                 <div>
                   <label
@@ -2516,10 +2650,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   {authSubmitting ? 'Securing Admin...' : 'Set Passcode & Open Admin Panel'}
                 </button>
+
+                <button
+                  type="button"
+                  data-testid="admin-restore-cloud-passcode-btn"
+                  disabled={restoringCloudPasscode}
+                  onClick={() => void handleRestoreCloudPasscode()}
+                  className="h-10 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-xs font-semibold text-slate-300 hover:text-white flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Cloud className={`w-3.5 h-3.5 text-[#00c853] ${restoringCloudPasscode ? 'animate-pulse' : ''}`} />
+                  <span>
+                    {restoringCloudPasscode ? 'Checking Cloud...' : 'Restore Saved Passcode from Cloud'}
+                  </span>
+                </button>
               </form>
             )}
 
-            {!statusLoading && configured && (
+            {!statusLoading && !statusError && configured && (
               <form onSubmit={(e) => void handleLogin(e)} className="flex flex-col gap-4">
                 <div>
                   <label
@@ -2585,6 +2732,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+          {cloudDbConnected && (
+            <span
+              data-testid="admin-header-cloud-db-badge"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-[#00c853]/15 border border-[#00c853]/35 text-xs font-semibold text-[#00c853]"
+              title={`Firestore Database Connected (${cloudDbInfo.projectId})`}
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Cloud Database Connected</span>
+              <span className="lg:hidden">Cloud DB</span>
+            </span>
+          )}
           {isCloudAdmin ? (
             <div className="inline-flex items-center gap-1">
               <button
@@ -2614,11 +2772,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               type="button"
               data-testid="admin-cloud-sync-btn"
               onClick={() => void handleConnectGoogleCloudSync()}
-              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-xs font-semibold text-amber-200 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-xs font-semibold text-slate-200 cursor-pointer"
             >
-              <CloudOff className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Connect Google Cloud Sync</span>
-              <span className="sm:hidden">Cloud</span>
+              <Cloud className="w-3.5 h-3.5 text-[#00c853]" />
+              <span className="hidden sm:inline">Sync Backup Account</span>
+              <span className="sm:hidden">Sync</span>
             </button>
           )}
 
@@ -2743,45 +2901,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
           </div>
 
-          {!isCloudAdmin ? (
-            <div
-              data-testid="cloud-sync-banner"
-              className="bg-amber-500/10 border border-amber-400/35 rounded-2xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
-            >
-              <div className="flex items-start gap-3">
-                <CloudOff className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
-                <div>
-                  <div className="text-xs font-bold text-amber-100">
-                    Connect Google Cloud Sync to Save Addresses &amp; KYC Permanently
-                  </div>
-                  <p className="text-[11px] text-amber-200/80 mt-0.5">
-                    Sign in once with owner Google account ({BOOTSTRAPPED_ADMIN_EMAIL}) so deposit addresses, custom payment methods, and verified user accounts never reset across app updates.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                data-testid="cloud-sync-banner-btn"
-                onClick={() => void handleConnectGoogleCloudSync()}
-                className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#0b0e11] text-xs font-bold shrink-0 cursor-pointer"
-              >
-                Connect Google Cloud Sync
-              </button>
-            </div>
-          ) : (
-            <div
-              data-testid="cloud-sync-banner"
-              className="bg-[#00c853]/10 border border-[#00c853]/30 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-            >
-              <div className="flex items-center gap-2.5 text-xs text-slate-200">
-                <Cloud className="w-4 h-4 text-[#00c853] shrink-0" />
-                <span>
-                  <span className="font-semibold text-white">Cloud Database Connected</span> ({cloudUser?.email ?? BOOTSTRAPPED_ADMIN_EMAIL})
-                  {cloudLastSyncedAt
+          <div
+            data-testid="cloud-sync-banner"
+            className="bg-[#00c853]/10 border border-[#00c853]/30 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 text-xs text-slate-200">
+              <Cloud className="w-4 h-4 text-[#00c853] shrink-0" />
+              <span>
+                <span className="font-semibold text-white">
+                  {cloudDbConnected ? 'Cloud Database Connected' : 'Connecting Cloud Database...'}
+                </span>{' '}
+                ({cloudUser?.email ?? cloudDbInfo.projectId})
+                {isCloudAdmin
+                  ? cloudLastSyncedAt
                     ? ` · Synced ${new Date(cloudLastSyncedAt).toLocaleTimeString()}`
-                    : ' · Auto-syncing changes'}
-                </span>
-              </div>
+                    : ' · Auto-syncing changes'
+                  : ' · Live database active (optional Google admin backup ready)'}
+              </span>
+            </div>
+            {isCloudAdmin ? (
               <button
                 type="button"
                 disabled={cloudSyncBusy}
@@ -2791,8 +2929,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 {cloudSyncBusy ? 'Syncing...' : 'Sync Cloud Now'}
               </button>
-            </div>
-          )}
+            ) : (
+              <button
+                type="button"
+                data-testid="cloud-sync-banner-btn"
+                onClick={() => void handleConnectGoogleCloudSync()}
+                className="px-3.5 py-1.5 rounded-lg bg-[#00c853]/20 hover:bg-[#00c853]/30 border border-[#00c853]/40 text-xs font-semibold text-[#00c853] cursor-pointer"
+              >
+                Enable Full Backup Sync
+              </button>
+            )}
+          </div>
 
           {actionMsg && (
             <div

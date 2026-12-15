@@ -1,20 +1,26 @@
 import React, { useMemo, useState } from 'react';
+import type { DailyBalanceDoc } from '../shared/quotexPersistence';
 import { formatCurrency, type WalletTransaction } from '../shared/trading';
 
 interface TransactionsViewProps {
   transactions: WalletTransaction[];
+  dailyBalances?: DailyBalanceDoc[];
 }
 
-type TxFilter = 'ALL' | 'DEPOSIT' | 'WITHDRAWAL' | 'TRADES';
+type TxFilter = 'ALL' | 'DEPOSIT' | 'WITHDRAWAL' | 'TRADES' | 'DAILY';
 
-export const TransactionsView: React.FC<TransactionsViewProps> = ({ transactions }) => {
+export const TransactionsView: React.FC<TransactionsViewProps> = ({
+  transactions,
+  dailyBalances = [],
+}) => {
   const [filter, setFilter] = useState<TxFilter>('ALL');
 
   const filtered = useMemo(() => {
     if (filter === 'ALL') return transactions;
     if (filter === 'DEPOSIT') return transactions.filter((t) => t.type === 'DEPOSIT');
     if (filter === 'WITHDRAWAL') return transactions.filter((t) => t.type === 'WITHDRAWAL');
-    return transactions.filter((t) => t.type.startsWith('TRADE_'));
+    if (filter === 'TRADES') return transactions.filter((t) => t.type.startsWith('TRADE_'));
+    return [];
   }, [transactions, filter]);
 
   return (
@@ -29,14 +35,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({ transactions
               Transactions
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Complete ledger of deposits, withdrawals, and settled trade payouts.
+              Complete ledger of deposits, withdrawals, daily balances, and settled trade payouts.
             </p>
           </div>
 
           <div
             role="group"
             aria-label="Filter transactions"
-            className="flex items-center gap-1 p-1 bg-[#151a21] border border-white/[0.08] rounded-xl"
+            className="flex flex-wrap items-center gap-1 p-1 bg-[#151a21] border border-white/[0.08] rounded-xl"
           >
             {(
               [
@@ -44,11 +50,13 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({ transactions
                 { id: 'DEPOSIT', label: 'Deposits' },
                 { id: 'WITHDRAWAL', label: 'Withdrawals' },
                 { id: 'TRADES', label: 'Trades' },
+                { id: 'DAILY', label: 'Daily Balances' },
               ] as { id: TxFilter; label: string }[]
             ).map((btn) => (
               <button
                 key={btn.id}
                 type="button"
+                data-testid={`transactions-filter-${btn.id.toLowerCase()}`}
                 onClick={() => setFilter(btn.id)}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   filter === btn.id
@@ -63,7 +71,56 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({ transactions
         </div>
 
         <div className="bg-[#151a21] border border-white/[0.08] rounded-2xl overflow-hidden">
-          {filtered.length === 0 ? (
+          {filter === 'DAILY' ? (
+            dailyBalances.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-400">
+                No UTC daily balance records yet. Settle a Live trade to create today&apos;s snapshot.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse min-w-[540px]">
+                  <thead className="border-b border-white/[0.07] text-xs font-medium text-slate-400">
+                    <tr>
+                      <th className="py-3 px-4">UTC Date</th>
+                      <th className="py-3 px-4 text-right">Trades</th>
+                      <th className="py-3 px-4 text-right">Opening Balance</th>
+                      <th className="py-3 px-4 text-right">Net P&amp;L</th>
+                      <th className="py-3 px-4 text-right">Closing Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.05] text-xs">
+                    {dailyBalances.map((row) => (
+                      <tr key={row.dateKey} className="hover:bg-white/[0.03] transition-colors">
+                        <td className="py-3 px-4 font-mono tabular-nums font-semibold text-white whitespace-nowrap">
+                          {row.dateKey}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                          {row.tradesCount}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                          {formatCurrency(row.openingBalance)}
+                        </td>
+                        <td
+                          className={`py-3 px-4 text-right font-mono tabular-nums font-bold whitespace-nowrap ${
+                            row.netPnl > 0
+                              ? 'text-[#00c853]'
+                              : row.netPnl < 0
+                                ? 'text-[#ff1744]'
+                                : 'text-slate-300'
+                          }`}
+                        >
+                          {formatCurrency(row.netPnl, true)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-100 whitespace-nowrap">
+                          {formatCurrency(row.closingBalance)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : filtered.length === 0 ? (
             <div className="p-10 text-center text-sm text-slate-400">
               No transactions match this filter yet.
             </div>

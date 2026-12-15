@@ -1180,30 +1180,73 @@ export async function syncUserTradeStateWithIdTokenRest(params: {
   }
 }
 
-export async function fetchAdminSecurityWithIdTokenRest(
+export function getCloudDatabaseConfigServer(): {
+  configured: boolean;
+  projectId: string;
+  databaseId: string;
+} {
+  const cfg = readFirebaseClientConfig();
+  if (!cfg) {
+    return { configured: false, projectId: '', databaseId: '' };
+  }
+  return {
+    configured: true,
+    projectId: cfg.projectId,
+    databaseId: cfg.firestoreDatabaseId,
+  };
+}
+
+export async function probePublicFirestoreConnectionRest(): Promise<boolean> {
+  try {
+    const cfg = readFirebaseClientConfig();
+    if (!cfg) return false;
+    const base = buildDocBaseUrl(cfg);
+    const url = `${base}/test/connection?key=${encodeURIComponent(cfg.apiKey)}`;
+    const res = await fetchJsonWithTimeout(url);
+    return Boolean(res && (res.status === 200 || res.status === 404));
+  } catch {
+    return false;
+  }
+}
+
+export type CloudAdminSecurityFetchResult =
+  | { status: 'found'; passcodeHash: string }
+  | { status: 'not_found' }
+  | { status: 'error' };
+
+export async function fetchAdminSecurityStatusWithIdTokenRest(
   idToken: string
-): Promise<{ passcodeHash: string } | null> {
+): Promise<CloudAdminSecurityFetchResult> {
   try {
     const cfg = readFirebaseClientConfig();
     const cleanToken = idToken.trim();
-    if (!cfg || !cleanToken) return null;
+    if (!cfg || !cleanToken) return { status: 'error' };
     const base = buildDocBaseUrl(cfg);
     const url = `${base}/adminSecurity/config?key=${encodeURIComponent(cfg.apiKey)}`;
     const res = await fetchJsonWithTimeout(url, { Authorization: `Bearer ${cleanToken}` });
-    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
-      return null;
+    if (!res) return { status: 'error' };
+    if (res.status === 404) return { status: 'not_found' };
+    if (res.status !== 200 || !res.json || typeof res.json !== 'object') {
+      return { status: 'error' };
     }
     const docItem = res.json as FirestoreRestDocument;
-    if (!docItem.fields) return null;
+    if (!docItem.fields) return { status: 'not_found' };
     const decoded = decodeFirestoreFields(docItem.fields);
     if (decoded.isAdminSecurity !== true || typeof decoded.passcodeHash !== 'string') {
-      return null;
+      return { status: 'not_found' };
     }
     const hash = decoded.passcodeHash.trim();
-    return hash.length >= 10 ? { passcodeHash: hash } : null;
+    return hash.length >= 10 ? { status: 'found', passcodeHash: hash } : { status: 'not_found' };
   } catch {
-    return null;
+    return { status: 'error' };
   }
+}
+
+export async function fetchAdminSecurityWithIdTokenRest(
+  idToken: string
+): Promise<{ passcodeHash: string } | null> {
+  const result = await fetchAdminSecurityStatusWithIdTokenRest(idToken);
+  return result.status === 'found' ? { passcodeHash: result.passcodeHash } : null;
 }
 
 export async function fetchAdminSecurityWithMetadataRest(): Promise<{

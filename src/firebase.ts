@@ -62,19 +62,50 @@ export function handleFirestoreError(
 }
 
 let connectionCheckPromise: Promise<boolean> | null = null;
+let lastCloudConnectionStatus: boolean | null = null;
 
-export function testConnection(): Promise<boolean> {
-  if (connectionCheckPromise) return connectionCheckPromise;
-  connectionCheckPromise = (async () => {
+export function getCloudDatabaseInfo(): {
+  configured: boolean;
+  projectId: string;
+  databaseId: string;
+} {
+  const projectId = typeof firebaseConfig?.projectId === 'string' ? firebaseConfig.projectId.trim() : '';
+  const databaseId =
+    typeof firebaseConfig?.firestoreDatabaseId === 'string'
+      ? firebaseConfig.firestoreDatabaseId.trim()
+      : '(default)';
+  return {
+    configured: projectId.length > 0 && databaseId.length > 0,
+    projectId,
+    databaseId,
+  };
+}
+
+export function getLastCloudConnectionStatus(): boolean | null {
+  return lastCloudConnectionStatus;
+}
+
+export function testConnection(force = false): Promise<boolean> {
+  if (!force && connectionCheckPromise) return connectionCheckPromise;
+  let run: Promise<boolean> | null = null;
+  run = (async () => {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));
+      lastCloudConnectionStatus = true;
       return true;
     } catch (error) {
       if (error instanceof Error && error.message.includes('the client is offline')) {
         console.error('Please check your Firebase configuration.');
       }
+      if (run && connectionCheckPromise === run) {
+        connectionCheckPromise = null;
+      }
+      if (lastCloudConnectionStatus === null) {
+        lastCloudConnectionStatus = false;
+      }
       return false;
     }
   })();
-  return connectionCheckPromise;
+  connectionCheckPromise = run;
+  return run;
 }

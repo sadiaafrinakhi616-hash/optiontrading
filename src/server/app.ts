@@ -92,6 +92,7 @@ import {
   verifyWithdrawOtpChallenge,
 } from './emailService.ts';
 import {
+  fetchAdminSecurityStatusWithIdTokenRest,
   fetchAdminSecurityWithIdTokenRest,
   fetchAdminSecurityWithMetadataRest,
   fetchCloudAdminUsersWithMetadataRest,
@@ -103,7 +104,9 @@ import {
   fetchCloudUserAccountWithIdTokenRest,
   fetchCloudUserSubcollectionsWithIdTokenRest,
   fetchCloudWalletRequestsWithMetadataRest,
+  getCloudDatabaseConfigServer,
   lookupCloudKycRegistryRest,
+  probePublicFirestoreConnectionRest,
   saveAdminSecurityWithIdTokenRest,
   syncAdminWalletReviewWithIdTokenRest,
   syncUserTradeStateWithIdTokenRest,
@@ -1098,22 +1101,61 @@ export async function createBrokerApp(
   const userCloudHydrationCache = new Map<string, number>();
   const inFlightUserCloudHydrations = new Map<string, Promise<void>>();
 
-  async function hydrateAdminSecurityFromCloud(req?: express.Request): Promise<void> {
-    if (getAdminPasscodeStatus().configured) return;
-    const auth = req ? verifiedFirebaseRequestAuth.get(req) : undefined;
-    if (auth?.idToken) {
-      const fromIdToken = await fetchAdminSecurityWithIdTokenRest(auth.idToken).catch(() => null);
-      if (fromIdToken?.passcodeHash) {
-        hydrateCloudAdminPasscodeHash(fromIdToken.passcodeHash);
-        return;
+  let adminSecurityCloudSynced = false;
+
+  async function syncAdminSecurityWithCloud(
+    req?: express.Request
+  ): Promise<{ configured: boolean; restoredFromCloud: boolean; backedUpToCloud: boolean }> {
+    let status = getAdminPasscodeStatus();
+    const fbAuth = req ? verifiedFirebaseRequestAuth.get(req) : undefined;
+    let restoredFromCloud = false;
+    let backedUpToCloud = false;
+
+    if (!status.configured) {
+      if (fbAuth?.idToken) {
+        const res = await fetchAdminSecurityStatusWithIdTokenRest(fbAuth.idToken).catch(
+          () => ({ status: 'error' as const })
+        );
+        if (res.status === 'found') {
+          hydrateCloudAdminPasscodeHash(res.passcodeHash);
+          adminSecurityCloudSynced = true;
+          restoredFromCloud = true;
+        }
+      }
+      if (!getAdminPasscodeStatus().configured && (!isServerless || !fbAuth?.idToken)) {
+        const fromMeta = await fetchAdminSecurityWithMetadataRest().catch(() => null);
+        if (fromMeta?.passcodeHash) {
+          hydrateCloudAdminPasscodeHash(fromMeta.passcodeHash);
+          adminSecurityCloudSynced = true;
+          restoredFromCloud = true;
+        }
+      }
+      status = getAdminPasscodeStatus();
+      return { configured: status.configured, restoredFromCloud, backedUpToCloud };
+    }
+
+    if (!adminSecurityCloudSynced && fbAuth?.idToken) {
+      const localHash = getAdminPasscodeHash();
+      if (localHash) {
+        const saveRes = await saveAdminSecurityWithIdTokenRest(
+          fbAuth.idToken,
+          localHash,
+          fbAuth.uid
+        ).catch(() => 'failed' as const);
+        if (saveRes === 'saved') {
+          adminSecurityCloudSynced = true;
+          backedUpToCloud = true;
+        } else if (saveRes === 'already_exists') {
+          adminSecurityCloudSynced = true;
+        }
       }
     }
-    if (!isServerless || !auth?.idToken) {
-      const fromMeta = await fetchAdminSecurityWithMetadataRest().catch(() => null);
-      if (fromMeta?.passcodeHash) {
-        hydrateCloudAdminPasscodeHash(fromMeta.passcodeHash);
-      }
-    }
+
+    return {
+      configured: status.configured,
+      restoredFromCloud,
+      backedUpToCloud,
+    };
   }
 
   async function persistTradeMutationToCloudIfVerified(
@@ -2784,7 +2826,11 @@ export async function createBrokerApp(
       });
       return;
     }
-    await hydrateAdminSecurityFromCloud(req);
+    const cloudDbCfg = getCloudDatabaseConfigServer();
+    const [, cloudConnected] = await Promise.all([
+      syncAdminSecurityWithCloud(req),
+      cloudDbCfg.configured ? probePublicFirestoreConnectionRest() : Promise.resolve(false),
+    ]);
     const status = getAdminPasscodeStatus();
     const existingBearer = extractAdminBearer(req);
     const hasTabUnlockHeader =
@@ -2812,6 +2858,36 @@ export async function createBrokerApp(
       authenticated,
       idleTimeoutMs: ADMIN_SESSION_IDLE_TTL_MS,
       adminToken,
+      cloudDatabase: {
+        configured: cloudDbCfg.configured,
+        connected: cloudConnected,
+        projectId: cloudDbCfg.projectId,
+        databaseId: cloudDbCfg.databaseId,
+      },
+    });
+  });
+
+  app.post('/api/admin/cloud-sync/security', async (req, res) => {
+    if (!checkRequestSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request blocked.' });
+      return;
+    }
+    await hydrateAuthenticatedUserFromHeaders(req);
+    if (!resolveAdminOwnerSession(req)) {
+      clearAdminSessionCookie(req, res);
+      res.status(403).json({
+        error: 'Admin panel access is restricted to shifatfx86@gmail.com.',
+        code: 'OWNER_ADMIN_REQUIRED',
+      });
+      return;
+    }
+    const syncResult = await syncAdminSecurityWithCloud(req);
+    const status = getAdminPasscodeStatus();
+    res.json({
+      configured: status.configured,
+      source: status.source,
+      restoredFromCloud: syncResult.restoredFromCloud,
+      backedUpToCloud: syncResult.backedUpToCloud,
     });
   });
 
@@ -2829,7 +2905,7 @@ export async function createBrokerApp(
       });
       return;
     }
-    await hydrateAdminSecurityFromCloud(req);
+    await syncAdminSecurityWithCloud(req);
     const status = getAdminPasscodeStatus();
     if (status.configured) {
       res.status(409).json({
@@ -2859,7 +2935,9 @@ export async function createBrokerApp(
         passcodeHash,
         fbAuth.uid
       );
-      if (saveResult === 'already_exists') {
+      if (saveResult === 'saved') {
+        adminSecurityCloudSynced = true;
+      } else if (saveResult === 'already_exists') {
         const cloudSecurity = await fetchAdminSecurityWithIdTokenRest(fbAuth.idToken).catch(
           () => null
         );
@@ -2894,7 +2972,7 @@ export async function createBrokerApp(
       });
       return;
     }
-    await hydrateAdminSecurityFromCloud(req);
+    await syncAdminSecurityWithCloud(req);
     const status = getAdminPasscodeStatus();
     if (!status.configured) {
       res.status(400).json({ error: 'Admin passcode is not configured yet.' });

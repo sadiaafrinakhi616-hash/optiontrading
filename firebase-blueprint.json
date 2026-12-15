@@ -1371,6 +1371,113 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "QuotexUser": {
+      "title": "Quotex Live Trader Balance & Stats",
+      "description": "Non-PII authoritative live account balance and cumulative trading stats used for atomic settlements and live leaderboard.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "balance": { "type": "number" },
+        "totalProfit": { "type": "number" },
+        "totalTurnover": { "type": "number" },
+        "wins": { "type": "number" },
+        "losses": { "type": "number" },
+        "isPublicLeaderboard": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "balance",
+        "totalProfit",
+        "totalTurnover",
+        "wins",
+        "losses",
+        "isPublicLeaderboard",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "QuotexTrade": {
+      "title": "Immutable Settled Trade Record",
+      "description": "Immutable settled live trade record stored atomically in /users/{uid}/trades/{tradeId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 80, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "pair": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "direction": { "type": "string", "enum": ["BUY", "SELL"] },
+        "amount": { "type": "number" },
+        "payoutPercent": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "result": { "type": "string", "enum": ["WIN", "LOSS", "DRAW"] },
+        "pnl": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "openedAt": { "type": "number" },
+        "expiresAt": { "type": "number" },
+        "settledAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "pair",
+        "direction",
+        "amount",
+        "payoutPercent",
+        "entryPrice",
+        "exitPrice",
+        "result",
+        "pnl",
+        "balanceAfter",
+        "createdAt"
+      ]
+    },
+    "DailyBalance": {
+      "title": "Daily UTC Balance History Record",
+      "description": "UTC date-scoped daily balance ledger stored under /users/{uid}/dailyBalances/{YYYY-MM-DD} so past dates never change.",
+      "type": "object",
+      "properties": {
+        "dateKey": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$"
+        },
+        "openingBalance": { "type": "number" },
+        "closingBalance": { "type": "number" },
+        "netPnl": { "type": "number" },
+        "tradesCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "dateKey",
+        "openingBalance",
+        "closingBalance",
+        "netPnl",
+        "tradesCount",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1417,6 +1524,18 @@
     "/adminAffiliateAttributions/{traderId}": {
       "schema": { "$ref": "#/entities/AdminAffiliateAttributionBackup" },
       "description": "Admin-only referral attribution backup records."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/QuotexUser" },
+      "description": "Non-PII authoritative live account balance, cumulative profit, turnover, wins/losses, and leaderboard standing."
+    },
+    "/users/{uid}/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/QuotexTrade" },
+      "description": "Immutable per-user live settled trades written atomically via runTransaction."
+    },
+    "/users/{uid}/dailyBalances/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyBalance" },
+      "description": "Immutable-by-date UTC daily balance history keyed by YYYY-MM-DD."
     },
     "/userAccounts/{uid}": {
       "schema": { "$ref": "#/entities/UserAccount" },

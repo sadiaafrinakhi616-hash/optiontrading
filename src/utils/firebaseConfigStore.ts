@@ -21,6 +21,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
+import { syncAuthoritativeBalanceToQuotexUser } from './quotexFirestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   FirebasePopupAuthError,
@@ -1877,9 +1878,10 @@ export async function syncAdminWalletReviewToUserAccountCloud(params: {
     ? Array.from(new Set(params.depositedMethodIds)).slice(0, 20)
     : target.depositedMethodIds;
 
+  const nextLiveBalance = Math.max(0, Math.round(params.liveBalance * 100) / 100);
   try {
     await updateDoc(parentRef, {
-      liveBalance: Math.max(0, Math.round(params.liveBalance * 100) / 100),
+      liveBalance: nextLiveBalance,
       ledgerUpdatedAt: Math.max(target.ledgerUpdatedAt, Math.floor(params.ledgerUpdatedAt || Date.now())),
       ...(nextDepositedMethods.length > 0 ? { depositedMethodIds: nextDepositedMethods } : {}),
       updatedByUid: currentUser.uid,
@@ -1888,6 +1890,11 @@ export async function syncAdminWalletReviewToUserAccountCloud(params: {
   } catch {
     // Non-fatal: admin backup collections already received the authoritative review
   }
+
+  await syncAuthoritativeBalanceToQuotexUser({
+    targetUid: target.uid,
+    balance: nextLiveBalance,
+  }).catch(() => false);
 
   if (params.depositRequest) {
     const depPayload = sanitizeUserDepositForCloud(
@@ -2012,3 +2019,58 @@ export async function syncAdminWalletReviewToUserAccountCloud(params: {
     }
   }
 }
+
+export async function loadAdminSecurityFromCloud(): Promise<{
+  passcodeHash: string;
+} | null> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified || !isOwnerAdminEmail(currentUser.email)) {
+    return null;
+  }
+  const ref = doc(db, 'adminSecurity', 'config');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    if (data.isAdminSecurity !== true || typeof data.passcodeHash !== 'string') {
+      return null;
+    }
+    const hash = data.passcodeHash.trim();
+    return hash.length >= 10 ? { passcodeHash: hash } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAdminSecurityToCloud(
+  passcodeHash: string
+): Promise<'saved' | 'already_exists' | 'failed'> {
+  const currentUser = auth.currentUser;
+  const cleanHash = passcodeHash.trim();
+  if (
+    !currentUser ||
+    !currentUser.emailVerified ||
+    !isOwnerAdminEmail(currentUser.email) ||
+    cleanHash.length < 10
+  ) {
+    return 'failed';
+  }
+  const ref = doc(db, 'adminSecurity', 'config');
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return 'already_exists';
+    }
+    await setDoc(ref, {
+      passcodeHash: cleanHash,
+      isAdminSecurity: true,
+      updatedByUid: currentUser.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return 'saved';
+  } catch {
+    return 'failed';
+  }
+}
+

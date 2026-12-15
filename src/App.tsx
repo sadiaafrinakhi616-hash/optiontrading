@@ -61,6 +61,24 @@ import {
   syncUserTransactionsBatchToCloud,
   syncUserWithdrawalsBatchToCloud,
 } from './utils/firebaseConfigStore';
+import {
+  computeAvailableLiveBalance,
+  quotexTradeDocToClosedTrade,
+  quotexUsersToLeaderboardEntries,
+  type DailyBalanceDoc,
+  type QuotexTradeDoc,
+  type QuotexUserDoc,
+} from './shared/quotexPersistence';
+import {
+  applyWalletDeltaToQuotexUser,
+  ensureQuotexUserInitialized,
+  settleTradeAtomicallyInFirestore,
+  subscribeDailyBalancesRealtime,
+  subscribeQuotexLeaderboardRealtime,
+  subscribeQuotexTradesRealtime,
+  subscribeQuotexUserRealtime,
+  syncAuthoritativeBalanceToQuotexUser,
+} from './utils/quotexFirestore';
 import { playTradeSound, primeTradeAudio } from './utils/sound';
 import {
   loadPlatformSettings,
@@ -313,6 +331,25 @@ export default function App() {
   const authTokenRef = useRef<string | null>(null);
   const firebaseIdTokenRef = useRef<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
+  const [firebaseVerifiedUser, setFirebaseVerifiedUser] = useState<{
+    uid: string;
+    email: string;
+    displayName: string;
+  } | null>(null);
+  const firebaseVerifiedUserRef = useRef(firebaseVerifiedUser);
+  firebaseVerifiedUserRef.current = firebaseVerifiedUser;
+  const [quotexUser, setQuotexUser] = useState<QuotexUserDoc | null>(null);
+  const quotexUserRef = useRef<QuotexUserDoc | null>(null);
+  quotexUserRef.current = quotexUser;
+  const [quotexTrades, setQuotexTrades] = useState<QuotexTradeDoc[]>([]);
+  const quotexTradesRef = useRef<QuotexTradeDoc[]>([]);
+  quotexTradesRef.current = quotexTrades;
+  const [dailyBalances, setDailyBalances] = useState<DailyBalanceDoc[]>([]);
+  const [quotexLeaderboardUsers, setQuotexLeaderboardUsers] = useState<QuotexUserDoc[]>([]);
+  const quotexHydratedUidRef = useRef<string | null>(null);
+  const quotexServerMissingUidRef = useRef<string | null>(null);
+  const quotexInitAttemptedUidRef = useRef<string | null>(null);
+  const settledTradeIdsRef = useRef<Set<string>>(new Set());
   const ledgerUpdatedAtRef = useRef<number>(0);
   const lastSavedCloudLedgerAtRef = useRef<number>(0);
   const ensuredCloudAccountUidRef = useRef<string | null>(null);
@@ -683,9 +720,23 @@ export default function App() {
 
       setAccount((prev) => {
         const allowMerge = sameOwner && prev.accountMode === data.accountMode;
+        const verifiedFbUid = firebaseVerifiedUserRef.current?.uid ?? null;
+        const activeQuotexUser =
+          verifiedFbUid && quotexHydratedUidRef.current === verifiedFbUid
+            ? quotexUserRef.current
+            : null;
+        const quotexClosedTrades =
+          data.accountMode === 'LIVE' && verifiedFbUid
+            ? quotexTradesRef.current.map(quotexTradeDocToClosedTrade)
+            : [];
+
         const nextClosed = mergeClosedTradesById(
-          data.closedTrades,
-          allowMerge ? prev.closedTrades : [],
+          quotexClosedTrades.length > 0 ? quotexClosedTrades : data.closedTrades,
+          quotexClosedTrades.length > 0
+            ? mergeClosedTradesById(data.closedTrades, allowMerge ? prev.closedTrades : [], 400)
+            : allowMerge
+              ? prev.closedTrades
+              : [],
           400
         );
         const nextTransactions =
@@ -727,6 +778,20 @@ export default function App() {
           leaderboard: nextLeaderboard,
         };
         const reconciled = reconcileAccountStateWithPendingTrades(baseMerged, pendingEntries);
+        if (data.accountMode === 'LIVE' && quotexClosedTrades.length > 0) {
+          const quotexIds = new Set(quotexClosedTrades.map((t) => t.id));
+          reconciled.activeTrades = reconciled.activeTrades.filter((t) => !quotexIds.has(t.id));
+        }
+        if (activeQuotexUser && (activeQuotexUser.balance > 0 || quotexTradesRef.current.length > 0)) {
+          const availableLive = computeAvailableLiveBalance(
+            activeQuotexUser.balance,
+            reconciled.accountMode === 'LIVE' ? reconciled.activeTrades : []
+          );
+          reconciled.liveBalance = availableLive;
+          if (reconciled.accountMode === 'LIVE') {
+            reconciled.balance = availableLive;
+          }
+        }
         accountRef.current = reconciled;
         return reconciled;
       });
@@ -1133,12 +1198,19 @@ export default function App() {
 
   useEffect(() => {
     const unsub = onIdTokenChanged(auth, (fbUser) => {
-      if (!fbUser || !fbUser.emailVerified) {
+      if (!fbUser || !fbUser.emailVerified || !fbUser.email) {
         firebaseIdTokenRef.current = null;
         firebaseUidRef.current = null;
+        setFirebaseVerifiedUser(null);
         return;
       }
       firebaseUidRef.current = fbUser.uid;
+      setFirebaseVerifiedUser({
+        uid: fbUser.uid,
+        email: fbUser.email,
+        displayName:
+          fbUser.displayName?.trim() || fbUser.email.split('@')[0] || 'Trader',
+      });
       void fbUser
         .getIdToken()
         .then((tok) => {
@@ -1150,6 +1222,169 @@ export default function App() {
     });
     return () => unsub();
   }, []);
+
+  // Real-time public Quotex leaderboard listener (`users` ordered by totalProfit desc)
+  useEffect(() => {
+    const unsub = subscribeQuotexLeaderboardRealtime((users) => {
+      setQuotexLeaderboardUsers(users);
+    });
+    return () => unsub();
+  }, []);
+
+  // Per-user real-time Quotex Firestore listeners (Balance, Trades History, UTC Daily Balances)
+  useEffect(() => {
+    const uid = firebaseVerifiedUser?.uid;
+    if (!uid) {
+      quotexHydratedUidRef.current = null;
+      quotexServerMissingUidRef.current = null;
+      quotexInitAttemptedUidRef.current = null;
+      settledTradeIdsRef.current.clear();
+      setQuotexUser(null);
+      setQuotexTrades([]);
+      setDailyBalances([]);
+      return;
+    }
+
+    const unsubUser = subscribeQuotexUserRealtime(
+      uid,
+      (docData) => {
+        quotexHydratedUidRef.current = uid;
+        quotexServerMissingUidRef.current = null;
+        setQuotexUser(docData);
+      },
+      () => {
+        quotexServerMissingUidRef.current = uid;
+        if (hasHydratedUserAccountRef.current && quotexInitAttemptedUidRef.current !== uid) {
+          quotexInitAttemptedUidRef.current = uid;
+          const curUser = currentUserRef.current;
+          const seedLive =
+            accountRef.current.liveBalance > 0 ? accountRef.current.liveBalance : 0;
+          void ensureQuotexUserInitialized({
+            uid,
+            displayName: curUser?.fullName || firebaseVerifiedUser.displayName,
+            country: curUser?.country || 'BD',
+            seedInitialBalance: seedLive,
+          })
+            .then((initialized) => {
+              if (initialized && firebaseVerifiedUserRef.current?.uid === uid) {
+                quotexHydratedUidRef.current = uid;
+                setQuotexUser(initialized);
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
+    );
+
+    const unsubTrades = subscribeQuotexTradesRealtime(uid, (trades) => {
+      for (const t of trades) {
+        settledTradeIdsRef.current.add(t.id);
+      }
+      setQuotexTrades(trades);
+    });
+
+    const unsubDaily = subscribeDailyBalancesRealtime(uid, (rows) => {
+      setDailyBalances(rows);
+    });
+
+    return () => {
+      unsubUser();
+      unsubTrades();
+      unsubDaily();
+    };
+  }, [firebaseVerifiedUser]);
+
+  // Finish one-time initialization ONLY after backend/fallback hydration has completed if Firestore reported !exists()
+  useEffect(() => {
+    const uid = firebaseVerifiedUser?.uid;
+    if (!uid || !authChecked || !user) return;
+    if (quotexServerMissingUidRef.current !== uid) return;
+    if (quotexInitAttemptedUidRef.current === uid) return;
+    if (quotexUser !== null) return;
+    quotexInitAttemptedUidRef.current = uid;
+    const seedLive = accountRef.current.liveBalance > 0 ? accountRef.current.liveBalance : 0;
+    void ensureQuotexUserInitialized({
+      uid,
+      displayName: user.fullName || firebaseVerifiedUser.displayName,
+      country: user.country || 'BD',
+      seedInitialBalance: seedLive,
+    })
+      .then((initialized) => {
+        if (initialized && firebaseVerifiedUserRef.current?.uid === uid) {
+          quotexHydratedUidRef.current = uid;
+          setQuotexUser(initialized);
+        }
+      })
+      .catch(() => undefined);
+  }, [authChecked, firebaseVerifiedUser, quotexUser, user]);
+
+  // Synchronize authoritative Quotex user balance & immutable trades into terminal AccountState
+  useEffect(() => {
+    if (!firebaseVerifiedUser?.uid || !quotexUser) return;
+    if (quotexHydratedUidRef.current !== firebaseVerifiedUser.uid) return;
+
+    const convertedClosed = quotexTrades.map(quotexTradeDocToClosedTrade);
+
+    // If user had an approved deposit on legacy store while new `users/{uid}` started at $0 with zero trades, preserve & backfill once
+    if (
+      quotexUser.balance === 0 &&
+      quotexTrades.length === 0 &&
+      accountRef.current.liveBalance > 0 &&
+      recentDeposits.some((d) => d.status === 'APPROVED') &&
+      !recentWithdrawals.some((w) => w.status !== 'REJECTED')
+    ) {
+      void syncAuthoritativeBalanceToQuotexUser({
+        targetUid: quotexUser.uid,
+        balance: accountRef.current.liveBalance,
+      });
+      return;
+    }
+
+    setAccount((prev) => {
+      const settledQuotexIds = new Set(convertedClosed.map((t) => t.id));
+      const nextActive =
+        prev.accountMode === 'LIVE' && settledQuotexIds.size > 0
+          ? prev.activeTrades.filter((t) => !settledQuotexIds.has(t.id))
+          : prev.activeTrades;
+      const availableLive = computeAvailableLiveBalance(
+        quotexUser.balance,
+        prev.accountMode === 'LIVE' ? nextActive : []
+      );
+      const nextClosed =
+        prev.accountMode === 'LIVE' && convertedClosed.length > 0
+          ? mergeClosedTradesById(convertedClosed, prev.closedTrades, 400)
+          : prev.closedTrades;
+
+      if (prev.accountMode === 'LIVE' && convertedClosed.length > 0) {
+        latestLiveClosedTradesRef.current = mergeClosedTradesById(
+          convertedClosed,
+          latestLiveClosedTradesRef.current,
+          400
+        );
+      }
+
+      const nextBalance = prev.accountMode === 'LIVE' ? availableLive : prev.balance;
+      if (
+        prev.liveBalance === availableLive &&
+        prev.balance === nextBalance &&
+        nextActive.length === prev.activeTrades.length &&
+        nextClosed.length === prev.closedTrades.length &&
+        (nextClosed[0]?.id ?? '') === (prev.closedTrades[0]?.id ?? '')
+      ) {
+        return prev;
+      }
+
+      const updated: AccountState = {
+        ...prev,
+        liveBalance: availableLive,
+        balance: nextBalance,
+        activeTrades: nextActive,
+        closedTrades: nextClosed,
+      };
+      accountRef.current = updated;
+      return updated;
+    });
+  }, [firebaseVerifiedUser, quotexTrades, quotexUser, recentDeposits, recentWithdrawals]);
 
   useEffect(() => {
     if (!leaderboardOpen || activeTab !== 'trade') return;
@@ -1165,6 +1400,10 @@ export default function App() {
     const fbUser = auth.currentUser;
     if (!fbUser || !fbUser.emailVerified || !fbUser.email) return;
     if (canonicalizeEmail(fbUser.email) !== canonicalizeEmail(user.email)) return;
+    if (quotexHydratedUidRef.current !== fbUser.uid) return;
+    if (quotexUserRef.current && quotexUserRef.current.balance > 0 && account.liveBalance === 0) {
+      return;
+    }
 
     const currentLedgerAt = Math.max(
       ledgerUpdatedAtRef.current,
@@ -1539,14 +1778,56 @@ export default function App() {
     const timer = window.setInterval(async () => {
       if (settlingRef.current) return;
       const now = Date.now();
-      const hasExpired = account.activeTrades.some((t) => t.expiresAt <= now);
-      if (!hasExpired) return;
+      const expiredTrades = account.activeTrades.filter(
+        (t) => t.expiresAt <= now && !settledTradeIdsRef.current.has(t.id)
+      );
+      if (expiredTrades.length === 0) return;
 
       settlingRef.current = true;
       try {
         const currentPrices = Object.fromEntries(
           ASSETS.map((a) => [a.symbol, quotesRef.current[a.symbol].price])
         ) as Record<AssetSymbol, number>;
+        const activeModeSnapshot = accountRef.current.accountMode;
+        const verifiedFb = firebaseVerifiedUserRef.current;
+
+        for (const t of expiredTrades) {
+          settledTradeIdsRef.current.add(t.id);
+        }
+
+        if (activeModeSnapshot === 'LIVE' && verifiedFb) {
+          const curUser = currentUserRef.current;
+          const totalOpenLiveStakes = accountRef.current.activeTrades.reduce(
+            (sum, item) => sum + item.amount,
+            0
+          );
+          const seedLiveBalance = Math.max(
+            0,
+            Math.round((accountRef.current.liveBalance + totalOpenLiveStakes) * 100) / 100
+          );
+
+          for (const trade of expiredTrades) {
+            const exitPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
+            await settleTradeAtomicallyInFirestore({
+              uid: verifiedFb.uid,
+              tradeId: trade.id,
+              displayName: curUser?.fullName || verifiedFb.displayName,
+              country: curUser?.country || 'BD',
+              symbol: trade.symbol,
+              pair: trade.pair,
+              direction: trade.direction,
+              amount: trade.amount,
+              payoutPercent: trade.payoutPercent,
+              entryPrice: trade.entryPrice,
+              exitPrice,
+              openedAt: trade.openedAt,
+              expiresAt: trade.expiresAt,
+              settledAtMs: now,
+              seedInitialBalance: seedLiveBalance,
+            }).catch(() => null);
+          }
+        }
+
         const res = await apiFetch('/api/trades/settle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2382,6 +2663,12 @@ export default function App() {
     }
     if (parsed.data.state) applyAccountState(parsed.data.state);
     setRecentWithdrawals((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
+    if (firebaseVerifiedUserRef.current) {
+      void applyWalletDeltaToQuotexUser({
+        uid: firebaseVerifiedUserRef.current.uid,
+        deltaUsd: -parsed.data.request.amount,
+      }).catch(() => undefined);
+    }
     return parsed.data.request;
   };
 
@@ -2448,6 +2735,13 @@ export default function App() {
   );
 
   const reconciledLeaderboardEntries = useMemo(() => {
+    if (quotexLeaderboardUsers.length > 0) {
+      const mergedUsers =
+        quotexUser && !quotexLeaderboardUsers.some((u) => u.uid === quotexUser.uid)
+          ? [...quotexLeaderboardUsers, quotexUser]
+          : quotexLeaderboardUsers;
+      return quotexUsersToLeaderboardEntries(mergedUsers, firebaseVerifiedUser?.uid ?? null);
+    }
     if (!user || (account.accountMode !== 'LIVE' && latestLiveClosedTradesRef.current.length === 0)) {
       return account.leaderboard;
     }
@@ -2468,7 +2762,10 @@ export default function App() {
     account.closedTrades,
     account.leaderboard,
     clockOffsetMs,
+    firebaseVerifiedUser?.uid,
     mergeLiveClosedTradesList,
+    quotexLeaderboardUsers,
+    quotexUser,
     user,
   ]);
 
@@ -2783,6 +3080,7 @@ export default function App() {
                     )
                   : account.transactions
               }
+              dailyBalances={account.accountMode === 'LIVE' ? dailyBalances : []}
             />
           )}
 

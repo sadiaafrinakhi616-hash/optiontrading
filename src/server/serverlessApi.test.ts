@@ -820,4 +820,113 @@ test('POST /api/trades accepts clientTradeId idempotently and clamps clientOpene
   }
 });
 
+test('GET /api/admin/status exposes cloudDatabase metadata and POST /api/admin/cloud-sync/security requires owner session', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-admin-cloud-status-'));
+  const prevDataDir = process.env.OT_DATA_DIR;
+  process.env.OT_DATA_DIR = tempDir;
+
+  try {
+    const authStore = await import('./authStore.ts');
+    const platformStore = await import('./platformStore.ts');
+    authStore.reloadUsersFromDisk();
+    platformStore.reloadPlatformDataFromDisk();
+
+    const { createBrokerApp } = await import('./app.ts');
+    const { app } = await createBrokerApp({ serverless: false });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      // Non-owner trader must be rejected from admin status and cloud-sync security
+      const nonOwnerSignup = await fetch(`${base}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Regular User',
+          email: `trader.${Date.now()}@gmail.com`,
+          password: 'StrongPassword123!',
+          confirmPassword: 'StrongPassword123!',
+          country: 'Bangladesh',
+        }),
+      });
+      assert.equal(nonOwnerSignup.status, 201);
+      const nonOwnerToken = ((await nonOwnerSignup.json()) as { token: string }).token;
+
+      const deniedStatus = await fetch(`${base}/api/admin/status`, {
+        headers: { Authorization: `Bearer ${nonOwnerToken}` },
+      });
+      assert.equal(deniedStatus.status, 403);
+
+      // Owner account gets cloudDatabase details + security cloud-sync response
+      const ownerSignup = await fetch(`${base}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Owner Admin',
+          email: 'shifatfx86@gmail.com',
+          password: 'OwnerPassword123!',
+          confirmPassword: 'OwnerPassword123!',
+          country: 'Bangladesh',
+        }),
+      });
+      assert.equal(ownerSignup.status, 201);
+      const ownerToken = ((await ownerSignup.json()) as { token: string }).token;
+
+      const statusRes = await fetch(`${base}/api/admin/status`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(statusRes.status, 200);
+      const statusJson = (await statusRes.json()) as {
+        configured: boolean;
+        authenticated: boolean;
+        cloudDatabase?: {
+          configured: boolean;
+          connected: boolean;
+          projectId: string;
+          databaseId: string;
+        };
+      };
+      assert.equal(typeof statusJson.configured, 'boolean');
+      assert.equal(typeof statusJson.cloudDatabase?.configured, 'boolean');
+      assert.equal(typeof statusJson.cloudDatabase?.connected, 'boolean');
+      assert.equal(typeof statusJson.cloudDatabase?.projectId, 'string');
+      assert.equal(typeof statusJson.cloudDatabase?.databaseId, 'string');
+
+      const syncRes = await fetch(`${base}/api/admin/cloud-sync/security`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(syncRes.status, 200);
+      const syncJson = (await syncRes.json()) as {
+        configured: boolean;
+        source: string;
+        restoredFromCloud: boolean;
+        backedUpToCloud: boolean;
+      };
+      assert.equal(typeof syncJson.configured, 'boolean');
+      assert.equal(typeof syncJson.source, 'string');
+      assert.equal(typeof syncJson.restoredFromCloud, 'boolean');
+      assert.equal(typeof syncJson.backedUpToCloud, 'boolean');
+    } finally {
+      server.close();
+    }
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+
 

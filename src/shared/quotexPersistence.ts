@@ -1,0 +1,314 @@
+import type {
+  ActiveTrade,
+  ClosedTrade,
+  LeaderboardEntry,
+  TradeDirection,
+  TradeOutcome,
+} from './trading.ts';
+
+export type QuotexTradeDirection = 'BUY' | 'SELL';
+export type QuotexTradeResult = 'WIN' | 'LOSS' | 'DRAW';
+
+export interface QuotexUserDoc {
+  uid: string;
+  displayName: string;
+  country: string;
+  balance: number;
+  totalProfit: number;
+  totalTurnover: number;
+  wins: number;
+  losses: number;
+  isPublicLeaderboard: true;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export interface QuotexTradeDoc {
+  id: string;
+  uid: string;
+  symbol?: string;
+  pair: string;
+  direction: QuotexTradeDirection;
+  amount: number;
+  payoutPercent: number;
+  entryPrice: number;
+  exitPrice: number;
+  result: QuotexTradeResult;
+  pnl: number;
+  balanceAfter: number;
+  openedAt?: number;
+  expiresAt?: number;
+  settledAt?: number;
+  createdAtMs: number;
+}
+
+export interface DailyBalanceDoc {
+  dateKey: string;
+  openingBalance: number;
+  closingBalance: number;
+  netPnl: number;
+  tradesCount: number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export function roundUsd(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Returns the canonical UTC date key YYYY-MM-DD for Quotex daily balance tracking.
+ */
+export function getUtcDateKey(timestampMs: number = Date.now()): string {
+  const safeMs = Number.isFinite(timestampMs) && timestampMs > 0 ? timestampMs : Date.now();
+  const d = new Date(safeMs);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function toQuotexDirection(direction: TradeDirection | QuotexTradeDirection): QuotexTradeDirection {
+  return direction === 'DOWN' || direction === 'SELL' ? 'SELL' : 'BUY';
+}
+
+export function toUiDirection(direction: TradeDirection | QuotexTradeDirection): TradeDirection {
+  return direction === 'SELL' || direction === 'DOWN' ? 'DOWN' : 'UP';
+}
+
+export function toUiOutcome(result: QuotexTradeResult): TradeOutcome {
+  if (result === 'WIN') return 'WON';
+  if (result === 'LOSS') return 'LOST';
+  return 'TIE';
+}
+
+export function calculateTradeSettlement(params: {
+  direction: TradeDirection | QuotexTradeDirection;
+  amount: number;
+  payoutPercent: number;
+  entryPrice: number;
+  exitPrice: number;
+}): { result: QuotexTradeResult; pnl: number } {
+  const safeAmount = roundUsd(Math.max(0, Number(params.amount) || 0));
+  const safePayout = Number.isFinite(params.payoutPercent) && params.payoutPercent > 0
+    ? params.payoutPercent
+    : 85;
+  const entry = Number(params.entryPrice);
+  const exit = Number(params.exitPrice);
+
+  if (!Number.isFinite(entry) || !Number.isFinite(exit) || exit === entry) {
+    return { result: 'DRAW', pnl: 0 };
+  }
+
+  const isBuy = toQuotexDirection(params.direction) === 'BUY';
+  const won = isBuy ? exit > entry : exit < entry;
+  if (won) {
+    const winPnl = roundUsd(safeAmount * (safePayout / 100));
+    return { result: 'WIN', pnl: winPnl };
+  }
+  return { result: 'LOSS', pnl: -safeAmount };
+}
+
+export interface AtomicTradeComputationInput {
+  uid: string;
+  tradeId: string;
+  displayName: string;
+  country?: string;
+  symbol?: string;
+  pair: string;
+  direction: TradeDirection | QuotexTradeDirection;
+  amount: number;
+  payoutPercent: number;
+  entryPrice: number;
+  exitPrice: number;
+  openedAt?: number;
+  expiresAt?: number;
+  settledAtMs?: number;
+  seedInitialBalance?: number;
+  existingUser: Pick<
+    QuotexUserDoc,
+    'balance' | 'totalProfit' | 'totalTurnover' | 'wins' | 'losses' | 'displayName' | 'country'
+  > | null;
+  existingDailyBalance: Pick<
+    DailyBalanceDoc,
+    'dateKey' | 'openingBalance' | 'closingBalance' | 'netPnl' | 'tradesCount'
+  > | null;
+}
+
+export interface AtomicTradeComputationOutput {
+  dateKey: string;
+  result: QuotexTradeResult;
+  pnl: number;
+  newBalance: number;
+  nextUser: Omit<QuotexUserDoc, 'createdAtMs' | 'updatedAtMs'>;
+  nextTrade: QuotexTradeDoc;
+  nextDailyBalance: Omit<DailyBalanceDoc, 'createdAtMs' | 'updatedAtMs'>;
+}
+
+/**
+ * Pure Quotex atomic settlement state transition.
+ * Guarantees:
+ * - Balance updates strictly from existing authoritative balance + exact PnL
+ * - Daily openingBalance is locked on the first trade of that UTC date and never overwritten
+ * - Only the trade's UTC YYYY-MM-DD document is created/updated
+ */
+export function computeAtomicQuotexSettlement(
+  input: AtomicTradeComputationInput
+): AtomicTradeComputationOutput {
+  const settledAtMs =
+    typeof input.settledAtMs === 'number' && Number.isFinite(input.settledAtMs) && input.settledAtMs > 0
+      ? Math.floor(input.settledAtMs)
+      : Date.now();
+  const dateKey = getUtcDateKey(settledAtMs);
+  const amount = roundUsd(Math.max(0.01, Number(input.amount) || 0));
+  const currentBalance = roundUsd(
+    Math.max(0, input.existingUser?.balance ?? input.seedInitialBalance ?? 0)
+  );
+  const { result, pnl } = calculateTradeSettlement({
+    direction: input.direction,
+    amount,
+    payoutPercent: input.payoutPercent,
+    entryPrice: input.entryPrice,
+    exitPrice: input.exitPrice,
+  });
+  const newBalance = roundUsd(Math.max(0, currentBalance + pnl));
+
+  const cleanName =
+    (input.displayName || input.existingUser?.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
+  const cleanCountry = (input.country ?? input.existingUser?.country ?? 'BD').trim().slice(0, 60);
+
+  const nextUser: Omit<QuotexUserDoc, 'createdAtMs' | 'updatedAtMs'> = {
+    uid: input.uid,
+    displayName: cleanName,
+    country: cleanCountry,
+    balance: newBalance,
+    totalProfit: roundUsd((input.existingUser?.totalProfit ?? 0) + pnl),
+    totalTurnover: roundUsd((input.existingUser?.totalTurnover ?? 0) + amount),
+    wins: (input.existingUser?.wins ?? 0) + (result === 'WIN' ? 1 : 0),
+    losses: (input.existingUser?.losses ?? 0) + (result === 'LOSS' ? 1 : 0),
+    isPublicLeaderboard: true,
+  };
+
+  const nextTrade: QuotexTradeDoc = {
+    id: input.tradeId,
+    uid: input.uid,
+    ...(input.symbol ? { symbol: input.symbol.slice(0, 24) } : {}),
+    pair: input.pair.trim().slice(0, 40) || 'EUR/USD (OTC)',
+    direction: toQuotexDirection(input.direction),
+    amount,
+    payoutPercent: Math.round(Number(input.payoutPercent) || 85),
+    entryPrice: Number(input.entryPrice),
+    exitPrice: Number(input.exitPrice),
+    result,
+    pnl,
+    balanceAfter: newBalance,
+    ...(typeof input.openedAt === 'number' && Number.isFinite(input.openedAt)
+      ? { openedAt: Math.floor(input.openedAt) }
+      : {}),
+    ...(typeof input.expiresAt === 'number' && Number.isFinite(input.expiresAt)
+      ? { expiresAt: Math.floor(input.expiresAt) }
+      : {}),
+    settledAt: settledAtMs,
+    createdAtMs: settledAtMs,
+  };
+
+  const prevDaily =
+    input.existingDailyBalance && input.existingDailyBalance.dateKey === dateKey
+      ? input.existingDailyBalance
+      : null;
+
+  const nextDailyBalance: Omit<DailyBalanceDoc, 'createdAtMs' | 'updatedAtMs'> = {
+    dateKey,
+    openingBalance: prevDaily ? roundUsd(prevDaily.openingBalance) : currentBalance,
+    closingBalance: newBalance,
+    netPnl: roundUsd((prevDaily?.netPnl ?? 0) + pnl),
+    tradesCount: (prevDaily?.tradesCount ?? 0) + 1,
+  };
+
+  return {
+    dateKey,
+    result,
+    pnl,
+    newBalance,
+    nextUser,
+    nextTrade,
+    nextDailyBalance,
+  };
+}
+
+/**
+ * Computes available Live trading balance displayed in UI by subtracting
+ * in-flight active live trade stakes from the authoritative Firestore settled balance.
+ */
+export function computeAvailableLiveBalance(
+  authoritativeSettledBalance: number,
+  activeLiveTrades: readonly Pick<ActiveTrade, 'amount'>[]
+): number {
+  const openStakes = activeLiveTrades.reduce(
+    (sum, t) => sum + (Number.isFinite(t.amount) && t.amount > 0 ? t.amount : 0),
+    0
+  );
+  return roundUsd(Math.max(0, authoritativeSettledBalance - openStakes));
+}
+
+export function quotexTradeDocToClosedTrade(docItem: QuotexTradeDoc): ClosedTrade {
+  const outcome = toUiOutcome(docItem.result);
+  const settledAt = docItem.settledAt ?? docItem.createdAtMs;
+  const openedAt = docItem.openedAt ?? Math.max(0, settledAt - 60_000);
+  const expiresAt = docItem.expiresAt ?? settledAt;
+  const durationSec = Math.max(30, Math.round((expiresAt - openedAt) / 1000)) as ClosedTrade['durationSeconds'];
+  const totalReturn =
+    docItem.result === 'WIN'
+      ? roundUsd(docItem.amount + docItem.pnl)
+      : docItem.result === 'DRAW'
+        ? roundUsd(docItem.amount)
+        : 0;
+
+  return {
+    id: docItem.id,
+    symbol: (docItem.symbol as ClosedTrade['symbol']) || 'EURUSD_OTC',
+    pair: docItem.pair,
+    direction: toUiDirection(docItem.direction),
+    amount: docItem.amount,
+    payoutPercent: docItem.payoutPercent,
+    entryPrice: docItem.entryPrice,
+    openedAt,
+    expiresAt,
+    durationSeconds: durationSec,
+    closePrice: docItem.exitPrice,
+    settledAt,
+    outcome,
+    profitLoss: docItem.pnl,
+    totalReturn,
+  };
+}
+
+export function quotexUsersToLeaderboardEntries(
+  users: readonly QuotexUserDoc[],
+  currentUid?: string | null
+): LeaderboardEntry[] {
+  const sorted = [...users].sort((a, b) => {
+    if (b.totalProfit !== a.totalProfit) return b.totalProfit - a.totalProfit;
+    return b.wins - a.wins;
+  });
+
+  let profitableRank = 0;
+  return sorted.map((u) => {
+    const tradesCount = Math.max(0, Math.floor(u.wins + u.losses));
+    const winRate = tradesCount > 0 ? Math.round((u.wins / tradesCount) * 100) : 0;
+    const isPositive = u.totalProfit > 0;
+    if (isPositive) {
+      profitableRank += 1;
+    }
+    return {
+      rank: isPositive ? profitableRank : 0,
+      traderName: u.displayName || 'Trader',
+      country: u.country || 'BD',
+      winRate,
+      tradesCount,
+      netProfit: roundUsd(u.totalProfit),
+      isCurrentUser: Boolean(currentUid && u.uid === currentUid),
+    };
+  });
+}
