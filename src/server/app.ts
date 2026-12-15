@@ -1702,6 +1702,34 @@ export async function createBrokerApp(
   const app = express();
   app.set('trust proxy', 1);
 
+  for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+    const original = app[method].bind(app);
+    app[method] = ((pathArg: unknown, ...handlers: unknown[]) => {
+      if (handlers.length === 0) {
+        return (original as (...args: unknown[]) => unknown)(pathArg);
+      }
+      const wrapped = handlers.map((h) => {
+        if (typeof h !== 'function' || h.length >= 4) return h;
+        return function wrappedAsyncHandler(
+          req: express.Request,
+          res: express.Response,
+          next: express.NextFunction
+        ) {
+          try {
+            const out = (h as express.RequestHandler)(req, res, next) as unknown;
+            if (out && typeof (out as Promise<unknown>).catch === 'function') {
+              (out as Promise<unknown>).catch(next);
+            }
+            return out;
+          } catch (err) {
+            next(err);
+          }
+        };
+      });
+      return (original as (...args: unknown[]) => unknown)(pathArg, ...wrapped);
+    }) as (typeof app)[typeof method];
+  }
+
   if (isServerless) {
     app.use((req, _res, next) => {
       req.url = normalizeServerlessApiPath(req.url || '/');
@@ -1756,14 +1784,10 @@ export async function createBrokerApp(
     initializeRealForexEngine().catch(() => {}),
     pollExternalOtcFeed(applyExternalOtcTicks).catch(() => {}),
   ]);
-  if (isServerless) {
-    await Promise.race([
-      initBoot,
-      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-    ]);
-  } else {
-    await initBoot;
-  }
+  await Promise.race([
+    initBoot,
+    new Promise<void>((resolve) => setTimeout(resolve, isServerless ? 2500 : 1500)),
+  ]);
   reconcileMissingApprovedDepositBalances(store, () => saveState(store));
 
   let lastLazyStepMs = 0;
@@ -1910,8 +1934,17 @@ export async function createBrokerApp(
       res.status(400).json({ error: validation.error });
       return;
     }
-    await hydratePlatformFromCloud();
-    const user = findUserByEmail(email);
+    const cleanEmail = typeof email === 'string' ? email : '';
+    let user = findUserByEmail(cleanEmail);
+    if (!user) {
+      await Promise.race([
+        hydratePlatformFromCloud(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+      user = findUserByEmail(cleanEmail);
+    } else {
+      void hydratePlatformFromCloud().catch(() => {});
+    }
     if (!user || !verifyPassword(password, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
@@ -1920,7 +1953,10 @@ export async function createBrokerApp(
     if (!getOtpSecuritySettings().loginOtpEnabled) {
       await Promise.all([
         settleExpiredTradesForAccount(user.account, () => saveUsersToDisk(), undefined, user.id),
-        syncUserKycFromCloudIfNeeded(user, true),
+        Promise.race([
+          syncUserKycFromCloudIfNeeded(user, true).catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+        ]),
       ]);
       const token = createSessionToken(user.id);
       const rememberToken = rememberMe !== false ? createRememberToken(user.id) : undefined;

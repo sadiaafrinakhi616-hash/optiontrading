@@ -19,7 +19,11 @@ async function startServer() {
   } = await createBrokerApp({ serverless: false });
 
   setInterval(() => {
-    stepMarketsOnly();
+    try {
+      stepMarketsOnly();
+    } catch (err) {
+      console.error('stepMarketsOnly error:', err);
+    }
   }, 240);
   setInterval(() => {
     void pollExternalOtc().catch(() => {});

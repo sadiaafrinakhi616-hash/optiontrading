@@ -876,6 +876,22 @@ export default function App() {
     });
   }, []);
 
+  const apiAuthFetchWithRetry = useCallback(
+    async (url: string, init: RequestInit = {}): Promise<Response> => {
+      try {
+        const first = await apiFetch(url, init);
+        if (first.status !== 502 && first.status !== 503 && first.status !== 504) {
+          return first;
+        }
+      } catch {
+        // Retry once after transient connection reset during server restart
+      }
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 750));
+      return apiFetch(url, init);
+    },
+    [apiFetch]
+  );
+
   const applySettingsWithTimestamp = useCallback(
     (next: {
       payouts?: AssetPayoutMap;
@@ -3458,7 +3474,7 @@ export default function App() {
     rememberMe: boolean
   ): Promise<LoginSubmitResult> => {
     pendingLoginRememberMeRef.current = rememberMe;
-    const res = await apiFetch('/api/auth/login', {
+    const res = await apiAuthFetchWithRetry('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password, rememberMe }),
@@ -3520,7 +3536,7 @@ export default function App() {
   };
 
   const handleVerifyLoginOtp = async (challengeToken: string, otpCode: string) => {
-    const res = await apiFetch('/api/auth/login/verify-otp', {
+    const res = await apiAuthFetchWithRetry('/api/auth/login/verify-otp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ challengeToken, otpCode }),
@@ -3561,7 +3577,7 @@ export default function App() {
   };
 
   const handleResendLoginOtp = async (challengeToken: string): Promise<OtpChallengePrompt> => {
-    const res = await apiFetch('/api/auth/login/resend-otp', {
+    const res = await apiAuthFetchWithRetry('/api/auth/login/resend-otp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ challengeToken }),
@@ -3600,7 +3616,7 @@ export default function App() {
     rememberMe: boolean;
   }) => {
     const currentAttr = referralAttribution ?? loadStoredReferralAttribution();
-    const res = await apiFetch('/api/auth/signup', {
+    const res = await apiAuthFetchWithRetry('/api/auth/signup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

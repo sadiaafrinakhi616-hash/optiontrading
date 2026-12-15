@@ -92,6 +92,8 @@ export async function parseApiResponse<T>(
   const contentType = res.headers?.get('content-type') ?? '';
   const looksHtml = isHtmlPayload(trimmed, contentType);
   const missingStatus = res.status === 404 || res.status === 405 || res.status === 501;
+  const transientGatewayStatus =
+    res.status === 502 || res.status === 503 || res.status === 504;
 
   if (!trimmed) {
     if (res.ok) {
@@ -109,7 +111,9 @@ export async function parseApiResponse<T>(
       data: null,
       error: missingStatus
         ? BACKEND_UNAVAILABLE_AUTH_MESSAGE
-        : `${fallbackError} (HTTP ${res.status})`,
+        : transientGatewayStatus
+          ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
+          : `${fallbackError} (HTTP ${res.status})`,
       isBackendUnavailable: missingStatus,
     };
   }
@@ -119,8 +123,10 @@ export async function parseApiResponse<T>(
       ok: false,
       status: res.status,
       data: null,
-      error: BACKEND_UNAVAILABLE_AUTH_MESSAGE,
-      isBackendUnavailable: true,
+      error: transientGatewayStatus
+        ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
+        : BACKEND_UNAVAILABLE_AUTH_MESSAGE,
+      isBackendUnavailable: !transientGatewayStatus,
     };
   }
 
@@ -153,7 +159,9 @@ export async function parseApiResponse<T>(
       data: null,
       error: missingStatus
         ? BACKEND_UNAVAILABLE_AUTH_MESSAGE
-        : `${fallbackError} (Invalid JSON response from server.)`,
+        : transientGatewayStatus
+          ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
+          : `${fallbackError} (Invalid JSON response from server.)`,
       isBackendUnavailable: missingStatus,
     };
   }

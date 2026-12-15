@@ -1,10 +1,10 @@
-import { canonicalizeEmail } from '../shared/auth';
+import { canonicalizeEmail } from '../shared/auth.ts';
 import {
   decodePendingTradesJson,
   encodePendingTradesJson,
   type CloudRestoredUserAccount,
-} from '../shared/firestorePayload';
-import { roundUsd } from '../shared/quotexPersistence';
+} from '../shared/firestorePayload.ts';
+import { roundUsd } from '../shared/quotexPersistence.ts';
 import {
   ASSET_MAP,
   DEFAULT_ASSET_PAYOUTS,
@@ -18,7 +18,7 @@ import {
   type CryptoWithdrawalRequest,
   type OtcControlMap,
   type WalletTransaction,
-} from '../shared/trading';
+} from '../shared/trading.ts';
 
 const REST_TIMEOUT_MS = 4500;
 

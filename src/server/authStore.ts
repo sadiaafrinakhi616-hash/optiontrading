@@ -138,14 +138,21 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, hexHash] = parts;
-  if (!salt || !hexHash) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(hexHash, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  if (!salt || !hexHash || hexHash.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(hexHash)) {
+    return false;
+  }
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(hexHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 export function signTokenPayload(data: Record<string, unknown>): string {
