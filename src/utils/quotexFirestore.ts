@@ -148,9 +148,9 @@ function parseDailyBalanceDoc(
   };
 }
 
-function isVerifiedMatchingUid(uid: string): boolean {
+function isSignedInMatchingUid(uid: string): boolean {
   const fbUser = auth.currentUser;
-  return Boolean(fbUser && fbUser.emailVerified && fbUser.uid === uid);
+  return Boolean(fbUser && fbUser.uid === uid);
 }
 
 /**
@@ -163,7 +163,7 @@ export async function ensureQuotexUserInitialized(params: {
   country?: string;
   seedInitialBalance?: number;
 }): Promise<QuotexUserDoc | null> {
-  if (!isVerifiedMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
+  if (!isSignedInMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
     return null;
   }
   const docPath = `users/${params.uid}`;
@@ -226,7 +226,7 @@ export async function ensureQuotexUserInitialized(params: {
 export async function settleTradeAtomicallyInFirestore(
   params: Omit<AtomicTradeComputationInput, 'existingUser' | 'existingDailyBalance'>
 ): Promise<AtomicTradeComputationOutput | null> {
-  if (!isVerifiedMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
+  if (!isSignedInMatchingUid(params.uid) || isFirestoreQuotaPaused()) {
     return null;
   }
   const tradeId = params.tradeId.trim();
@@ -384,7 +384,7 @@ export async function applyWalletDeltaToQuotexUser(params: {
   country?: string;
 }): Promise<number | null> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== params.uid || isFirestoreQuotaPaused()) {
+  if (!fbUser || fbUser.uid !== params.uid || isFirestoreQuotaPaused()) {
     return null;
   }
   const delta = roundUsd(Number(params.deltaUsd) || 0);
@@ -432,7 +432,7 @@ export async function syncAuthoritativeBalanceToQuotexUser(params: {
   balance: number;
 }): Promise<boolean> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified) return false;
+  if (!fbUser || (fbUser.uid !== params.targetUid && !fbUser.emailVerified)) return false;
   const userRef = doc(db, 'users', params.targetUid);
   const nextBalance = roundUsd(Math.max(0, Number(params.balance) || 0));
   try {
@@ -455,7 +455,7 @@ export function subscribeQuotexUserRealtime(
   onDoc: (userDoc: QuotexUserDoc) => void,
   onServerConfirmedMissing?: () => void
 ): Unsubscribe {
-  if (!isVerifiedMatchingUid(uid)) {
+  if (!isSignedInMatchingUid(uid)) {
     return () => {};
   }
   const userRef = doc(db, 'users', uid);
@@ -487,7 +487,7 @@ export function subscribeQuotexTradesRealtime(
   uid: string,
   onTrades: (trades: QuotexTradeDoc[]) => void
 ): Unsubscribe {
-  if (!isVerifiedMatchingUid(uid)) {
+  if (!isSignedInMatchingUid(uid)) {
     return () => {};
   }
   const path = `users/${uid}/trades`;
@@ -513,7 +513,7 @@ export function subscribeDailyBalancesRealtime(
   uid: string,
   onDailyBalances: (rows: DailyBalanceDoc[]) => void
 ): Unsubscribe {
-  if (!isVerifiedMatchingUid(uid)) {
+  if (!isSignedInMatchingUid(uid)) {
     return () => {};
   }
   const path = `users/${uid}/dailyBalances`;

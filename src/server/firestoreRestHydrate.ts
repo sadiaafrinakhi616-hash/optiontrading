@@ -416,7 +416,7 @@ export async function getGcpMetadataAccessToken(): Promise<string | null> {
   if (cachedMetadataToken && cachedMetadataToken.expiresAt - 30_000 > now) {
     return cachedMetadataToken.token;
   }
-  if (metadataCheckedAt > 0 && now - metadataCheckedAt < 5_000 && !cachedMetadataToken) {
+  if (metadataCheckedAt > 0 && now - metadataCheckedAt < 3_600_000 && !cachedMetadataToken) {
     return null;
   }
   metadataCheckedAt = now;

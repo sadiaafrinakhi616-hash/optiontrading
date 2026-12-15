@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth } from 'firebase/auth';
+import { GoogleAuthProvider, getAuth, signInAnonymously, type User } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -100,6 +100,50 @@ export function handleFirestoreError(
 
 let connectionCheckPromise: Promise<boolean> | null = null;
 let lastCloudConnectionStatus: boolean | null = null;
+let anonymousAuthPromise: Promise<User | null> | null = null;
+let anonymousAuthDisabled = false;
+
+export async function ensureFirebaseAnonymousAuth(): Promise<User | null> {
+  if (auth.currentUser) {
+    return auth.currentUser;
+  }
+  if (anonymousAuthDisabled) {
+    return null;
+  }
+  if (anonymousAuthPromise) {
+    return anonymousAuthPromise;
+  }
+
+  anonymousAuthPromise = (async () => {
+    try {
+      const maybeReady = (auth as unknown as { authStateReady?: () => Promise<void> }).authStateReady;
+      if (typeof maybeReady === 'function') {
+        await Promise.race([
+          maybeReady.call(auth).catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      }
+      if (auth.currentUser) {
+        return auth.currentUser;
+      }
+      const cred = await signInAnonymously(auth);
+      return cred.user;
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : '';
+      if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+        anonymousAuthDisabled = true;
+      }
+      return null;
+    } finally {
+      anonymousAuthPromise = null;
+    }
+  })();
+
+  return anonymousAuthPromise;
+}
 
 export function getCloudDatabaseInfo(): {
   configured: boolean;
@@ -124,6 +168,9 @@ export function getLastCloudConnectionStatus(): boolean | null {
 
 export function testConnection(force = false): Promise<boolean> {
   if (!force && connectionCheckPromise) return connectionCheckPromise;
+  if (!force && isFirestoreQuotaPaused()) {
+    return Promise.resolve(lastCloudConnectionStatus ?? false);
+  }
   let run: Promise<boolean> | null = null;
   run = (async () => {
     try {

@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onIdTokenChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   auth,
+  ensureFirebaseAnonymousAuth,
   getCloudDatabaseInfo,
   getLastCloudConnectionStatus,
+  isFirestoreQuotaPaused,
   testConnection,
 } from '../firebase';
 import {
@@ -129,6 +131,7 @@ import {
   signInAdminWithGoogle,
   signOutAdminFirebase,
   subscribeFirebaseAdminAuth,
+  subscribePlatformSettingsFromCloud,
   syncAdminUsersToCloud,
   syncAdminWalletReviewToUserAccountCloud,
   syncAllAffiliateAttributionsToCloud,
@@ -569,14 +572,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     let active = true;
+    void ensureFirebaseAnonymousAuth();
     void testConnection(true)
       .then((ok) => {
         if (active && ok) setCloudDbConnected(true);
       })
       .catch(() => undefined);
 
+    const unsubCloudKeepAlive = subscribePlatformSettingsFromCloud(() => {
+      if (active) setCloudDbConnected(true);
+    });
+
     const unsubToken = onIdTokenChanged(auth, (fbUser) => {
-      if (!fbUser || !fbUser.emailVerified) {
+      if (!fbUser || fbUser.isAnonymous || !fbUser.emailVerified) {
         activeAdminFirebaseIdToken = null;
         activeAdminFirebaseUid = null;
         recheckedAdminTokenForUidRef.current = null;
@@ -612,6 +620,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
     return () => {
       active = false;
+      unsubCloudKeepAlive();
       unsubToken();
       unsub();
     };
@@ -928,6 +937,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const runBidirectionalCloudSync = useCallback(
     async (token: string, silent = false) => {
       if (!isCloudAdmin || cloudSyncBusyRef.current) return;
+      if (isFirestoreQuotaPaused()) {
+        if (!silent) {
+          setActionErr('Cloud Firestore daily quota cooldown active. Try syncing again shortly.');
+        }
+        return;
+      }
       cloudSyncBusyRef.current = true;
       setCloudSyncBusy(true);
       if (!silent) {
@@ -1067,6 +1082,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setStats(importData.volumeStats);
         }
         setCloudLastSyncedAt(Date.now());
+        try {
+          window.sessionStorage.setItem('ot_admin_cloud_sync_at', String(Date.now()));
+        } catch {
+          // Ignore storage access errors
+        }
         await onWalletUpdatedRef.current();
         if (!silent) {
           setActionMsg(
@@ -1662,7 +1682,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     if (adminToken && isCloudAdmin && !autoSyncedCloudSessionRef.current) {
       autoSyncedCloudSessionRef.current = true;
-      void runBidirectionalCloudSync(adminToken, true);
+      let recentlySynced = false;
+      try {
+        const lastSyncAt = Number(window.sessionStorage.getItem('ot_admin_cloud_sync_at') ?? 0);
+        if (Number.isFinite(lastSyncAt) && Date.now() - lastSyncAt < 5 * 60 * 1000) {
+          recentlySynced = true;
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      if (!recentlySynced && !isFirestoreQuotaPaused()) {
+        void runBidirectionalCloudSync(adminToken, true);
+      }
     }
   }, [adminToken, isCloudAdmin, runBidirectionalCloudSync]);
 

@@ -505,7 +505,7 @@ export async function createBrokerApp(
     if (
       !force &&
       cloudDailyLeaderboardCache.dayKey === dayKey &&
-      now - cloudDailyLeaderboardCache.fetchedAt < 4_000
+      now - cloudDailyLeaderboardCache.fetchedAt < 120_000
     ) {
       return;
     }
@@ -652,7 +652,7 @@ export async function createBrokerApp(
         : [];
     if (
       cloudDailyLeaderboardCache.dayKey !== currentDayKey ||
-      Date.now() - cloudDailyLeaderboardCache.fetchedAt >= 10_000
+      Date.now() - cloudDailyLeaderboardCache.fetchedAt >= 120_000
     ) {
       void hydrateDailyLeaderboardFromCloud(currentDayKey);
     }
@@ -1161,11 +1161,18 @@ export async function createBrokerApp(
   async function persistTradeMutationToCloudIfVerified(
     req: express.Request,
     user: StoredUser | null,
-    newlyClosedDemo: readonly ClosedTrade[] = [],
+    _newlyClosedDemo: readonly ClosedTrade[] = [],
     newlyClosedLive: readonly ClosedTrade[] = [],
     awaitInForeground = isServerless
   ): Promise<void> {
     if (!user) return;
+    if (
+      newlyClosedLive.length === 0 &&
+      user.account.activeMode !== 'LIVE' &&
+      user.account.live.activeTrades.length === 0
+    ) {
+      return;
+    }
     const auth = verifiedFirebaseRequestAuth.get(req);
     if (!auth) return;
     if (newlyClosedLive.length > 0) {
@@ -1182,8 +1189,8 @@ export async function createBrokerApp(
       activeMode: user.account.activeMode,
       ledgerUpdatedAt: user.account.ledgerUpdatedAt ?? Date.now(),
       pendingLiveTrades: user.account.live.activeTrades,
-      pendingDemoTrades: user.account.demo.activeTrades,
-      newlyClosedDemo,
+      pendingDemoTrades: [],
+      newlyClosedDemo: [],
       newlyClosedLive,
       allLiveClosedTrades: user.account.live.closedTrades,
     });
@@ -1281,12 +1288,16 @@ export async function createBrokerApp(
 
   async function hydratePlatformFromCloud(force = false): Promise<void> {
     const now = Date.now();
-    const publicFresh = !force && cloudHydratedOnce && now - lastCloudHydrationAt < 2_000;
+    const publicFresh =
+      !force &&
+      (cloudHydratedOnce
+        ? now - lastCloudHydrationAt < 600_000
+        : lastCloudHydrationAt > 0 && now - lastCloudHydrationAt < 120_000);
     const adminFresh =
       !force &&
       (cloudAdminHydratedOnce
-        ? now - lastCloudAdminHydrationAt < 15_000
-        : now - lastCloudAdminHydrationAt < 4_000);
+        ? now - lastCloudAdminHydrationAt < 600_000
+        : lastCloudAdminHydrationAt > 0 && now - lastCloudAdminHydrationAt < 600_000);
     if (publicFresh && adminFresh) {
       return;
     }
@@ -1494,7 +1505,6 @@ export async function createBrokerApp(
     await Promise.all([
       hydratePlatformFromCloud(),
       hydrateAuthenticatedUserFromHeaders(req),
-      hydrateDailyLeaderboardFromCloud(getUtcDayKey()),
     ]);
     const ctx = getActiveAccountContext(req);
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
@@ -1904,7 +1914,6 @@ export async function createBrokerApp(
     await Promise.all([
       hydratePlatformFromCloud(),
       hydrateAuthenticatedUserFromHeaders(req),
-      hydrateDailyLeaderboardFromCloud(getUtcDayKey()),
     ]);
     const ctx = getActiveAccountContext(req);
     if (!ctx.user && store.pendingDemoTrade) {
@@ -1938,11 +1947,11 @@ export async function createBrokerApp(
       undefined,
       ctx.user?.id
     );
-    if (settled.changed) {
+    if (settled.newlyClosedLive.length > 0) {
       await persistTradeMutationToCloudIfVerified(
         req,
         ctx.user,
-        settled.newlyClosedDemo,
+        [],
         settled.newlyClosedLive
       );
     }
@@ -2050,8 +2059,7 @@ export async function createBrokerApp(
     });
   });
 
-  app.get('/api/notifications', async (_req, res) => {
-    await hydratePlatformFromCloud();
+  app.get('/api/notifications', (_req, res) => {
     res.json({
       notifications: getPublicNotifications(),
       serverTime: Date.now(),
@@ -2059,7 +2067,6 @@ export async function createBrokerApp(
   });
 
   app.get('/api/market/tickers', async (req, res) => {
-    await hydratePlatformFromCloud();
     maybeLazyStepMarkets();
     const symbolParam = req.query.symbol;
     const intervalParam = req.query.interval as Timeframe | undefined;
@@ -2191,7 +2198,6 @@ export async function createBrokerApp(
   });
 
   app.get('/api/market/klines', async (req, res) => {
-    await hydratePlatformFromCloud();
     maybeLazyStepMarkets();
     const symbolParam = req.query.symbol;
     const intervalParam = req.query.interval as Timeframe | undefined;
@@ -2339,12 +2345,14 @@ export async function createBrokerApp(
       touchUserLedger(ctx.account);
     }
     ctx.persist();
-    await persistTradeMutationToCloudIfVerified(
-      req,
-      ctx.user,
-      settled.newlyClosedDemo,
-      settled.newlyClosedLive
-    );
+    if (ctx.account.activeMode === 'LIVE' || settled.newlyClosedLive.length > 0) {
+      await persistTradeMutationToCloudIfVerified(
+        req,
+        ctx.user,
+        [],
+        settled.newlyClosedLive
+      );
+    }
 
     const payout = calculatePayout(parsedAmount, payoutPercent);
     res.status(201).json({
@@ -2365,11 +2373,11 @@ export async function createBrokerApp(
       clientPrices,
       ctx.user?.id
     );
-    if (settled.changed) {
+    if (settled.newlyClosedLive.length > 0) {
       await persistTradeMutationToCloudIfVerified(
         req,
         ctx.user,
-        settled.newlyClosedDemo,
+        [],
         settled.newlyClosedLive
       );
     }

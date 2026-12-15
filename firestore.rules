@@ -2137,23 +2137,24 @@ service cloud.firestore {
       allow get: if isValidId(uid)
         && (resource == null
           || resource.data.isPublicLeaderboard == true
-          || (isVerifiedUser() && (request.auth.uid == uid || isAdmin())));
+          || (isSignedIn() && request.auth.uid == uid)
+          || isAdmin());
       allow list: if resource.data.isPublicLeaderboard == true;
 
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(uid)
         && request.auth.uid == uid
         && isValidQuotexUser(incoming(), uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(uid)
         && isValidQuotexUser(incoming(), uid)
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (request.auth.uid == uid || isAdmin())
+        && ((request.auth.uid == uid) || isAdmin())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName',
           'country',
@@ -2169,16 +2170,16 @@ service cloud.firestore {
       allow delete: if false;
 
       match /trades/{tradeId} {
-        allow get: if isVerifiedUser()
+        allow get: if isSignedIn()
           && isValidId(uid)
           && isValidRequestId(tradeId)
           && (request.auth.uid == uid || isAdmin())
           && (resource == null || resource.data.uid == uid);
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && isValidId(uid)
           && (request.auth.uid == uid || isAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(uid)
           && isValidRequestId(tradeId)
           && request.auth.uid == uid
@@ -2190,16 +2191,16 @@ service cloud.firestore {
       }
 
       match /dailyBalances/{dateKey} {
-        allow get: if isVerifiedUser()
+        allow get: if isSignedIn()
           && isValidId(uid)
           && isValidDateKey(dateKey)
           && (request.auth.uid == uid || isAdmin())
           && (resource == null || resource.data.dateKey == dateKey);
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && isValidId(uid)
           && (request.auth.uid == uid || isAdmin());
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(uid)
           && isValidDateKey(dateKey)
           && request.auth.uid == uid
@@ -2208,7 +2209,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && existsAfter(/databases/$(database)/documents/users/$(uid));
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(uid)
           && isValidDateKey(dateKey)
           && request.auth.uid == uid

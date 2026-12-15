@@ -24,6 +24,7 @@ import {
 import {
   auth,
   db,
+  ensureFirebaseAnonymousAuth,
   googleProvider,
   handleFirestoreError,
   isFirestoreQuotaPaused,
@@ -167,7 +168,7 @@ export function subscribeFirebaseAdminAuth(
   cb: (state: { user: User | null; isAdmin: boolean }) => void
 ): () => void {
   return onAuthStateChanged(auth, (user) => {
-    if (!user) {
+    if (!user || user.isAnonymous || !user.emailVerified) {
       cb({ user: null, isAdmin: false });
       return;
     }
@@ -190,6 +191,7 @@ export async function signInAdminWithGoogle(): Promise<User> {
   if (!allowed) {
     const signedEmail = cred.user.email ?? 'this Google account';
     await signOut(auth).catch(() => undefined);
+    void ensureFirebaseAnonymousAuth();
     throw new Error(
       `${signedEmail} is not authorized as the owner admin (${BOOTSTRAPPED_ADMIN_EMAIL}). Please sign in with the owner Gmail account.`
     );
@@ -199,6 +201,7 @@ export async function signInAdminWithGoogle(): Promise<User> {
 
 export async function signOutAdminFirebase(): Promise<void> {
   await signOut(auth);
+  void ensureFirebaseAnonymousAuth();
 }
 
 export async function loadPaymentMethodsFromCloud(): Promise<
