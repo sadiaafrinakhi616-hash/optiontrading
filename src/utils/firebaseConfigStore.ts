@@ -14,6 +14,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -1385,7 +1386,8 @@ const syncedClosedTradeCache = new Map<string, Set<string>>();
 async function hasParentUserAccountDoc(uid: string): Promise<boolean> {
   try {
     const snap = await getDoc(doc(db, 'userAccounts', uid));
-    return snap.exists() && snap.data()?.isUserAccount === true;
+    const data = snap.data();
+    return snap.exists() && data?.isUserAccount === true && data?.uid === uid;
   } catch {
     return false;
   }
@@ -1502,7 +1504,10 @@ export async function syncUserDepositsBatchToCloud(
 
   const isAdminActor = isOwnerAdminEmail(currentUser.email);
   const batch = writeBatch(db);
-  let syncedCount = 0;
+  let updateCount = 0;
+  let createCount = 0;
+  const seenCreateIds = new Set<string>();
+  const pendingCreates: NonNullable<ReturnType<typeof sanitizeUserDepositForCloud>>[] = [];
 
   for (const dep of deposits.slice(0, 200)) {
     const payload = sanitizeUserDepositForCloud(dep, uid, currentUser.uid);
@@ -1511,12 +1516,9 @@ export async function syncUserDepositsBatchToCloud(
     const ref = doc(db, colPath, payload.id);
     if (!prev) {
       if (payload.status !== 'PENDING' && !isAdminActor) continue;
-      batch.set(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      syncedCount += 1;
+      if (seenCreateIds.has(payload.id)) continue;
+      seenCreateIds.add(payload.id);
+      pendingCreates.push(payload);
     } else if (
       prev.status === 'PENDING' &&
       payload.status === 'PENDING' &&
@@ -1528,7 +1530,7 @@ export async function syncUserDepositsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
-      syncedCount += 1;
+      updateCount += 1;
     } else if (isAdminActor && prev.status !== payload.status) {
       batch.update(ref, {
         status: payload.status,
@@ -1537,18 +1539,38 @@ export async function syncUserDepositsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
-      syncedCount += 1;
+      updateCount += 1;
     }
   }
 
-  if (syncedCount > 0) {
+  for (const payload of pendingCreates.slice(0, 40)) {
+    const docPath = `${colPath}/${payload.id}`;
+    const ref = doc(db, colPath, payload.id);
+    try {
+      const created = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) return false;
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      });
+      if (created) createCount += 1;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, docPath);
+    }
+  }
+
+  if (updateCount > 0) {
     try {
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, colPath);
     }
   }
-  return { syncedCount };
+  return { syncedCount: createCount + updateCount };
 }
 
 export async function syncUserWithdrawalsBatchToCloud(
@@ -1576,7 +1598,10 @@ export async function syncUserWithdrawalsBatchToCloud(
 
   const isAdminActor = isOwnerAdminEmail(currentUser.email);
   const batch = writeBatch(db);
-  let syncedCount = 0;
+  let updateCount = 0;
+  let createCount = 0;
+  const seenCreateIds = new Set<string>();
+  const pendingCreates: NonNullable<ReturnType<typeof sanitizeUserWithdrawalForCloud>>[] = [];
 
   for (const wd of withdrawals.slice(0, 200)) {
     const payload = sanitizeUserWithdrawalForCloud(wd, uid, currentUser.uid);
@@ -1585,12 +1610,9 @@ export async function syncUserWithdrawalsBatchToCloud(
     const ref = doc(db, colPath, payload.id);
     if (!prev) {
       if (payload.status !== 'PENDING' && !isAdminActor) continue;
-      batch.set(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      syncedCount += 1;
+      if (seenCreateIds.has(payload.id)) continue;
+      seenCreateIds.add(payload.id);
+      pendingCreates.push(payload);
     } else if (isAdminActor && prev.status !== payload.status) {
       batch.update(ref, {
         status: payload.status,
@@ -1599,18 +1621,38 @@ export async function syncUserWithdrawalsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
-      syncedCount += 1;
+      updateCount += 1;
     }
   }
 
-  if (syncedCount > 0) {
+  for (const payload of pendingCreates.slice(0, 40)) {
+    const docPath = `${colPath}/${payload.id}`;
+    const ref = doc(db, colPath, payload.id);
+    try {
+      const created = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) return false;
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      });
+      if (created) createCount += 1;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, docPath);
+    }
+  }
+
+  if (updateCount > 0) {
     try {
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, colPath);
     }
   }
-  return { syncedCount };
+  return { syncedCount: createCount + updateCount };
 }
 
 export async function syncUserTransactionsBatchToCloud(
@@ -1643,18 +1685,18 @@ export async function syncUserTransactionsBatchToCloud(
 
   const isAdminActor = isOwnerAdminEmail(currentUser.email);
   const batch = writeBatch(db);
-  let syncedCount = 0;
+  let updateCount = 0;
+  let createCount = 0;
+  const seenCreateIds = new Set<string>();
+  const pendingCreates: NonNullable<ReturnType<typeof sanitizeUserTransactionForCloud>>[] = [];
 
   for (const payload of financialPayloads) {
     const prev = existing.get(payload.id);
     const ref = doc(db, colPath, payload.id);
     if (!prev) {
-      batch.set(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      syncedCount += 1;
+      if (seenCreateIds.has(payload.id)) continue;
+      seenCreateIds.add(payload.id);
+      pendingCreates.push(payload);
     } else if (
       (prev.status === 'PENDING' || isAdminActor) &&
       (prev.status !== payload.status || prev.note !== payload.note)
@@ -1668,18 +1710,38 @@ export async function syncUserTransactionsBatchToCloud(
         updatedByUid: currentUser.uid,
         updatedAt: serverTimestamp(),
       });
-      syncedCount += 1;
+      updateCount += 1;
     }
   }
 
-  if (syncedCount > 0) {
+  for (const payload of pendingCreates.slice(0, 40)) {
+    const docPath = `${colPath}/${payload.id}`;
+    const ref = doc(db, colPath, payload.id);
+    try {
+      const created = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) return false;
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      });
+      if (created) createCount += 1;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, docPath);
+    }
+  }
+
+  if (updateCount > 0) {
     try {
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, colPath);
     }
   }
-  return { syncedCount };
+  return { syncedCount: createCount + updateCount };
 }
 
 export async function syncUserClosedTradesBatchToCloud(
@@ -1710,31 +1772,46 @@ export async function syncUserClosedTradesBatchToCloud(
     handleFirestoreError(error, OperationType.LIST, colPath);
   }
 
-  const batch = writeBatch(db);
-  let syncedCount = 0;
-  const newlyQueued: string[] = [];
-
+  const seenTradeIds = new Set<string>();
+  const payloadsToCreate: NonNullable<ReturnType<typeof sanitizeUserClosedTradeForCloud>>[] = [];
   for (const tr of unseen) {
     if (known.has(tr.id)) continue;
     const payload = sanitizeUserClosedTradeForCloud(tr, accountType, uid, currentUser.uid);
-    if (!payload) continue;
-    const ref = doc(db, colPath, payload.id);
-    batch.set(ref, {
-      ...payload,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    newlyQueued.push(payload.id);
-    syncedCount += 1;
+    if (!payload || seenTradeIds.has(payload.id)) continue;
+    seenTradeIds.add(payload.id);
+    payloadsToCreate.push(payload);
   }
 
-  if (syncedCount > 0) {
-    try {
-      await batch.commit();
-      for (const id of newlyQueued) known.add(id);
-      syncedClosedTradeCache.set(uid, known);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, colPath);
+  let syncedCount = 0;
+  for (let i = 0; i < payloadsToCreate.length; i += 10) {
+    const chunk = payloadsToCreate.slice(i, i + 10);
+    const results = await Promise.all(
+      chunk.map(async (payload) => {
+        const docPath = `${colPath}/${payload.id}`;
+        const ref = doc(db, colPath, payload.id);
+        try {
+          const created = await runTransaction(db, async (tx) => {
+            const snap = await tx.get(ref);
+            if (snap.exists()) {
+              return false;
+            }
+            tx.set(ref, {
+              ...payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            return true;
+          });
+          known.add(payload.id);
+          syncedClosedTradeCache.set(uid, known);
+          return created ? 1 : 0;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, docPath);
+        }
+      })
+    );
+    for (const r of results) {
+      syncedCount += r;
     }
   }
   return { syncedCount };
