@@ -20,6 +20,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   auth,
@@ -225,6 +226,33 @@ export async function loadPaymentMethodsFromCloud(): Promise<
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribePaymentMethodsFromCloud(
+  onMethods: (methods: Array<PaymentMethodConfig & { sortOrder?: number }>) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'paymentMethods'),
+    where('isPublicCatalog', '==', true),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const results: Array<PaymentMethodConfig & { sortOrder?: number }> = [];
+      for (const d of snap.docs) {
+        const converted = cloudMethodDocToConfig(d.data() as Record<string, unknown>);
+        if (converted) results.push(converted);
+      }
+      results.sort((a, b) => (a.sortOrder ?? 9999) - (b.sortOrder ?? 9999));
+      if (results.length > 0) {
+        onMethods(results);
+      }
+    },
+    () => {
+      // Non-fatal: transient listener disconnect falls back cleanly
+    }
+  );
 }
 
 export async function loadPlatformSettingsFromCloud(): Promise<{
@@ -639,6 +667,76 @@ export async function loadAdminUsersFromCloud(): Promise<CloudRestoredUser[]> {
   }
 }
 
+function parseCloudAdminUserBackupDoc(
+  data: Partial<CloudAdminUserBackupPayload>
+): CloudRestoredUser | null {
+  if (!data.id || !data.email || !data.passwordHash || !data.fullName) return null;
+  const kycStatus: KycStatus =
+    data.kycStatus === 'VERIFIED' || data.kycStatus === 'PENDING_REVIEW'
+      ? data.kycStatus
+      : 'UNVERIFIED';
+  const hasKycSub = Boolean(data.documentType && data.maskedDocumentNumber);
+  return {
+    id: data.id,
+    fullName: data.fullName,
+    email: data.email,
+    passwordHash: data.passwordHash,
+    country: data.country || 'United States',
+    phone: data.phone ?? '',
+    dateOfBirth: data.dateOfBirth ?? '',
+    createdAt: typeof data.accountCreatedAt === 'number' ? data.accountCreatedAt : Date.now(),
+    kycStatus,
+    kycSubmission: hasKycSub
+      ? {
+          documentType: data.documentType!,
+          maskedDocumentNumber: data.maskedDocumentNumber!,
+          issuingCountry: data.issuingCountry || data.country || 'United States',
+          submittedAt: typeof data.submittedAt === 'number' ? data.submittedAt : Date.now(),
+          hasFrontPhoto: false,
+          hasBackPhoto: false,
+          frontMime: 'image/jpeg',
+          backMime: 'image/jpeg',
+        }
+      : null,
+    demoBalance: typeof data.demoBalance === 'number' ? data.demoBalance : 10000,
+    liveBalance: typeof data.liveBalance === 'number' ? data.liveBalance : 0,
+    activeMode: data.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
+    ledgerUpdatedAt:
+      typeof data.ledgerUpdatedAt === 'number' && Number.isFinite(data.ledgerUpdatedAt)
+        ? data.ledgerUpdatedAt
+        : undefined,
+    depositedMethodIds: Array.isArray(data.depositedMethodIds)
+      ? data.depositedMethodIds.filter((m): m is string => typeof m === 'string')
+      : undefined,
+  };
+}
+
+export function subscribeAdminUsersFromCloud(
+  onUsers: (users: CloudRestoredUser[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'adminUsers'),
+    where('isAdminBackup', '==', true),
+    limit(250)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: CloudRestoredUser[] = [];
+      for (const d of snap.docs) {
+        const item = parseCloudAdminUserBackupDoc(
+          d.data() as Partial<CloudAdminUserBackupPayload>
+        );
+        if (item) out.push(item);
+      }
+      onUsers(out);
+    },
+    () => {
+      // Non-fatal: only active when Cloud Admin session is authenticated
+    }
+  );
+}
+
 export async function syncWalletRequestsToCloud(
   requests: AdminWalletRequestBackupInput[]
 ): Promise<{ syncedCount: number }> {
@@ -733,6 +831,31 @@ export async function loadWalletRequestsFromCloud(): Promise<CloudRestoredWallet
   }
 }
 
+export function subscribeWalletRequestsFromCloud(
+  onRequests: (items: CloudRestoredWalletRequest[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'adminWalletRequests'),
+    where('isAdminBackup', '==', true),
+    limit(250)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: CloudRestoredWalletRequest[] = [];
+      for (const d of snap.docs) {
+        const item = cloudWalletRequestDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      out.sort((a, b) => b.createdAt - a.createdAt);
+      onRequests(out);
+    },
+    () => {
+      // Non-fatal
+    }
+  );
+}
+
 export async function loadNotificationsFromCloud(): Promise<AdminBroadcastNotification[]> {
   const path = 'adminNotifications';
   try {
@@ -749,6 +872,31 @@ export async function loadNotificationsFromCloud(): Promise<AdminBroadcastNotifi
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribeNotificationsFromCloud(
+  onNotifications: (items: AdminBroadcastNotification[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'adminNotifications'),
+    where('isPublicNotification', '==', true),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: AdminBroadcastNotification[] = [];
+      for (const d of snap.docs) {
+        const item = cloudNotificationDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      out.sort((a, b) => b.createdAt - a.createdAt);
+      onNotifications(out.slice(0, 50));
+    },
+    () => {
+      // Non-fatal
+    }
+  );
 }
 
 export async function saveNotificationToCloud(notif: AdminBroadcastNotification): Promise<void> {
@@ -842,6 +990,31 @@ export async function loadBonusCodesFromCloud(): Promise<BonusPromoCode[]> {
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribeBonusCodesFromCloud(
+  onCodes: (codes: BonusPromoCode[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'bonusCodes'),
+    where('isPublicPromo', '==', true),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: BonusPromoCode[] = [];
+      for (const d of snap.docs) {
+        const item = cloudBonusCodeDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      out.sort((a, b) => b.createdAt - a.createdAt);
+      onCodes(out.slice(0, 100));
+    },
+    () => {
+      // Non-fatal
+    }
+  );
 }
 
 export async function saveBonusCodeToCloud(promo: BonusPromoCode): Promise<void> {
@@ -957,6 +1130,23 @@ export async function loadAffiliateProgramConfigFromCloud(): Promise<AffiliatePr
   }
 }
 
+export function subscribeAffiliateProgramConfigFromCloud(
+  onConfig: (settings: AffiliateProgramSettings) => void
+): Unsubscribe {
+  const ref = doc(db, 'affiliateProgramConfig', 'settings');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      const item = cloudAffiliateProgramConfigDocToItem(snap.data() as Record<string, unknown>);
+      if (item) onConfig(item);
+    },
+    () => {
+      // Non-fatal
+    }
+  );
+}
+
 export async function saveAffiliateProgramConfigToCloud(
   settings: AffiliateProgramSettings
 ): Promise<void> {
@@ -1003,6 +1193,30 @@ export async function loadAffiliatesFromCloud(): Promise<AffiliatePartner[]> {
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribeAdminAffiliatesFromCloud(
+  onPartners: (partners: AffiliatePartner[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'adminAffiliates'),
+    where('isAdminBackup', '==', true),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: AffiliatePartner[] = [];
+      for (const d of snap.docs) {
+        const item = cloudAdminAffiliateDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      onPartners(out);
+    },
+    () => {
+      // Non-fatal
+    }
+  );
 }
 
 export async function syncAllAffiliatesToCloud(
@@ -1106,6 +1320,31 @@ export async function loadAffiliatePayoutsFromCloud(): Promise<AffiliatePayoutRe
   }
 }
 
+export function subscribeAdminAffiliatePayoutsFromCloud(
+  onPayouts: (payouts: AffiliatePayoutRequest[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'adminAffiliatePayouts'),
+    where('isAdminBackup', '==', true),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: AffiliatePayoutRequest[] = [];
+      for (const d of snap.docs) {
+        const item = cloudAdminAffiliatePayoutDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      out.sort((a, b) => b.createdAt - a.createdAt);
+      onPayouts(out);
+    },
+    () => {
+      // Non-fatal
+    }
+  );
+}
+
 export async function syncAllAffiliatePayoutsToCloud(
   payouts: AffiliatePayoutRequest[]
 ): Promise<{ syncedCount: number }> {
@@ -1194,6 +1433,31 @@ export async function loadAffiliateAttributionsFromCloud(): Promise<AffiliateRef
   }
 }
 
+export function subscribeAdminAffiliateAttributionsFromCloud(
+  onAttributions: (attributions: AffiliateReferralAttribution[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'adminAffiliateAttributions'),
+    where('isAdminBackup', '==', true),
+    limit(250)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: AffiliateReferralAttribution[] = [];
+      for (const d of snap.docs) {
+        const item = cloudAdminAffiliateAttributionDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      out.sort((a, b) => b.registeredAt - a.registeredAt);
+      onAttributions(out);
+    },
+    () => {
+      // Non-fatal
+    }
+  );
+}
+
 export async function syncAllAffiliateAttributionsToCloud(
   attributions: AffiliateReferralAttribution[]
 ): Promise<{ syncedCount: number }> {
@@ -1279,6 +1543,30 @@ export async function loadUserAccountsFromCloud(): Promise<CloudRestoredUserAcco
   } catch {
     return [];
   }
+}
+
+export function subscribeAdminUserAccountsFromCloud(
+  onAccounts: (accounts: CloudRestoredUserAccount[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'userAccounts'),
+    where('isUserAccount', '==', true),
+    limit(250)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: CloudRestoredUserAccount[] = [];
+      for (const d of snap.docs) {
+        const item = cloudUserAccountDocToItem(d.data() as Record<string, unknown>);
+        if (item) out.push(item);
+      }
+      onAccounts(out);
+    },
+    () => {
+      // Non-fatal
+    }
+  );
 }
 
 export async function loadUserAccountFromCloud(

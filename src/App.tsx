@@ -18,7 +18,7 @@ import { TradeExecutionPanel } from './components/TradeExecutionPanel';
 import { TradesHistoryPanel } from './components/TradesHistoryPanel';
 import { DepositModal } from './components/DepositModal';
 import { WithdrawalModal } from './components/WithdrawalModal';
-import { AdminDashboard } from './components/AdminDashboard';
+import { ADMIN_PERSISTED_SNAPSHOT_KEY, AdminDashboard } from './components/AdminDashboard';
 import { AffiliatePortal } from './components/AffiliatePortal';
 import { TransactionsView } from './components/TransactionsView';
 import { LeaderboardView } from './components/LeaderboardView';
@@ -73,6 +73,7 @@ import {
   getUtcDateKey,
   quotexTradeDocToClosedTrade,
   quotexUsersToLeaderboardEntries,
+  reconcileDailyBalancesFromClosedTrades,
   roundUsd,
   type DailyBalanceDoc,
   type QuotexTradeDoc,
@@ -135,6 +136,7 @@ import {
   type TradeDirection,
   type WalletTransaction,
 } from './shared/trading';
+import { resolveLedgerSettlementPrice, roundToDecimals } from './shared/otcEngine';
 import {
   canonicalizeEmail,
   isOwnerAdminEmail,
@@ -430,8 +432,11 @@ export default function App() {
   const quotexTradesRef = useRef<QuotexTradeDoc[]>([]);
   quotexTradesRef.current = quotexTrades;
   const [dailyBalances, setDailyBalances] = useState<DailyBalanceDoc[]>([]);
+  const dailyBalancesRef = useRef<DailyBalanceDoc[]>([]);
+  dailyBalancesRef.current = dailyBalances;
   const [quotexLeaderboardUsers, setQuotexLeaderboardUsers] = useState<QuotexUserDoc[]>([]);
   const [dailyLeaderboardEntries, setDailyLeaderboardEntries] = useState<CloudRestoredLeaderboardDailyEntry[]>([]);
+  const [utcDayKey, setUtcDayKey] = useState<string>(() => getUtcDayKey(Date.now()));
   const quotexHydratedUidRef = useRef<string | null>(null);
   const quotexServerMissingUidRef = useRef<string | null>(null);
   const quotexInitAttemptedUidRef = useRef<string | null>(null);
@@ -495,6 +500,8 @@ export default function App() {
   );
   const [payouts, setPayouts] = useState<AssetPayoutMap>({ ...DEFAULT_ASSET_PAYOUTS });
   const [otcControls, setOtcControls] = useState<OtcControlMap>({ ...DEFAULT_OTC_CONTROLS });
+  const otcControlsRef = useRef<OtcControlMap>(otcControls);
+  otcControlsRef.current = otcControls;
   const settingsUpdatedAtRef = useRef<number>(0);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
     DEFAULT_PAYMENT_METHODS
@@ -1428,11 +1435,24 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  // Keep UTC day key synchronized across server clock skew and UTC midnight rollover
+  useEffect(() => {
+    const adjustedNow = Date.now() + clockOffsetMs;
+    const currentKey = getUtcDayKey(adjustedNow);
+    setUtcDayKey((prev) => (prev === currentKey ? prev : currentKey));
+    const nextResetAtMs = getLeaderboardWindowBounds(adjustedNow).nextResetAtMs;
+    const delayMs = Math.max(1_000, Math.min(86_460_000, nextResetAtMs - adjustedNow + 500));
+    const timer = window.setTimeout(() => {
+      setUtcDayKey(getUtcDayKey(Date.now() + clockOffsetMsRef.current));
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [clockOffsetMs, utcDayKey]);
+
   // Real-time public Quotex & daily UTC leaderboard listeners (`leaderboardDaily` + `users` fallback)
   useEffect(() => {
     const unsubDailyBoard = subscribeDailyLeaderboardRealtime((entries) => {
       setDailyLeaderboardEntries(entries);
-    });
+    }, utcDayKey);
     const unsubUsersBoard = subscribeQuotexLeaderboardRealtime((users) => {
       setQuotexLeaderboardUsers(users);
     });
@@ -1440,7 +1460,7 @@ export default function App() {
       unsubDailyBoard();
       unsubUsersBoard();
     };
-  }, []);
+  }, [utcDayKey]);
 
   // Per-user real-time Quotex Firestore listeners (Balance, Trades History, UTC Daily Balances)
   useEffect(() => {
@@ -1519,11 +1539,25 @@ export default function App() {
 
     const unsubDaily = subscribeDailyBalancesRealtime(uid, (rows) => {
       if (rows.length > 0) {
+        const todayUtcKey = getUtcDateKey(Date.now() + clockOffsetMsRef.current);
         setDailyBalances((prev) => {
           const byDate = new Map(prev.map((d) => [d.dateKey, d]));
           for (const r of rows) {
             const existing = byDate.get(r.dateKey);
-            if (!existing || r.tradesCount >= existing.tradesCount) {
+            if (
+              existing &&
+              r.dateKey === todayUtcKey &&
+              pendingCloudSettlementIdsRef.current.size > 0 &&
+              (existing.updatedAtMs ?? 0) > (r.updatedAtMs ?? 0)
+            ) {
+              continue;
+            }
+            if (
+              !existing ||
+              r.tradesCount > existing.tradesCount ||
+              (r.tradesCount === existing.tradesCount &&
+                (r.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0))
+            ) {
               byDate.set(r.dateKey, r);
             }
           }
@@ -1778,7 +1812,7 @@ export default function App() {
             uid: fbUser.uid,
             email: user.email,
             fullName: user.fullName,
-            demoBalance: DEMO_REFILL_TARGET,
+            demoBalance: accountRef.current.demoBalance,
             liveBalance: account.liveBalance,
             activeMode: account.accountMode,
             ledgerUpdatedAt: currentLedgerAt,
@@ -2153,11 +2187,33 @@ export default function App() {
           : null;
 
         const todayKey = getUtcDateKey(now);
-        const existingTodayRow = dailyBalances.find((d) => d.dateKey === todayKey) ?? null;
+        const existingTodayRow = dailyBalancesRef.current.find((d) => d.dateKey === todayKey) ?? null;
         let rollingDaily: Pick<
           DailyBalanceDoc,
           'dateKey' | 'openingBalance' | 'closingBalance' | 'netPnl' | 'tradesCount'
         > | null = existingTodayRow;
+
+        // Compute authoritative exitPrice ONCE per trade (respecting OTC control & asset decimals)
+        const resolvedExitPrices: Record<string, number> = {};
+        const resolvedSymbolPrices: Partial<Record<AssetSymbol, number>> = {};
+        for (const trade of expiredTrades) {
+          const rawMarketPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
+          const control = isOtcSymbol(trade.symbol) ? otcControlsRef.current[trade.symbol] : undefined;
+          const rawExit = control
+            ? resolveLedgerSettlementPrice({
+                accountMode: 'LIVE',
+                symbol: trade.symbol,
+                livePrice: rawMarketPrice,
+                expiringTrades: [trade],
+                allLiveActiveTrades: accountRef.current.activeTrades,
+                control,
+              })
+            : rawMarketPrice;
+          const decimals = ASSET_MAP[trade.symbol]?.decimals ?? 4;
+          const roundedExit = roundToDecimals(rawExit, decimals);
+          resolvedExitPrices[trade.id] = roundedExit;
+          resolvedSymbolPrices[trade.symbol] = roundedExit;
+        }
 
         for (let idx = 0; idx < expiredTrades.length; idx += 1) {
           const trade = expiredTrades[idx];
@@ -2165,7 +2221,7 @@ export default function App() {
           const otherUnsettledDeductedInBatch = expiredTrades
             .slice(idx + 1)
             .reduce((s, item) => (isStakeDeducted(item) ? s + item.amount : s), 0);
-          const exitPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
+          const exitPrice = resolvedExitPrices[trade.id] ?? currentPrices[trade.symbol] ?? trade.entryPrice;
           const computed = computeAtomicQuotexSettlement({
             uid: activeUid,
             tradeId: trade.id,
@@ -2323,7 +2379,7 @@ export default function App() {
             const otherUnsettledDeductedInBatch = expiredTrades
               .slice(idx + 1)
               .reduce((s, item) => (isStakeDeducted(item) ? s + item.amount : s), 0);
-            const exitPrice = currentPrices[trade.symbol] ?? trade.entryPrice;
+            const exitPrice = resolvedExitPrices[trade.id] ?? currentPrices[trade.symbol] ?? trade.entryPrice;
             const settled = await settleTradeAtomicallyInFirestore({
               uid: activeFb.uid,
               tradeId: trade.id,
@@ -2384,7 +2440,10 @@ export default function App() {
           setDailyBalances((prev) => {
             const byDate = new Map(prev.map((d) => [d.dateKey, d]));
             for (const s of settledOutputs) {
-              byDate.set(s.nextDailyBalance.dateKey, s.nextDailyBalance);
+              byDate.set(s.nextDailyBalance.dateKey, {
+                ...s.nextDailyBalance,
+                updatedAtMs: confirmedAtMs,
+              });
             }
             return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
           });
@@ -2418,7 +2477,16 @@ export default function App() {
           const res = await apiFetch('/api/trades/settle', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prices: currentPrices }),
+            body: JSON.stringify({
+              prices: { ...currentPrices, ...resolvedSymbolPrices },
+              settledTrades: optimisticOutputs.map((s) => ({
+                id: s.nextTrade.id,
+                symbol: s.nextTrade.symbol,
+                entryPrice: s.nextTrade.entryPrice,
+                closePrice: s.nextTrade.exitPrice,
+                settledAt: s.nextTrade.settledAt ?? now,
+              })),
+            }),
           });
           const parsed = await parseApiResponse<AccountState>(res, 'Failed to settle trades.');
           if (parsed.ok && parsed.data) {
@@ -2458,7 +2526,6 @@ export default function App() {
     account.activeTrades,
     apiFetch,
     applyAccountState,
-    dailyBalances,
     mergeLiveClosedTradesList,
     settleExpiredTradesLocally,
   ]);
@@ -2947,6 +3014,11 @@ export default function App() {
     await signOut(auth).catch(() => undefined);
     void ensureFirebaseAnonymousAuth();
     authTokenRef.current = null;
+    try {
+      window.localStorage.removeItem(ADMIN_PERSISTED_SNAPSHOT_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     setUser(null);
     setDemoAccessGranted(false);
     setActiveTab('trade');
@@ -3715,35 +3787,34 @@ export default function App() {
       account.accountMode === 'LIVE' ? account.closedTrades : []
     );
     if (liveTrades.length === 0) return [];
-    const byDate = new Map<string, { trades: ClosedTrade[] }>();
-    for (const t of liveTrades) {
-      const key = getUtcDateKey(t.settledAt);
-      const bucket = byDate.get(key);
-      if (bucket) bucket.trades.push(t);
-      else byDate.set(key, { trades: [t] });
-    }
-    const rows: DailyBalanceDoc[] = [];
-    for (const [dateKey, bucket] of byDate.entries()) {
-      let netPnl = 0;
-      for (const t of bucket.trades) {
-        netPnl += t.profitLoss;
-      }
-      const roundedPnl = roundUsd(netPnl);
-      const closingBalance =
-        dateKey === getUtcDateKey(Date.now() + clockOffsetMs)
-          ? roundUsd(account.liveBalance)
-          : roundUsd(Math.max(0, account.liveBalance));
-      const openingBalance = roundUsd(Math.max(0, closingBalance - roundedPnl));
-      rows.push({
-        dateKey,
-        openingBalance,
-        closingBalance,
-        netPnl: roundedPnl,
-        tradesCount: bucket.trades.length,
-      });
-    }
-    return rows.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
-  }, [account.accountMode, account.closedTrades, account.liveBalance, clockOffsetMs, dailyBalances, mergeLiveClosedTradesList]);
+    const activeUid = firebaseActiveUser?.uid ?? quotexUser?.uid;
+    const hasHydratedQuotex =
+      Boolean(quotexUser && activeUid && quotexHydratedUidRef.current === activeUid);
+    const settledLiveBalance = hasHydratedQuotex
+      ? quotexUser!.balance
+      : roundUsd(
+          Math.max(
+            0,
+            account.liveBalance +
+              (account.accountMode === 'LIVE'
+                ? account.activeTrades.reduce(
+                    (sum, t) => sum + (t.stakeDeducted === true ? t.amount : 0),
+                    0
+                  )
+                : 0)
+          )
+        );
+    return reconcileDailyBalancesFromClosedTrades(liveTrades, settledLiveBalance);
+  }, [
+    account.accountMode,
+    account.activeTrades,
+    account.closedTrades,
+    account.liveBalance,
+    dailyBalances,
+    firebaseActiveUser?.uid,
+    mergeLiveClosedTradesList,
+    quotexUser,
+  ]);
 
   if (isAdminRoute && !authChecked) {
     return (

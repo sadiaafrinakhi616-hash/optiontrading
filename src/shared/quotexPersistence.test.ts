@@ -7,6 +7,7 @@ import {
   getUtcDateKey,
   quotexTradeDocToClosedTrade,
   quotexUsersToLeaderboardEntries,
+  reconcileDailyBalancesFromClosedTrades,
 } from './quotexPersistence.ts';
 
 describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
@@ -469,6 +470,108 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
       ]),
       11755.46
     );
+  });
+
+  it('adds otherOpenDeductedStakes to initialOpeningBalance even when stakeAlreadyDeducted is false', () => {
+    const t0 = Date.UTC(2026, 3, 18, 12, 0, 0);
+    const settled = computeAtomicQuotexSettlement({
+      uid: 'u_open_stakes',
+      tradeId: 'tr_unded_1',
+      displayName: 'Trader',
+      country: 'BD',
+      pair: 'EUR/USD (OTC)',
+      direction: 'BUY',
+      amount: 100,
+      payoutPercent: 90,
+      entryPrice: 1.091,
+      exitPrice: 1.095,
+      settledAtMs: t0,
+      seedInitialBalance: 1000,
+      stakeAlreadyDeducted: false,
+      otherOpenDeductedStakes: 200,
+      existingUser: null,
+      existingDailyBalance: null,
+    });
+    assert.equal(settled.newBalance, 1090);
+    assert.equal(settled.nextDailyBalance.openingBalance, 1200);
+    assert.equal(settled.nextDailyBalance.closingBalance, 1090);
+  });
+
+  it('reconciles multi-day daily balance history accurately from closed WIN/LOSS/DRAW trades', () => {
+    const day1 = Date.UTC(2026, 3, 16, 15, 0, 0);
+    const day2 = Date.UTC(2026, 3, 17, 15, 0, 0);
+    const rows = reconcileDailyBalancesFromClosedTrades(
+      [
+        {
+          id: 't1',
+          symbol: 'EURUSD_OTC',
+          pair: 'EUR/USD (OTC)',
+          direction: 'UP',
+          amount: 100,
+          payoutPercent: 90,
+          entryPrice: 1.09,
+          closePrice: 1.092,
+          openedAt: day1 - 30_000,
+          expiresAt: day1,
+          settledAt: day1,
+          durationSeconds: 30,
+          outcome: 'WON',
+          profitLoss: 90,
+          totalReturn: 190,
+        },
+        {
+          id: 't2',
+          symbol: 'EURUSD_OTC',
+          pair: 'EUR/USD (OTC)',
+          direction: 'DOWN',
+          amount: 50,
+          payoutPercent: 90,
+          entryPrice: 1.09,
+          closePrice: 1.09,
+          openedAt: day2 - 60_000,
+          expiresAt: day2 - 30_000,
+          settledAt: day2 - 30_000,
+          durationSeconds: 30,
+          outcome: 'TIE',
+          profitLoss: 0,
+          totalReturn: 50,
+        },
+        {
+          id: 't3',
+          symbol: 'EURUSD_OTC',
+          pair: 'EUR/USD (OTC)',
+          direction: 'UP',
+          amount: 40,
+          payoutPercent: 90,
+          entryPrice: 1.092,
+          closePrice: 1.091,
+          openedAt: day2 - 30_000,
+          expiresAt: day2,
+          settledAt: day2,
+          durationSeconds: 30,
+          outcome: 'LOST',
+          profitLoss: -40,
+          totalReturn: 0,
+        },
+      ],
+      1050
+    );
+
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[0], {
+      dateKey: '2026-04-17',
+      openingBalance: 1090,
+      closingBalance: 1050,
+      netPnl: -40,
+      tradesCount: 2,
+    });
+    assert.deepEqual(rows[1], {
+      dateKey: '2026-04-16',
+      openingBalance: 1000,
+      closingBalance: 1090,
+      netPnl: 90,
+      tradesCount: 1,
+    });
   });
 });
 

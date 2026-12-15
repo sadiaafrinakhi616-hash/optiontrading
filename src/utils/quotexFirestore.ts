@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDocFromServer,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -813,6 +814,46 @@ export function subscribeQuotexLeaderboardRealtime(
     () => {
       // Non-fatal: `users` collection is private to owner/admin once tightened rules are active;
       // public leaderboard uses `subscribeDailyLeaderboardRealtime` (`leaderboardDaily`).
+    }
+  );
+}
+
+export async function loadAdminQuotexUsersFromCloud(): Promise<QuotexUserDoc[]> {
+  if (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified) {
+    return [];
+  }
+  try {
+    const snap = await getDocs(query(collection(db, 'users'), limit(250)));
+    const out: QuotexUserDoc[] = [];
+    for (const d of snap.docs) {
+      const parsed = parseQuotexUserDoc(d.id, d.data() as Record<string, unknown>);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeAdminQuotexUsersRealtime(
+  onUsers: (users: QuotexUserDoc[]) => void
+): Unsubscribe {
+  if (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified) {
+    return () => {};
+  }
+  const q = query(collection(db, 'users'), limit(250));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const out: QuotexUserDoc[] = [];
+      for (const d of snap.docs) {
+        const parsed = parseQuotexUserDoc(d.id, d.data() as Record<string, unknown>);
+        if (parsed) out.push(parsed);
+      }
+      onUsers(out);
+    },
+    () => {
+      // Non-fatal: only active for authenticated Cloud Admin sessions
     }
   );
 }

@@ -130,8 +130,18 @@ import {
   savePlatformSettingsToCloud,
   signInAdminWithGoogle,
   signOutAdminFirebase,
+  subscribeAdminAffiliateAttributionsFromCloud,
+  subscribeAdminAffiliatePayoutsFromCloud,
+  subscribeAdminAffiliatesFromCloud,
+  subscribeAdminUserAccountsFromCloud,
+  subscribeAdminUsersFromCloud,
+  subscribeAffiliateProgramConfigFromCloud,
+  subscribeBonusCodesFromCloud,
   subscribeFirebaseAdminAuth,
+  subscribeNotificationsFromCloud,
+  subscribePaymentMethodsFromCloud,
   subscribePlatformSettingsFromCloud,
+  subscribeWalletRequestsFromCloud,
   syncAdminUsersToCloud,
   syncAdminWalletReviewToUserAccountCloud,
   syncAllAffiliateAttributionsToCloud,
@@ -142,6 +152,11 @@ import {
   syncAllPaymentMethodsToCloud,
   syncWalletRequestsToCloud,
 } from '../utils/firebaseConfigStore';
+import {
+  loadAdminQuotexUsersFromCloud,
+  subscribeAdminQuotexUsersRealtime,
+} from '../utils/quotexFirestore';
+import type { QuotexUserDoc } from '../shared/quotexPersistence';
 import { Logo } from './Logo';
 import { CurrencyPairBadge } from './CurrencyPairBadge';
 import { hasExternalApiBase, parseApiResponse, resolveApiUrl } from '../utils/apiClient';
@@ -241,7 +256,150 @@ function formatMethodLabel(network: string): string {
 }
 
 const ADMIN_TAB_UNLOCKED_KEY = 'ot_admin_tab_unlocked';
+export const ADMIN_PERSISTED_SNAPSHOT_KEY = 'ot_admin_persisted_snapshot_v1';
 const DEFAULT_IDLE_LOCK_MS = 10 * 60 * 1000;
+
+interface PersistedAdminSnapshot {
+  stats?: PlatformVolumeStats | null;
+  deposits?: CryptoDepositRequest[];
+  withdrawals?: CryptoWithdrawalRequest[];
+  traders?: AdminTraderSummary[];
+  notifications?: AdminBroadcastNotification[];
+  bonusCodes?: BonusPromoCode[];
+  paymentMethods?: PaymentMethodConfig[];
+  otcControls?: OtcControlMap;
+  payoutDraft?: Record<AssetSymbol, string>;
+  affiliateData?: AdminAffiliateOverviewData | null;
+  emailStatus?: EmailTransportStatus | null;
+  emailOutbox?: EmailOutboxEntry[];
+  otpSettings?: OtpSecuritySettings;
+  activeTab?: AdminTab;
+  updatedAt?: number;
+}
+
+function loadPersistedAdminSnapshot(): PersistedAdminSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(ADMIN_PERSISTED_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as PersistedAdminSnapshot) : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedAdminSnapshot(snapshot: PersistedAdminSnapshot): void {
+  try {
+    window.localStorage.setItem(ADMIN_PERSISTED_SNAPSHOT_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function clearPersistedAdminSnapshot(): void {
+  try {
+    window.localStorage.removeItem(ADMIN_PERSISTED_SNAPSHOT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function mergeTraderFromCloudEmail(
+  existing: AdminTraderSummary[],
+  updates: Array<{
+    id?: string;
+    email?: string;
+    fullName?: string;
+    country?: string;
+    phone?: string;
+    dateOfBirth?: string;
+    createdAt?: number;
+    kycStatus?: AdminTraderSummary['kycStatus'];
+    kycSubmission?: AdminTraderSummary['kycSubmission'];
+    demoBalance?: number;
+    liveBalance?: number;
+    activeMode?: 'DEMO' | 'LIVE';
+    liveTradesCount?: number;
+    totalTradesCount?: number;
+  }>
+): AdminTraderSummary[] {
+  if (updates.length === 0) return existing;
+  const byEmail = new Map<string, AdminTraderSummary>();
+  const orderedKeys: string[] = [];
+
+  for (const t of existing) {
+    const key = t.email.trim().toLowerCase();
+    byEmail.set(key, { ...t });
+    orderedKeys.push(key);
+  }
+
+  for (const u of updates) {
+    const email = typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+    const matchById = !email && u.id ? existing.find((t) => t.id === u.id) : undefined;
+    const key = email || (matchById ? matchById.email.trim().toLowerCase() : '');
+    if (!key) continue;
+
+    const prev = byEmail.get(key);
+    if (!prev) {
+      if (!u.id || !u.fullName) continue;
+      byEmail.set(key, {
+        id: u.id,
+        fullName: u.fullName,
+        email: key,
+        country: u.country || 'BD',
+        phone: u.phone ?? '',
+        dateOfBirth: u.dateOfBirth ?? '',
+        createdAt: u.createdAt ?? Date.now(),
+        activeMode: u.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
+        demoBalance: typeof u.demoBalance === 'number' ? u.demoBalance : 10000,
+        liveBalance: typeof u.liveBalance === 'number' ? u.liveBalance : 0,
+        totalTradesCount: u.totalTradesCount ?? 0,
+        liveTradesCount: u.liveTradesCount ?? 0,
+        kycStatus: u.kycStatus ?? 'UNVERIFIED',
+        kycSubmission: u.kycSubmission ?? null,
+      });
+      orderedKeys.unshift(key);
+      continue;
+    }
+
+    const nextLive =
+      typeof u.liveBalance === 'number' && Number.isFinite(u.liveBalance) && u.liveBalance >= 0
+        ? u.liveBalance > 0 || prev.liveTradesCount > 0 || (u.liveTradesCount ?? 0) > 0
+          ? u.liveBalance
+          : prev.liveBalance
+        : prev.liveBalance;
+    const nextDemo =
+      typeof u.demoBalance === 'number' && Number.isFinite(u.demoBalance) && u.demoBalance >= 0
+        ? u.demoBalance
+        : prev.demoBalance;
+    const nextLiveTrades = Math.max(prev.liveTradesCount, u.liveTradesCount ?? 0);
+    const nextTotalTrades = Math.max(prev.totalTradesCount, u.totalTradesCount ?? 0, nextLiveTrades);
+    const nextKycStatus =
+      u.kycStatus === 'VERIFIED' || prev.kycStatus === 'VERIFIED'
+        ? 'VERIFIED'
+        : u.kycStatus ?? prev.kycStatus;
+
+    byEmail.set(key, {
+      ...prev,
+      fullName: u.fullName || prev.fullName,
+      country: u.country || prev.country,
+      phone: u.phone || prev.phone,
+      dateOfBirth: u.dateOfBirth || prev.dateOfBirth,
+      activeMode: u.activeMode ?? prev.activeMode,
+      demoBalance: nextDemo,
+      liveBalance: nextLive,
+      liveTradesCount: nextLiveTrades,
+      totalTradesCount: nextTotalTrades,
+      kycStatus: nextKycStatus,
+      kycSubmission: prev.kycSubmission ?? u.kycSubmission ?? null,
+    });
+  }
+
+  return Array.from(new Set(orderedKeys))
+    .map((k) => byEmail.get(k))
+    .filter((t): t is AdminTraderSummary => Boolean(t))
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
 
 function markAdminTabUnlocked(unlocked: boolean): void {
   try {
@@ -341,18 +499,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
 
-  // Dashboard state
-  const [activeTab, setActiveTab] = useState<AdminTab>('deposits');
+  const initialSnapshotRef = useRef<PersistedAdminSnapshot | null | undefined>(undefined);
+  if (initialSnapshotRef.current === undefined) {
+    initialSnapshotRef.current = loadPersistedAdminSnapshot();
+  }
+  const initialSnap = initialSnapshotRef.current;
+
+  // Dashboard state (hydrated from persisted snapshot so lock/exit never wipes data)
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialSnap?.activeTab ?? 'deposits');
   const [statusFilter, setStatusFilter] = useState<'PENDING' | 'ALL'>('PENDING');
   const [loadingData, setLoadingData] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
-  const [stats, setStats] = useState<PlatformVolumeStats | null>(null);
-  const [deposits, setDeposits] = useState<CryptoDepositRequest[]>([]);
-  const [withdrawals, setWithdrawals] = useState<CryptoWithdrawalRequest[]>([]);
-  const [traders, setTraders] = useState<AdminTraderSummary[]>([]);
+  const [stats, setStats] = useState<PlatformVolumeStats | null>(initialSnap?.stats ?? null);
+  const [deposits, setDeposits] = useState<CryptoDepositRequest[]>(initialSnap?.deposits ?? []);
+  const [withdrawals, setWithdrawals] = useState<CryptoWithdrawalRequest[]>(
+    initialSnap?.withdrawals ?? []
+  );
+  const [traders, setTraders] = useState<AdminTraderSummary[]>(initialSnap?.traders ?? []);
   const [traderSearch, setTraderSearch] = useState('');
   const [inspectingTrader, setInspectingTrader] = useState<AdminTraderSummary | null>(null);
   const [kycPreviewUrls, setKycPreviewUrls] = useState<{
@@ -361,8 +527,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }>({});
 
   // Payment methods & scanner state
-  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>([]);
-  const [methodDrafts, setMethodDrafts] = useState<Record<string, MethodDraft>>({});
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodConfig[]>(
+    initialSnap?.paymentMethods ?? []
+  );
+  const [methodDrafts, setMethodDrafts] = useState<Record<string, MethodDraft>>(() => {
+    const out: Record<string, MethodDraft> = {};
+    for (const m of initialSnap?.paymentMethods ?? []) {
+      out[m.id] = {
+        label: m.label,
+        networkName: m.networkName,
+        address: m.address,
+        minAmount: String(m.minAmount),
+      };
+    }
+    return out;
+  });
   const [methodBusyId, setMethodBusyId] = useState<string | null>(null);
   const [methodCategoryFilter, setMethodCategoryFilter] = useState<'ALL' | 'POPULAR' | PaymentMethodCategory>('ALL');
   const [methodSearch, setMethodSearch] = useState('');
@@ -382,43 +561,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Market payout percentages state
   const [payoutDraft, setPayoutDraft] = useState<Record<AssetSymbol, string>>(
     () =>
-      Object.fromEntries(
+      initialSnap?.payoutDraft ??
+      (Object.fromEntries(
         ASSETS.map((a) => [a.symbol, String(DEFAULT_ASSET_PAYOUTS[a.symbol])])
-      ) as Record<AssetSymbol, string>
+      ) as Record<AssetSymbol, string>)
   );
   const [bulkPayout, setBulkPayout] = useState('88');
   const [savingPayouts, setSavingPayouts] = useState(false);
 
   // OTC market controls state
-  const [otcControls, setOtcControls] = useState<OtcControlMap>({ ...DEFAULT_OTC_CONTROLS });
+  const [otcControls, setOtcControls] = useState<OtcControlMap>(
+    initialSnap?.otcControls ?? { ...DEFAULT_OTC_CONTROLS }
+  );
   const [otcExposures, setOtcExposures] = useState<OtcLiveExposure[]>([]);
   const [otcBusySymbol, setOtcBusySymbol] = useState<OtcSymbol | null>(null);
 
   // Broadcast notifications state
-  const [notifications, setNotifications] = useState<AdminBroadcastNotification[]>([]);
+  const [notifications, setNotifications] = useState<AdminBroadcastNotification[]>(
+    initialSnap?.notifications ?? []
+  );
   const [notifTitle, setNotifTitle] = useState('');
   const [notifMessage, setNotifMessage] = useState('');
   const [notifCategory, setNotifCategory] = useState<NotificationCategory>('INFO');
   const [sendingNotif, setSendingNotif] = useState(false);
 
   // Deposit bonus promo codes state
-  const [bonusCodes, setBonusCodes] = useState<BonusPromoCode[]>([]);
+  const [bonusCodes, setBonusCodes] = useState<BonusPromoCode[]>(initialSnap?.bonusCodes ?? []);
   const [promoCodeInput, setPromoCodeInput] = useState('');
   const [promoPercentInput, setPromoPercentInput] = useState('50');
   const [promoMinDepositInput, setPromoMinDepositInput] = useState('10');
   const [savingBonusCode, setSavingBonusCode] = useState(false);
 
   // Email & OTP Outbox state
-  const [emailStatus, setEmailStatus] = useState<EmailTransportStatus | null>(null);
-  const [emailOutbox, setEmailOutbox] = useState<EmailOutboxEntry[]>([]);
+  const [emailStatus, setEmailStatus] = useState<EmailTransportStatus | null>(
+    initialSnap?.emailStatus ?? null
+  );
+  const [emailOutbox, setEmailOutbox] = useState<EmailOutboxEntry[]>(initialSnap?.emailOutbox ?? []);
   const [refreshingEmails, setRefreshingEmails] = useState(false);
-  const [otpSettings, setOtpSettings] = useState<OtpSecuritySettings>({
-    ...DEFAULT_OTP_SECURITY_SETTINGS,
-  });
+  const [otpSettings, setOtpSettings] = useState<OtpSecuritySettings>(
+    initialSnap?.otpSettings ?? { ...DEFAULT_OTP_SECURITY_SETTINGS }
+  );
   const [savingOtpSettings, setSavingOtpSettings] = useState(false);
 
   // Affiliate Partner System management state
-  const [affiliateData, setAffiliateData] = useState<AdminAffiliateOverviewData | null>(null);
+  const [affiliateData, setAffiliateData] = useState<AdminAffiliateOverviewData | null>(
+    initialSnap?.affiliateData ?? null
+  );
   const [affEnabled, setAffEnabled] = useState<boolean>(DEFAULT_AFFILIATE_PROGRAM_SETTINGS.enabled);
   const [affAutoApprove, setAffAutoApprove] = useState<boolean>(
     DEFAULT_AFFILIATE_PROGRAM_SETTINGS.autoApprovePartners
@@ -541,24 +729,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAffPayoutDay(overview.settings.weeklyPayoutDay);
   }, []);
 
-  const clearSensitiveDashboardState = useCallback(() => {
+  // Lock Admin session UI cleanly WITHOUT clearing any persisted trader/wallet/stats data.
+  const lockSessionPreservingData = useCallback(() => {
     setAdminToken(null);
     adminTokenRef.current = null;
     autoSyncedCloudSessionRef.current = false;
     setPasscode('');
     setConfirmPasscode('');
-    setDeposits([]);
-    setWithdrawals([]);
-    setTraders([]);
-    setNotifications([]);
-    setBonusCodes([]);
-    setEmailStatus(null);
-    setEmailOutbox([]);
-    setOtpSettings({ ...DEFAULT_OTP_SECURITY_SETTINGS });
-    setAffiliateData(null);
     setInspectingPartnerId(null);
     setEditingPartner(null);
-    setStats(null);
     setActionMsg(null);
     setActionErr(null);
     setUnauthorizedDomainInfo(null);
@@ -570,6 +749,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, []);
 
+  // Full clear used ONLY when access is rejected as unauthorized (403 non-owner).
+  const clearAllOnUnauthorized = useCallback(() => {
+    lockSessionPreservingData();
+    clearPersistedAdminSnapshot();
+    setDeposits([]);
+    setWithdrawals([]);
+    setTraders([]);
+    setNotifications([]);
+    setBonusCodes([]);
+    setEmailStatus(null);
+    setEmailOutbox([]);
+    setOtpSettings({ ...DEFAULT_OTP_SECURITY_SETTINGS });
+    setAffiliateData(null);
+    setStats(null);
+  }, [lockSessionPreservingData]);
+
+  // Persist operational admin state to localStorage so exiting & re-entering /admin never resets data.
+  useEffect(() => {
+    const hasMeaningfulData =
+      stats !== null ||
+      deposits.length > 0 ||
+      withdrawals.length > 0 ||
+      traders.length > 0 ||
+      notifications.length > 0 ||
+      bonusCodes.length > 0 ||
+      paymentMethods.length > 0 ||
+      affiliateData !== null ||
+      emailOutbox.length > 0;
+    if (!hasMeaningfulData) return;
+
+    savePersistedAdminSnapshot({
+      stats,
+      deposits,
+      withdrawals,
+      traders,
+      notifications,
+      bonusCodes,
+      paymentMethods,
+      otcControls,
+      payoutDraft,
+      affiliateData,
+      emailStatus,
+      emailOutbox,
+      otpSettings,
+      activeTab,
+      updatedAt: Date.now(),
+    });
+  }, [
+    activeTab,
+    affiliateData,
+    bonusCodes,
+    deposits,
+    emailOutbox,
+    emailStatus,
+    notifications,
+    otcControls,
+    otpSettings,
+    paymentMethods,
+    payoutDraft,
+    stats,
+    traders,
+    withdrawals,
+  ]);
+
+  // Continuous public Cloud Firestore listeners (kept live even while Admin is locked or checking access)
   useEffect(() => {
     let active = true;
     void ensureFirebaseAnonymousAuth();
@@ -579,8 +823,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       })
       .catch(() => undefined);
 
-    const unsubCloudKeepAlive = subscribePlatformSettingsFromCloud(() => {
-      if (active) setCloudDbConnected(true);
+    const unsubSettings = subscribePlatformSettingsFromCloud((settings) => {
+      if (!active) return;
+      setCloudDbConnected(true);
+      if (settings.payouts) {
+        syncPayoutInputs(settings.payouts);
+        onPayoutsUpdatedRef.current(settings.payouts, settings.settingsUpdatedAt);
+      }
+      if (settings.otcControls) {
+        setOtcControls(settings.otcControls);
+        onOtcControlsUpdatedRef.current?.(settings.otcControls, settings.settingsUpdatedAt);
+      }
+    });
+
+    const unsubMethods = subscribePaymentMethodsFromCloud((methods) => {
+      if (!active || methods.length === 0) return;
+      syncMethodDrafts(methods);
+      onPaymentMethodsUpdatedRef.current(methods);
+    });
+
+    const unsubNotifications = subscribeNotificationsFromCloud((cloudNotifs) => {
+      if (!active) return;
+      setNotifications((prev) => {
+        if (cloudNotifs.length === 0 && prev.length > 0) return prev;
+        const map = new Map<string, AdminBroadcastNotification>();
+        for (const item of prev) map.set(item.id, item);
+        for (const item of cloudNotifs) map.set(item.id, item);
+        const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
+        onNotificationsUpdatedRef.current?.(merged);
+        return merged;
+      });
+    });
+
+    const unsubBonusCodes = subscribeBonusCodesFromCloud((cloudCodes) => {
+      if (!active) return;
+      setBonusCodes((prev) => {
+        if (cloudCodes.length === 0 && prev.length > 0) return prev;
+        const map = new Map<string, BonusPromoCode>();
+        for (const c of prev) map.set(c.id, c);
+        for (const c of cloudCodes) {
+          const existing = map.get(c.id);
+          if (!existing || c.updatedAt >= existing.updatedAt) {
+            map.set(c.id, c);
+          }
+        }
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
+      });
+    });
+
+    const unsubAffConfig = subscribeAffiliateProgramConfigFromCloud((cfg) => {
+      if (!active) return;
+      setAffEnabled(cfg.enabled);
+      setAffAutoApprove(cfg.autoApprovePartners);
+      setAffDefaultModel(cfg.defaultModel);
+      setAffSubPercent(String(cfg.subAffiliatePercent));
+      setAffMinPayout(String(cfg.minPayout));
+      setAffPayoutDay(cfg.weeklyPayoutDay);
     });
 
     const unsubToken = onIdTokenChanged(auth, (fbUser) => {
@@ -609,7 +907,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         })
         .catch(() => undefined);
     });
-    const unsub = subscribeFirebaseAdminAuth(({ user, isAdmin }) => {
+
+    const unsubAuth = subscribeFirebaseAdminAuth(({ user, isAdmin }) => {
       setCloudUser(user);
       setIsCloudAdmin(isAdmin);
       if (isAdmin) {
@@ -618,13 +917,230 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         autoSyncedCloudSessionRef.current = false;
       }
     });
+
     return () => {
       active = false;
-      unsubCloudKeepAlive();
+      unsubSettings();
+      unsubMethods();
+      unsubNotifications();
+      unsubBonusCodes();
+      unsubAffConfig();
       unsubToken();
-      unsub();
+      unsubAuth();
     };
-  }, []);
+  }, [syncMethodDrafts, syncPayoutInputs]);
+
+  // Continuous admin-gated Cloud Firestore listeners — ALWAYS active while isCloudAdmin === true,
+  // even when the Admin screen is locked or checking access, so zero updates are lost across lock/exit.
+  useEffect(() => {
+    if (!isCloudAdmin || isFirestoreQuotaPaused()) return;
+    let active = true;
+
+    const unsubAdminUsers = subscribeAdminUsersFromCloud((cloudUsers) => {
+      if (!active || cloudUsers.length === 0) return;
+      setTraders((prev) =>
+        mergeTraderFromCloudEmail(
+          prev,
+          cloudUsers.map((u) => ({
+            id: u.id,
+            email: u.email,
+            fullName: u.fullName,
+            country: u.country,
+            phone: u.phone,
+            dateOfBirth: u.dateOfBirth,
+            createdAt: u.createdAt,
+            kycStatus: u.kycStatus,
+            kycSubmission: u.kycSubmission,
+            demoBalance: u.demoBalance,
+            liveBalance: u.liveBalance,
+            activeMode: u.activeMode,
+          }))
+        )
+      );
+    });
+
+    const unsubUserAccounts = subscribeAdminUserAccountsFromCloud((cloudAccounts) => {
+      if (!active || cloudAccounts.length === 0) return;
+      setTraders((prev) =>
+        mergeTraderFromCloudEmail(
+          prev,
+          cloudAccounts.map((acc) => ({
+            id: acc.uid,
+            email: acc.email,
+            fullName: acc.fullName,
+            demoBalance: acc.demoBalance,
+            liveBalance: acc.liveBalance,
+            activeMode: acc.activeMode,
+          }))
+        )
+      );
+    });
+
+    const unsubQuotexUsers = subscribeAdminQuotexUsersRealtime((qUsers: QuotexUserDoc[]) => {
+      if (!active || qUsers.length === 0) return;
+      setTraders((prev) =>
+        mergeTraderFromCloudEmail(
+          prev,
+          qUsers.map((qu) => ({
+            id: qu.uid,
+            email: qu.email,
+            fullName: qu.displayName,
+            country: qu.country,
+            liveBalance: qu.balance,
+            liveTradesCount: qu.wins + qu.losses,
+            totalTradesCount: qu.wins + qu.losses,
+          }))
+        )
+      );
+    });
+
+    const unsubWallets = subscribeWalletRequestsFromCloud((items) => {
+      if (!active || items.length === 0) return;
+      const depItems: CryptoDepositRequest[] = [];
+      const wdItems: CryptoWithdrawalRequest[] = [];
+      for (const item of items) {
+        if (item.requestKind === 'DEPOSIT') {
+          depItems.push({
+            id: item.id,
+            userId: item.userId,
+            userName: item.userName,
+            userEmail: item.userEmail,
+            methodId: item.methodId,
+            network: item.network,
+            walletAddress: item.addressOrWallet,
+            amount: item.amount,
+            ...(item.promoCode
+              ? {
+                  promoCode: item.promoCode,
+                  bonusPercent: item.bonusPercent,
+                  bonusAmount: item.bonusAmount,
+                }
+              : {}),
+            txHash: item.txHash ?? '',
+            status: item.status,
+            createdAt: item.createdAt,
+            reviewedAt: item.reviewedAt,
+            reviewNote: item.reviewNote,
+          });
+        } else {
+          wdItems.push({
+            id: item.id,
+            userId: item.userId,
+            userName: item.userName,
+            userEmail: item.userEmail,
+            methodId: item.methodId,
+            network: item.network,
+            destinationAddress: item.addressOrWallet,
+            amount: item.amount,
+            status: item.status,
+            createdAt: item.createdAt,
+            reviewedAt: item.reviewedAt,
+            reviewNote: item.reviewNote,
+          });
+        }
+      }
+
+      setDeposits((prev) => {
+        const map = new Map(prev.map((d) => [d.id, d]));
+        for (const d of depItems) {
+          const existing = map.get(d.id);
+          if (!existing || (existing.status === 'PENDING' && d.status !== 'PENDING')) {
+            map.set(d.id, d);
+          }
+        }
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      });
+
+      setWithdrawals((prev) => {
+        const map = new Map(prev.map((w) => [w.id, w]));
+        for (const w of wdItems) {
+          const existing = map.get(w.id);
+          if (!existing || (existing.status === 'PENDING' && w.status !== 'PENDING')) {
+            map.set(w.id, w);
+          }
+        }
+        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+      });
+    });
+
+    const unsubAffPartners = subscribeAdminAffiliatesFromCloud((cloudPartners) => {
+      if (!active || cloudPartners.length === 0) return;
+      setAffiliateData((prev) => {
+        if (!prev) return prev;
+        const map = new Map(prev.partners.map((p) => [p.id, p]));
+        for (const cp of cloudPartners) {
+          const existing = map.get(cp.id);
+          if (existing) {
+            map.set(cp.id, { ...existing, ...cp });
+          }
+        }
+        const partners = Array.from(map.values());
+        return {
+          ...prev,
+          partners,
+          summary: {
+            ...prev.summary,
+            totalPartners: partners.length,
+            activePartners: partners.filter((p) => p.status === 'ACTIVE').length,
+          },
+        };
+      });
+    });
+
+    const unsubAffPayouts = subscribeAdminAffiliatePayoutsFromCloud((cloudPayouts) => {
+      if (!active || cloudPayouts.length === 0) return;
+      setAffiliateData((prev) => {
+        if (!prev) return prev;
+        const map = new Map(prev.payouts.map((p) => [p.id, p]));
+        for (const cp of cloudPayouts) {
+          const existing = map.get(cp.id);
+          if (!existing || (existing.status === 'PENDING' && cp.status !== 'PENDING')) {
+            map.set(cp.id, cp);
+          }
+        }
+        const payouts = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+        const pending = payouts.filter((p) => p.status === 'PENDING');
+        return {
+          ...prev,
+          payouts,
+          summary: {
+            ...prev.summary,
+            pendingPayoutsCount: pending.length,
+            pendingPayoutsAmount: pending.reduce((s, p) => s + p.amount, 0),
+          },
+        };
+      });
+    });
+
+    const unsubAffAttributions = subscribeAdminAffiliateAttributionsFromCloud((cloudAttrs) => {
+      if (!active || cloudAttrs.length === 0) return;
+      setAffiliateData((prev) => {
+        if (!prev) return prev;
+        const map = new Map(prev.attributions.map((a) => [a.traderUserId, a]));
+        for (const ca of cloudAttrs) {
+          const existing = map.get(ca.traderUserId);
+          if (!existing || ca.liveTradesCount >= existing.liveTradesCount) {
+            map.set(ca.traderUserId, ca);
+          }
+        }
+        return {
+          ...prev,
+          attributions: Array.from(map.values()).sort((a, b) => b.registeredAt - a.registeredAt),
+        };
+      });
+    });
+
+    return () => {
+      active = false;
+      unsubAdminUsers();
+      unsubUserAccounts();
+      unsubQuotexUsers();
+      unsubWallets();
+      unsubAffPartners();
+      unsubAffPayouts();
+      unsubAffAttributions();
+    };
+  }, [isCloudAdmin]);
 
   const checkAdminStatus = useCallback(async () => {
     statusLoadingRef.current = true;
@@ -667,7 +1183,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await adminFetch('/api/admin/status', { headers });
       if (res.status === 403) {
         markAdminTabUnlocked(false);
-        clearSensitiveDashboardState();
+        clearAllOnUnauthorized();
         onBackToTradeRef.current();
         return;
       }
@@ -702,7 +1218,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setLockNotice(null);
         } else {
           markAdminTabUnlocked(false);
-          clearSensitiveDashboardState();
+          lockSessionPreservingData();
         }
       } else if (parsed.isBackendUnavailable) {
         setStatusError(
@@ -721,7 +1237,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         void checkAdminStatusRef.current();
       }
     }
-  }, [clearSensitiveDashboardState, cloudDbInfo.configured]);
+  }, [clearAllOnUnauthorized, cloudDbInfo.configured, lockSessionPreservingData]);
   checkAdminStatusRef.current = checkAdminStatus;
 
   useEffect(() => {
@@ -731,11 +1247,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [checkAdminStatus]);
 
   const loadOverview = useCallback(
-    async (token: string) => {
+    async (token: string, options: { fresh?: boolean } = {}) => {
       setLoadingData(true);
       setActionErr(null);
       try {
-        const res = await adminFetch('/api/admin/overview', {
+        const url = options.fresh ? '/api/admin/overview?fresh=1' : '/api/admin/overview';
+        const res = await adminFetch(url, {
           headers: {
             Authorization: `Bearer ${token}`,
             'X-Requested-With': 'XMLHttpRequest',
@@ -743,13 +1260,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
         if (res.status === 403) {
           markAdminTabUnlocked(false);
-          clearSensitiveDashboardState();
+          clearAllOnUnauthorized();
           onBackToTradeRef.current();
           return;
         }
         if (res.status === 401) {
           markAdminTabUnlocked(false);
-          clearSensitiveDashboardState();
+          lockSessionPreservingData();
           setLockNotice('Admin session locked or expired. Enter your passcode again.');
           return;
         }
@@ -812,7 +1329,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setLoadingData(false);
       }
     },
-    [applyAffiliateOverview, clearSensitiveDashboardState, syncMethodDrafts, syncPayoutInputs]
+    [applyAffiliateOverview, clearAllOnUnauthorized, lockSessionPreservingData, syncMethodDrafts, syncPayoutInputs]
   );
 
   const handleRefreshEmailOutbox = useCallback(async () => {
@@ -827,7 +1344,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       if (res.status === 401) {
         markAdminTabUnlocked(false);
-        clearSensitiveDashboardState();
+        lockSessionPreservingData();
         setLockNotice('Admin session locked or expired. Enter your passcode again.');
         return;
       }
@@ -847,7 +1364,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setRefreshingEmails(false);
     }
-  }, [adminToken, clearSensitiveDashboardState]);
+  }, [adminToken, lockSessionPreservingData]);
 
   const handleToggleOtpSetting = async (
     key: 'loginOtpEnabled' | 'withdrawOtpEnabled'
@@ -869,7 +1386,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       if (res.status === 401) {
         markAdminTabUnlocked(false);
-        clearSensitiveDashboardState();
+        lockSessionPreservingData();
         setLockNotice('Admin session locked or expired. Enter your passcode again.');
         return;
       }
@@ -954,6 +1471,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudSettings,
           cloudTraders,
           cloudUserAccounts,
+          cloudQuotexUsers,
           cloudWalletRequests,
           cloudNotifications,
           cloudBonusCodes,
@@ -966,6 +1484,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           loadPlatformSettingsFromCloud(),
           loadAdminUsersFromCloud(),
           loadUserAccountsFromCloud().catch(() => []),
+          loadAdminQuotexUsersFromCloud().catch(() => []),
           loadWalletRequestsFromCloud(),
           loadNotificationsFromCloud(),
           loadBonusCodesFromCloud(),
@@ -989,6 +1508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             settingsUpdatedAt: cloudSettings?.settingsUpdatedAt,
             traders: cloudTraders,
             userAccounts: cloudUserAccounts,
+            quotexUsers: cloudQuotexUsers,
             walletRequests: cloudWalletRequests,
             notifications: cloudNotifications,
             bonusCodes: cloudBonusCodes,
@@ -1675,23 +2195,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     if (adminToken) {
-      void loadOverview(adminToken);
+      void loadOverview(adminToken, { fresh: true });
     }
   }, [adminToken, loadOverview]);
 
   useEffect(() => {
     if (adminToken && isCloudAdmin && !autoSyncedCloudSessionRef.current) {
       autoSyncedCloudSessionRef.current = true;
-      let recentlySynced = false;
-      try {
-        const lastSyncAt = Number(window.sessionStorage.getItem('ot_admin_cloud_sync_at') ?? 0);
-        if (Number.isFinite(lastSyncAt) && Date.now() - lastSyncAt < 5 * 60 * 1000) {
-          recentlySynced = true;
-        }
-      } catch {
-        // Ignore storage errors
-      }
-      if (!recentlySynced && !isFirestoreQuotaPaused()) {
+      if (!isFirestoreQuotaPaused()) {
         void runBidirectionalCloudSync(adminToken, true);
       }
     }
@@ -1903,7 +2414,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       if (res.status === 403) {
         markAdminTabUnlocked(false);
-        clearSensitiveDashboardState();
+        clearAllOnUnauthorized();
         onBackToTradeRef.current();
         return;
       }
@@ -1966,7 +2477,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       if (res.status === 403) {
         markAdminTabUnlocked(false);
-        clearSensitiveDashboardState();
+        clearAllOnUnauthorized();
         onBackToTradeRef.current();
         return;
       }
@@ -1997,7 +2508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     async (notice = 'Admin panel locked. Enter your passcode to unlock.') => {
       const currentToken = adminTokenRef.current;
       markAdminTabUnlocked(false);
-      clearSensitiveDashboardState();
+      lockSessionPreservingData();
       setLockNotice(notice);
       try {
         const headers: Record<string, string> = {
@@ -2015,7 +2526,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         // Ignore network errors on lock
       }
     },
-    [clearSensitiveDashboardState]
+    [lockSessionPreservingData]
   );
 
   const handleExitToTrade = useCallback(async () => {
@@ -2821,7 +3332,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             type="button"
-            onClick={() => void loadOverview(adminToken)}
+            onClick={() => void loadOverview(adminToken, { fresh: true })}
             disabled={loadingData}
             aria-label="Refresh admin overview"
             className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg bg-[#0b0e11] hover:bg-white/[0.06] border border-white/[0.09] text-xs font-medium text-slate-200 cursor-pointer"

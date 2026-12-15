@@ -58,6 +58,7 @@ import {
   hasRealLiveDebitOrTradeActivity,
   mergeCloudUserAccountIntoLocal,
   mergeCloudUserSubcollectionsIntoLocal,
+  mergeQuotexUsersIntoLocal,
   readKycFileForUser,
   restoreOrMergeCloudTraders,
   saveKycDocumentsForUser,
@@ -69,6 +70,7 @@ import {
   verifySessionToken,
   verifySignedTokenPayload,
   type CloudTraderImportItem,
+  type QuotexUserImportItem,
   type StoredUser,
   type UserAccountData,
   type WalletLedger,
@@ -687,6 +689,14 @@ export async function createBrokerApp(
     };
   }
 
+  interface ClientSettledTradeHint {
+    id?: unknown;
+    symbol?: unknown;
+    entryPrice?: unknown;
+    closePrice?: unknown;
+    settledAt?: unknown;
+  }
+
   async function getAuthoritativePrice(
     symbol: AssetSymbol,
     clientHint?: number,
@@ -696,13 +706,22 @@ export async function createBrokerApp(
     if (isRealMarketSymbol(symbol)) {
       const liveReal = await getRealForexLivePrice(symbol, forceFreshReal);
       if (typeof liveReal === 'number' && Number.isFinite(liveReal) && liveReal > 0) {
+        if (
+          typeof clientHint === 'number' &&
+          Number.isFinite(clientHint) &&
+          clientHint > 0 &&
+          Math.abs(clientHint - liveReal) / liveReal <= 0.002
+        ) {
+          const synced = roundToDecimals(clientHint, decimals);
+          latestMarketPrices[symbol] = synced;
+          return synced;
+        }
         latestMarketPrices[symbol] = liveReal;
         return roundToDecimals(liveReal, decimals);
       }
     }
     const cached = latestMarketPrices[symbol];
     if (
-      isServerless &&
       isOtcSymbol(symbol) &&
       getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
       typeof clientHint === 'number' &&
@@ -732,124 +751,276 @@ export async function createBrokerApp(
     ledger: WalletLedger,
     accountMode: AccountMode,
     clientPrices?: Partial<Record<AssetSymbol, number>>,
-    userId?: string
+    userId?: string,
+    options?: {
+      graceMs?: number;
+      clientSettledTrades?: readonly ClientSettledTradeHint[];
+    }
   ): Promise<ClosedTrade[]> {
     const now = Date.now();
-    const expired = ledger.activeTrades.filter((t) => t.expiresAt <= now);
-    if (expired.length === 0) return [];
-
-    const platformLiveSnapshot = accountMode === 'LIVE' ? getAllPlatformLiveActiveTrades() : [];
-    const symbolsToFetch = Array.from(new Set(expired.map((t) => t.symbol)));
-    const resolvedPrices: Record<string, number> = {};
-    await Promise.all(
-      symbolsToFetch.map(async (sym) => {
-        if (!isValidAssetSymbol(sym)) {
-          resolvedPrices[sym as string] =
-            clientPrices?.[sym] ?? expired.find((t) => t.symbol === sym)?.entryPrice ?? 1;
-          return;
-        }
-        const decimals = ASSET_MAP[sym].decimals;
-        let basePrice = await getAuthoritativePrice(sym, clientPrices?.[sym], isRealMarketSymbol(sym));
-        if (!isOtcSymbol(sym)) {
-          resolvedPrices[sym] = roundToDecimals(basePrice, decimals);
-          latestMarketPrices[sym] = resolvedPrices[sym];
-          return;
-        }
-        const clientHint = clientPrices?.[sym];
-        const control = getOtcControl(sym);
+    const graceMs = options?.graceMs ?? 0;
+    const clientSettledMap = new Map<string, number>();
+    if (Array.isArray(options?.clientSettledTrades)) {
+      for (const item of options.clientSettledTrades) {
         if (
-          (isServerless || control.controlMode === 'NEUTRAL') &&
-          getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
-          typeof clientHint === 'number' &&
-          Number.isFinite(clientHint) &&
-          clientHint > 0 &&
-          basePrice > 0 &&
-          Math.abs(clientHint - basePrice) / basePrice <= 0.006
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.closePrice === 'number' &&
+          Number.isFinite(item.closePrice) &&
+          item.closePrice > 0
         ) {
-          basePrice = roundToDecimals(clientHint, decimals);
+          clientSettledMap.set(item.id, item.closePrice);
         }
-        const symExpired = expired.filter((t) => t.symbol === sym);
-        const symLiveActive = platformLiveSnapshot.filter((t) => t.symbol === sym);
-        const settledPrice = resolveLedgerSettlementPrice({
-          accountMode,
-          symbol: sym,
-          livePrice: basePrice,
-          expiringTrades: symExpired,
-          allLiveActiveTrades: symLiveActive.length > 0 ? symLiveActive : symExpired,
-          control: getOtcControl(sym),
-        });
-        resolvedPrices[sym] = roundToDecimals(settledPrice, decimals);
-      })
-    );
+      }
+    }
 
-    const remainingActive: ActiveTrade[] = [];
+    const expired = ledger.activeTrades.filter((t) => {
+      if (clientSettledMap.has(t.id)) {
+        return t.expiresAt <= now;
+      }
+      return t.expiresAt + graceMs <= now;
+    });
+
     const newlyClosed: ClosedTrade[] = [];
     const newTransactions: WalletTransaction[] = [];
 
-    for (const trade of ledger.activeTrades) {
-      if (trade.expiresAt > now) {
-        remainingActive.push(trade);
-        continue;
-      }
-      const closePrice = resolvedPrices[trade.symbol] ?? latestMarketPrices[trade.symbol] ?? trade.entryPrice;
-      const outcomeResult = evaluateFloatingOutcome(
-        trade.direction,
-        trade.entryPrice,
-        closePrice,
-        trade.amount,
-        trade.payoutPercent
+    if (expired.length > 0) {
+      const platformLiveSnapshot = accountMode === 'LIVE' ? getAllPlatformLiveActiveTrades() : [];
+      const symbolsToFetch = Array.from(new Set(expired.map((t) => t.symbol)));
+      const resolvedPrices: Record<string, number> = {};
+      await Promise.all(
+        symbolsToFetch.map(async (sym) => {
+          if (!isValidAssetSymbol(sym)) {
+            resolvedPrices[sym as string] =
+              clientPrices?.[sym] ?? expired.find((t) => t.symbol === sym)?.entryPrice ?? 1;
+            return;
+          }
+          const decimals = ASSET_MAP[sym].decimals;
+          let basePrice = await getAuthoritativePrice(sym, clientPrices?.[sym], isRealMarketSymbol(sym));
+          if (!isOtcSymbol(sym)) {
+            resolvedPrices[sym] = roundToDecimals(basePrice, decimals);
+            latestMarketPrices[sym] = resolvedPrices[sym];
+            return;
+          }
+          const clientHint = clientPrices?.[sym];
+          const control = getOtcControl(sym);
+          if (
+            (isServerless || control.controlMode === 'NEUTRAL' || !control.enabled) &&
+            getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
+            typeof clientHint === 'number' &&
+            Number.isFinite(clientHint) &&
+            clientHint > 0 &&
+            basePrice > 0 &&
+            Math.abs(clientHint - basePrice) / basePrice <= 0.006
+          ) {
+            basePrice = roundToDecimals(clientHint, decimals);
+          }
+          const symExpired = expired.filter((t) => t.symbol === sym);
+          const symLiveActive = platformLiveSnapshot.filter((t) => t.symbol === sym);
+          const settledPrice = resolveLedgerSettlementPrice({
+            accountMode,
+            symbol: sym,
+            livePrice: basePrice,
+            expiringTrades: symExpired,
+            allLiveActiveTrades: symLiveActive.length > 0 ? symLiveActive : symExpired,
+            control,
+          });
+          resolvedPrices[sym] = roundToDecimals(settledPrice, decimals);
+        })
       );
 
-      ledger.balance = Math.round((ledger.balance + outcomeResult.totalReturn) * 100) / 100;
+      const expiredIdSet = new Set(expired.map((t) => t.id));
+      const remainingActive: ActiveTrade[] = [];
 
-      const closed: ClosedTrade = {
-        ...trade,
-        closePrice,
-        settledAt: now,
-        outcome: outcomeResult.outcome,
-        profitLoss: outcomeResult.profitLoss,
-        totalReturn: outcomeResult.totalReturn,
-      };
-      newlyClosed.push(closed);
-      if (accountMode === 'LIVE' && userId) {
-        recordLiveTradeAffiliateSettlement({
-          traderUserId: userId,
-          amount: closed.amount,
-          outcome: closed.outcome,
-          profitLoss: closed.profitLoss,
-          pair: closed.pair,
+      for (const trade of ledger.activeTrades) {
+        if (!expiredIdSet.has(trade.id)) {
+          remainingActive.push(trade);
+          continue;
+        }
+        const decimals = isValidAssetSymbol(trade.symbol) ? ASSET_MAP[trade.symbol].decimals : 4;
+        const authoritativeClose =
+          resolvedPrices[trade.symbol] ?? latestMarketPrices[trade.symbol] ?? trade.entryPrice;
+        let closePrice = authoritativeClose;
+        const hintedClose = clientSettledMap.get(trade.id);
+        if (
+          typeof hintedClose === 'number' &&
+          Number.isFinite(hintedClose) &&
+          hintedClose > 0 &&
+          authoritativeClose > 0 &&
+          Math.abs(hintedClose - authoritativeClose) / authoritativeClose <= 0.015
+        ) {
+          const roundedHint = roundToDecimals(hintedClose, decimals);
+          if (isValidAssetSymbol(trade.symbol) && isOtcSymbol(trade.symbol)) {
+            const control = getOtcControl(trade.symbol);
+            if (control.enabled && control.controlMode !== 'NEUTRAL') {
+              closePrice = roundToDecimals(
+                resolveLedgerSettlementPrice({
+                  accountMode,
+                  symbol: trade.symbol,
+                  livePrice: roundedHint,
+                  expiringTrades: [trade],
+                  allLiveActiveTrades:
+                    platformLiveSnapshot.length > 0 ? platformLiveSnapshot : [trade],
+                  control,
+                }),
+                decimals
+              );
+            } else {
+              closePrice = roundedHint;
+            }
+          } else {
+            closePrice = roundedHint;
+          }
+        }
+
+        const outcomeResult = evaluateFloatingOutcome(
+          trade.direction,
+          trade.entryPrice,
+          closePrice,
+          trade.amount,
+          trade.payoutPercent
+        );
+
+        ledger.balance = Math.round((ledger.balance + outcomeResult.totalReturn) * 100) / 100;
+
+        const closed: ClosedTrade = {
+          ...trade,
+          closePrice,
+          settledAt: now,
+          outcome: outcomeResult.outcome,
+          profitLoss: outcomeResult.profitLoss,
+          totalReturn: outcomeResult.totalReturn,
+        };
+        newlyClosed.push(closed);
+        if (accountMode === 'LIVE' && userId) {
+          recordLiveTradeAffiliateSettlement({
+            traderUserId: userId,
+            amount: closed.amount,
+            outcome: closed.outcome,
+            profitLoss: closed.profitLoss,
+            pair: closed.pair,
+          });
+        }
+
+        const txType =
+          outcomeResult.outcome === 'WON'
+            ? 'TRADE_WIN'
+            : outcomeResult.outcome === 'TIE'
+              ? 'TRADE_TIE'
+              : 'TRADE_LOSS';
+        newTransactions.push({
+          id: `tx-${crypto.randomUUID()}`,
+          type: txType,
+          amount: outcomeResult.outcome === 'LOST' ? -trade.amount : outcomeResult.totalReturn,
+          balanceAfter: ledger.balance,
+          methodOrAsset: `${trade.pair} (${trade.direction})`,
+          status: 'COMPLETED',
+          timestamp: now,
+          note:
+            outcomeResult.outcome === 'WON'
+              ? `Won +$${outcomeResult.profitLoss.toFixed(2)} payout`
+              : outcomeResult.outcome === 'TIE'
+                ? 'Tie refund returned to balance'
+                : `Expired out of the money (-$${trade.amount.toFixed(2)})`,
         });
       }
 
-      const txType =
-        outcomeResult.outcome === 'WON'
-          ? 'TRADE_WIN'
-          : outcomeResult.outcome === 'TIE'
-            ? 'TRADE_TIE'
-            : 'TRADE_LOSS';
-      newTransactions.push({
-        id: `tx-${crypto.randomUUID()}`,
-        type: txType,
-        amount: outcomeResult.outcome === 'LOST' ? -trade.amount : outcomeResult.totalReturn,
-        balanceAfter: ledger.balance,
-        methodOrAsset: `${trade.pair} (${trade.direction})`,
-        status: 'COMPLETED',
-        timestamp: now,
-        note:
-          outcomeResult.outcome === 'WON'
-            ? `Won +$${outcomeResult.profitLoss.toFixed(2)} payout`
-            : outcomeResult.outcome === 'TIE'
-              ? 'Tie refund returned to balance'
-              : `Expired out of the money (-$${trade.amount.toFixed(2)})`,
-      });
+      ledger.activeTrades = remainingActive;
+      ledger.closedTrades = [...newlyClosed.reverse(), ...ledger.closedTrades].slice(0, 400);
+      ledger.transactions = capTransactionsPreservingWalletHistory([
+        ...newTransactions.reverse(),
+        ...ledger.transactions,
+      ]);
     }
 
-    ledger.activeTrades = remainingActive;
-    ledger.closedTrades = [...newlyClosed.reverse(), ...ledger.closedTrades].slice(0, 400);
-    ledger.transactions = capTransactionsPreservingWalletHistory([
-      ...newTransactions.reverse(),
-      ...ledger.transactions,
-    ]);
+    // Reconcile trades that background sweep settled within the last 30s before POST /api/trades/settle arrived
+    if (accountMode === 'LIVE' && clientSettledMap.size > 0) {
+      const freshlySettledIds = new Set(newlyClosed.map((t) => t.id));
+      for (let i = 0; i < ledger.closedTrades.length; i += 1) {
+        const closed = ledger.closedTrades[i];
+        if (freshlySettledIds.has(closed.id)) continue;
+        const hintedClose = clientSettledMap.get(closed.id);
+        if (typeof hintedClose !== 'number') continue;
+        if (now - closed.settledAt > 30_000) continue;
+        const refPrice = closed.closePrice > 0 ? closed.closePrice : closed.entryPrice;
+        if (refPrice <= 0 || Math.abs(hintedClose - refPrice) / refPrice > 0.015) continue;
+
+        const decimals = isValidAssetSymbol(closed.symbol) ? ASSET_MAP[closed.symbol].decimals : 4;
+        const roundedHint = roundToDecimals(hintedClose, decimals);
+        let finalClosePrice = roundedHint;
+        if (isValidAssetSymbol(closed.symbol) && isOtcSymbol(closed.symbol)) {
+          const control = getOtcControl(closed.symbol);
+          if (control.enabled && control.controlMode !== 'NEUTRAL') {
+            finalClosePrice = roundToDecimals(
+              resolveLedgerSettlementPrice({
+                accountMode,
+                symbol: closed.symbol,
+                livePrice: roundedHint,
+                expiringTrades: [closed],
+                allLiveActiveTrades: [closed],
+                control,
+              }),
+              decimals
+            );
+          }
+        }
+        const nextOutcome = evaluateFloatingOutcome(
+          closed.direction,
+          closed.entryPrice,
+          finalClosePrice,
+          closed.amount,
+          closed.payoutPercent
+        );
+        if (
+          finalClosePrice === closed.closePrice &&
+          nextOutcome.outcome === closed.outcome &&
+          nextOutcome.totalReturn === closed.totalReturn
+        ) {
+          continue;
+        }
+
+        const returnDelta = Math.round((nextOutcome.totalReturn - closed.totalReturn) * 100) / 100;
+        ledger.balance = Math.max(0, Math.round((ledger.balance + returnDelta) * 100) / 100);
+        const updatedClosed: ClosedTrade = {
+          ...closed,
+          closePrice: finalClosePrice,
+          outcome: nextOutcome.outcome,
+          profitLoss: nextOutcome.profitLoss,
+          totalReturn: nextOutcome.totalReturn,
+        };
+        ledger.closedTrades[i] = updatedClosed;
+        newlyClosed.push(updatedClosed);
+
+        const expectedMethod = `${closed.pair} (${closed.direction})`;
+        const txIdx = ledger.transactions.findIndex(
+          (tx) =>
+            tx.type.startsWith('TRADE_') &&
+            tx.methodOrAsset === expectedMethod &&
+            Math.abs(tx.timestamp - closed.settledAt) <= 2_000
+        );
+        if (txIdx !== -1) {
+          const nextTxType =
+            nextOutcome.outcome === 'WON'
+              ? 'TRADE_WIN'
+              : nextOutcome.outcome === 'TIE'
+                ? 'TRADE_TIE'
+                : 'TRADE_LOSS';
+          ledger.transactions[txIdx] = {
+            ...ledger.transactions[txIdx],
+            type: nextTxType,
+            amount: nextOutcome.outcome === 'LOST' ? -closed.amount : nextOutcome.totalReturn,
+            balanceAfter: ledger.balance,
+            note:
+              nextOutcome.outcome === 'WON'
+                ? `Won +$${nextOutcome.profitLoss.toFixed(2)} payout`
+                : nextOutcome.outcome === 'TIE'
+                  ? 'Tie refund returned to balance'
+                  : `Expired out of the money (-$${closed.amount.toFixed(2)})`,
+          };
+        }
+      }
+    }
+
     return newlyClosed;
   }
 
@@ -857,14 +1028,30 @@ export async function createBrokerApp(
     target: UserAccountData,
     persist: () => void,
     clientPrices?: Partial<Record<AssetSymbol, number>>,
-    userId?: string
+    userId?: string,
+    options?: {
+      graceMs?: number;
+      clientSettledTrades?: readonly ClientSettledTradeHint[];
+    }
   ): Promise<{
     changed: boolean;
     newlyClosedDemo: ClosedTrade[];
     newlyClosedLive: ClosedTrade[];
   }> {
-    const newlyClosedDemo = await settleExpiredTradesForLedger(target.demo, 'DEMO', clientPrices);
-    const newlyClosedLive = await settleExpiredTradesForLedger(target.live, 'LIVE', clientPrices, userId);
+    const newlyClosedDemo = await settleExpiredTradesForLedger(
+      target.demo,
+      'DEMO',
+      clientPrices,
+      undefined,
+      { graceMs: options?.graceMs }
+    );
+    const newlyClosedLive = await settleExpiredTradesForLedger(
+      target.live,
+      'LIVE',
+      clientPrices,
+      userId,
+      options
+    );
     if (newlyClosedDemo.length > 0 || newlyClosedLive.length > 0) {
       if (
         newlyClosedLive.length > 0 ||
@@ -885,8 +1072,13 @@ export async function createBrokerApp(
     return { changed: false, newlyClosedDemo: [], newlyClosedLive: [] };
   }
 
-  async function settleExpiredTrades(clientPrices?: Partial<Record<AssetSymbol, number>>): Promise<void> {
-    await settleExpiredTradesForAccount(store, () => saveState(store), clientPrices);
+  async function settleExpiredTrades(
+    clientPrices?: Partial<Record<AssetSymbol, number>>,
+    graceMs = 0
+  ): Promise<void> {
+    await settleExpiredTradesForAccount(store, () => saveState(store), clientPrices, undefined, {
+      graceMs,
+    });
     let usersDirty = false;
     for (const user of getAllUsers()) {
       const settlement = await settleExpiredTradesForAccount(
@@ -895,7 +1087,8 @@ export async function createBrokerApp(
           usersDirty = true;
         },
         clientPrices,
-        user.id
+        user.id,
+        { graceMs }
       );
       if (settlement.changed) usersDirty = true;
     }
@@ -1517,7 +1710,7 @@ export async function createBrokerApp(
   };
 
   const settleTradesOnly = async (): Promise<void> => {
-    await settleExpiredTrades();
+    await settleExpiredTrades(undefined, 1_500);
   };
 
   const pollExternalOtc = async (): Promise<void> => {
@@ -2429,11 +2622,15 @@ export async function createBrokerApp(
     await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     const clientPrices = req.body?.prices as Partial<Record<AssetSymbol, number>> | undefined;
+    const clientSettledTrades = Array.isArray(req.body?.settledTrades)
+      ? (req.body.settledTrades as ClientSettledTradeHint[])
+      : undefined;
     const settled = await settleExpiredTradesForAccount(
       ctx.account,
       ctx.persist,
       clientPrices,
-      ctx.user?.id
+      ctx.user?.id,
+      { clientSettledTrades }
     );
     if (settled.newlyClosedLive.length > 0) {
       await persistTradeMutationToCloudIfVerified(
@@ -3238,8 +3435,8 @@ export async function createBrokerApp(
     });
   });
 
-  app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
-    await hydratePlatformFromCloud();
+  app.get('/api/admin/overview', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud(req.query.fresh === '1');
     const requests = getAllAdminRequests();
     const liveActiveTrades = getAllPlatformLiveActiveTrades();
     res.json({
@@ -3470,6 +3667,7 @@ export async function createBrokerApp(
       settingsUpdatedAt?: unknown;
       traders?: unknown;
       userAccounts?: unknown;
+      quotexUsers?: unknown;
       walletRequests?: unknown;
       notifications?: unknown;
       bonusCodes?: unknown;
@@ -3484,6 +3682,7 @@ export async function createBrokerApp(
     let methodsApplied = false;
     let settingsApplied = false;
     let tradersRestored = { added: 0, updated: 0 };
+    let quotexUsersRestored = { updated: 0 };
     let walletRequestsRestored = { added: 0, updated: 0, hydratedTransactions: 0 };
 
     if (Array.isArray(body.paymentMethods) && body.paymentMethods.length > 0) {
@@ -3513,6 +3712,12 @@ export async function createBrokerApp(
           mergeCloudUserAccountIntoLocal(matched, ua);
         }
       }
+    }
+    if (Array.isArray(body.quotexUsers) && body.quotexUsers.length > 0) {
+      quotexUsersRestored = mergeQuotexUsersIntoLocal(
+        body.quotexUsers as QuotexUserImportItem[],
+        userFirebaseUidByEmail
+      );
     }
     if (Array.isArray(body.walletRequests) && body.walletRequests.length > 0) {
       walletRequestsRestored = restoreOrMergeCloudWalletRequests(
@@ -3562,6 +3767,7 @@ export async function createBrokerApp(
       methodsApplied,
       settingsApplied,
       tradersRestored,
+      quotexUsersRestored,
       walletRequestsRestored,
       paymentMethods: getPaymentMethods(),
       payouts: getAssetPayouts(),

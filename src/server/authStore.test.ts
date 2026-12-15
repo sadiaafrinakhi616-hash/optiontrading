@@ -260,6 +260,84 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
     assert.equal(sortedUser.account.live.closedTrades.length, 400);
     assert.equal(sortedUser.account.live.closedTrades[0].id, 'tr-seq-419');
     assert.equal(sortedUser.account.live.closedTrades[399].id, 'tr-seq-20');
+
+    // 7. mergeQuotexUsersIntoLocal adopts non-zero balance on fresh user, ignores $0 untouched doc, and updates newer active balance minus open trades
+    const qUser = authStore.createUser({
+      fullName: 'Quotex Sync Trader',
+      email: 'qsync@example.com',
+      password: 'Password123!',
+      country: 'Bangladesh',
+    });
+    const uidMap = new Map<string, string>([['qsync@example.com', 'fb-uid-qsync']]);
+
+    const adoptedRes = authStore.mergeQuotexUsersIntoLocal(
+      [
+        {
+          uid: 'fb-uid-qsync',
+          balance: 2500,
+          wins: 2,
+          losses: 0,
+          totalTurnover: 500,
+          totalProfit: 180,
+          updatedAtMs: 50_000,
+        },
+      ],
+      uidMap,
+      { save: false }
+    );
+    assert.equal(adoptedRes.updated, 1);
+    assert.equal(qUser.account.live.balance, 2500);
+
+    // Empty $0 untouched Quotex doc must NEVER wipe non-zero balance
+    const zeroIgnoredRes = authStore.mergeQuotexUsersIntoLocal(
+      [
+        {
+          uid: 'fb-uid-qsync',
+          email: 'qsync@example.com',
+          balance: 0,
+          wins: 0,
+          losses: 0,
+          totalTurnover: 0,
+          totalProfit: 0,
+          updatedAtMs: 90_000,
+        },
+      ],
+      uidMap,
+      { save: false }
+    );
+    assert.equal(zeroIgnoredRes.updated, 0);
+    assert.equal(qUser.account.live.balance, 2500);
+
+    // Newer active Quotex doc updates balance subtracting un-deducted open trades
+    qUser.account.live.activeTrades.push({
+      id: 'tr-open-un-deducted',
+      symbol: 'EURUSD_OTC',
+      pair: 'EUR/USD (OTC)',
+      direction: 'UP',
+      amount: 300,
+      payoutPercent: 92,
+      entryPrice: 1.09,
+      openedAt: nowMs,
+      expiresAt: nowMs + 60_000,
+      durationSeconds: 60,
+    });
+    const newerActiveRes = authStore.mergeQuotexUsersIntoLocal(
+      [
+        {
+          uid: 'fb-uid-qsync',
+          balance: 3100,
+          wins: 3,
+          losses: 0,
+          totalTurnover: 800,
+          totalProfit: 780,
+          updatedAtMs: 95_000,
+        },
+      ],
+      uidMap,
+      { save: false }
+    );
+    assert.equal(newerActiveRes.updated, 1);
+    assert.equal(qUser.account.live.balance, 2800);
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;

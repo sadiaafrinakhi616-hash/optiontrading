@@ -28,6 +28,7 @@ import {
 import { resolveServerDataDir } from './dataDir.ts';
 import type { CloudKycLookupResult } from './firestoreRestHydrate.ts';
 import { decodePendingTradesJson } from '../shared/firestorePayload.ts';
+import { computeAvailableLiveBalance } from '../shared/quotexPersistence.ts';
 
 export interface WalletLedger {
   balance: number;
@@ -952,5 +953,96 @@ export function mergeCloudUserSubcollectionsIntoLocal(
     saveUsersToDisk();
   }
   return changed;
+}
+
+export interface QuotexUserImportItem {
+  uid: string;
+  email?: string;
+  displayName?: string;
+  country?: string;
+  balance: number;
+  wins: number;
+  losses: number;
+  totalTurnover: number;
+  totalProfit: number;
+  updatedAtMs?: number;
+}
+
+export function mergeQuotexUsersIntoLocal(
+  quotexUsers: readonly QuotexUserImportItem[],
+  firebaseUidByEmail?: ReadonlyMap<string, string>,
+  options: { save?: boolean } = { save: true }
+): { updated: number } {
+  if (!Array.isArray(quotexUsers) || quotexUsers.length === 0) {
+    return { updated: 0 };
+  }
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const emailByUid = new Map<string, string>();
+  if (firebaseUidByEmail) {
+    for (const [em, uid] of firebaseUidByEmail.entries()) {
+      emailByUid.set(uid, em);
+    }
+  }
+
+  let updated = 0;
+  for (const q of quotexUsers) {
+    if (!q || typeof q.uid !== 'string' || !q.uid.trim()) continue;
+    const rawEmail =
+      typeof q.email === 'string' && q.email.includes('@')
+        ? q.email
+        : emailByUid.get(q.uid);
+    if (!rawEmail) continue;
+
+    const matched = findUserByEmail(rawEmail);
+    if (!matched) continue;
+
+    const qBalance =
+      typeof q.balance === 'number' && Number.isFinite(q.balance) && q.balance >= 0
+        ? round2(q.balance)
+        : null;
+    if (qBalance === null) continue;
+
+    const qWins = typeof q.wins === 'number' && Number.isFinite(q.wins) ? q.wins : 0;
+    const qLosses = typeof q.losses === 'number' && Number.isFinite(q.losses) ? q.losses : 0;
+    const qTurnover =
+      typeof q.totalTurnover === 'number' && Number.isFinite(q.totalTurnover)
+        ? q.totalTurnover
+        : 0;
+    const qUpdatedAt =
+      typeof q.updatedAtMs === 'number' && Number.isFinite(q.updatedAtMs) && q.updatedAtMs >= 0
+        ? q.updatedAtMs
+        : 0;
+
+    const qHasTrades = qWins + qLosses > 0 || qTurnover > 0;
+    const qHasActivity = qHasTrades || qBalance > 0;
+    if (!qHasActivity) continue;
+
+    const localLedgerAt = matched.account.ledgerUpdatedAt ?? 0;
+    const localHasDebit = hasRealLiveDebitOrTradeActivity(matched.account);
+    const localZeroUntouched = matched.account.live.balance === 0 && !localHasDebit;
+    const availableBalance = computeAvailableLiveBalance(
+      qBalance,
+      matched.account.live.activeTrades
+    );
+
+    if (localZeroUntouched && availableBalance > 0) {
+      matched.account.live.balance = availableBalance;
+      matched.account.ledgerUpdatedAt = Math.max(localLedgerAt, qUpdatedAt);
+      updated += 1;
+    } else if (
+      qUpdatedAt > localLedgerAt &&
+      (availableBalance > 0 || qHasTrades || localHasDebit) &&
+      matched.account.live.balance !== availableBalance
+    ) {
+      matched.account.live.balance = availableBalance;
+      matched.account.ledgerUpdatedAt = Math.max(localLedgerAt, qUpdatedAt);
+      updated += 1;
+    }
+  }
+
+  if (updated > 0 && options.save !== false) {
+    saveUsersToDisk();
+  }
+  return { updated };
 }
 

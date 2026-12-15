@@ -242,17 +242,16 @@ export function computeAtomicQuotexSettlement(
       ? input.existingDailyBalance
       : null;
 
+  const otherDeducted =
+    typeof input.otherOpenDeductedStakes === 'number' &&
+    Number.isFinite(input.otherOpenDeductedStakes) &&
+    input.otherOpenDeductedStakes > 0
+      ? input.otherOpenDeductedStakes
+      : 0;
+
   const initialOpeningBalance = stakeAlreadyDeducted
-    ? roundUsd(
-        currentBalance +
-          amount +
-          (typeof input.otherOpenDeductedStakes === 'number' &&
-          Number.isFinite(input.otherOpenDeductedStakes) &&
-          input.otherOpenDeductedStakes > 0
-            ? input.otherOpenDeductedStakes
-            : 0)
-      )
-    : currentBalance;
+    ? roundUsd(currentBalance + amount + otherDeducted)
+    : roundUsd(currentBalance + otherDeducted);
 
   const nextDailyBalance: Omit<DailyBalanceDoc, 'createdAtMs' | 'updatedAtMs'> = {
     dateKey,
@@ -351,3 +350,39 @@ export function quotexUsersToLeaderboardEntries(
     };
   });
 }
+
+export function reconcileDailyBalancesFromClosedTrades(
+  closedTrades: readonly ClosedTrade[],
+  currentSettledBalance: number
+): DailyBalanceDoc[] {
+  if (closedTrades.length === 0) return [];
+  const byDate = new Map<string, { netPnl: number; tradesCount: number }>();
+  for (const t of closedTrades) {
+    const dateKey = getUtcDateKey(t.settledAt);
+    const bucket = byDate.get(dateKey);
+    if (bucket) {
+      bucket.netPnl = roundUsd(bucket.netPnl + t.profitLoss);
+      bucket.tradesCount += 1;
+    } else {
+      byDate.set(dateKey, { netPnl: roundUsd(t.profitLoss), tradesCount: 1 });
+    }
+  }
+  const sortedDatesDesc = Array.from(byDate.keys()).sort((a, b) => b.localeCompare(a));
+  const rows: DailyBalanceDoc[] = [];
+  let rollingClosing = roundUsd(Math.max(0, currentSettledBalance));
+  for (const dateKey of sortedDatesDesc) {
+    const bucket = byDate.get(dateKey)!;
+    const netPnl = roundUsd(bucket.netPnl);
+    const openingBalance = roundUsd(Math.max(0, rollingClosing - netPnl));
+    rows.push({
+      dateKey,
+      openingBalance,
+      closingBalance: rollingClosing,
+      netPnl,
+      tradesCount: bucket.tradesCount,
+    });
+    rollingClosing = openingBalance;
+  }
+  return rows;
+}
+
