@@ -1315,8 +1315,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       applySupabaseCheckResult(res);
       setDbSetupMsg(
         nextCfg.configured
-          ? 'Cleared custom browser credentials; reverted to environment Supabase config.'
-          : 'Cleared saved Supabase credentials from this browser.'
+          ? 'Cleared custom browser credentials; reverted to built-in/environment Supabase config.'
+          : 'Cleared custom browser keys; Project URL defaulted cleanly.'
       );
     } finally {
       setDbSetupBusy(false);
@@ -2374,6 +2374,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 deltaUsd: totalCredited,
                 displayName: data.exportTrader.fullName,
                 country: data.exportTrader.country,
+                idempotencyKey: `deposit_approve:${data.request.id}`,
               })
             );
           }
@@ -2465,6 +2466,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 deltaUsd: data.request.amount,
                 displayName: data.exportTrader.fullName,
                 country: data.exportTrader.country,
+                idempotencyKey: `withdraw_reject_refund:${data.request.id}`,
               })
             );
           }
@@ -7022,7 +7024,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       ? 'Saved Browser Setup (localStorage)'
                       : currentSupabaseCfg.source === 'env'
                         ? 'Environment (VITE_SUPABASE_*)'
-                        : 'Not set'}
+                        : currentSupabaseCfg.source === 'default' && currentSupabaseCfg.configured
+                          ? 'Default Config'
+                          : currentSupabaseCfg.source === 'default'
+                            ? 'Default Project URL (Anon Key required)'
+                            : 'Not set'}
                   </span>
                 </p>
               </div>

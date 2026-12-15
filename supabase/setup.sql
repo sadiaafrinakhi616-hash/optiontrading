@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   id text PRIMARY KEY,
   email text UNIQUE,
   display_name text NOT NULL DEFAULT 'Trader',
+  role text NOT NULL DEFAULT 'user',
   country text NOT NULL DEFAULT 'BD',
   phone text NOT NULL DEFAULT '',
   date_of_birth text NOT NULL DEFAULT '',
@@ -20,14 +21,23 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   losses integer NOT NULL DEFAULT 0,
   pending_live_trades jsonb NOT NULL DEFAULT '[]'::jsonb,
   deposited_method_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  opened_trade_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  applied_wallet_keys jsonb NOT NULL DEFAULT '[]'::jsonb,
   is_public_leaderboard boolean NOT NULL DEFAULT true,
   ledger_updated_at bigint NOT NULL DEFAULT 0,
+  last_seen_at bigint NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'user';
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS opened_trade_ids jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS applied_wallet_keys jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_seen_at bigint NOT NULL DEFAULT 0;
+
 CREATE INDEX IF NOT EXISTS idx_profiles_email ON public.profiles (email);
 CREATE INDEX IF NOT EXISTS idx_profiles_updated_at ON public.profiles (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_profiles_last_seen_at ON public.profiles (last_seen_at DESC);
 
 -- 2. Immutable Settled Trades
 CREATE TABLE IF NOT EXISTS public.trades (
@@ -184,14 +194,17 @@ CREATE TABLE IF NOT EXISTS public.affiliate_attributions (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- 10. Atomic Live Trade Open, Settlement & Wallet RPC Functions
+-- 10. Atomic Live Trade Open, Settlement, Wallet & Session Sync RPC Functions
+DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric);
+
 CREATE OR REPLACE FUNCTION public.open_live_trade_atomic(
   p_user_id text,
   p_amount numeric,
   p_display_name text DEFAULT 'Trader',
   p_country text DEFAULT 'BD',
   p_email text DEFAULT NULL,
-  p_seed_balance numeric DEFAULT 0
+  p_seed_balance numeric DEFAULT 0,
+  p_trade_id text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -203,11 +216,13 @@ DECLARE
   v_clean_name text;
   v_clean_country text;
   v_clean_email text;
+  v_clean_trade_id text;
   v_safe_amount numeric;
   v_current_balance numeric;
   v_new_balance numeric;
   v_now_ms bigint;
   v_was_inserted boolean := false;
+  v_next_opened_ids jsonb;
 BEGIN
   IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
     RETURN jsonb_build_object('ok', true, 'probe', true);
@@ -217,6 +232,7 @@ BEGIN
   v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
   v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
   v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
+  v_clean_trade_id := NULLIF(trim(coalesce(p_trade_id, '')), '');
   v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
   v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
 
@@ -242,15 +258,18 @@ BEGIN
   IF NOT FOUND THEN
     v_was_inserted := true;
     INSERT INTO public.profiles (
-      id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+      id, email, display_name, role, country, active_mode, demo_balance, live_balance, ledger_updated_at, last_seen_at
     )
     VALUES (
       v_target_user_id,
       v_clean_email,
       v_clean_name,
+      'user',
       v_clean_country,
       'LIVE',
+      10000,
       round(greatest(0, coalesce(p_seed_balance, 0))::numeric, 2),
+      v_now_ms,
       v_now_ms
     )
     ON CONFLICT DO NOTHING;
@@ -264,6 +283,24 @@ BEGIN
     FOR UPDATE;
     IF FOUND THEN
       v_target_user_id := v_profile.id;
+    END IF;
+  END IF;
+
+  -- Idempotency guard: never deduct the same trade stake twice
+  IF v_clean_trade_id IS NOT NULL THEN
+    IF EXISTS (SELECT 1 FROM public.trades WHERE id = v_clean_trade_id)
+       OR coalesce(v_profile.opened_trade_ids, '[]'::jsonb) @> jsonb_build_array(v_clean_trade_id)
+       OR EXISTS (
+         SELECT 1
+         FROM jsonb_array_elements(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) AS elem
+         WHERE elem->>'id' = v_clean_trade_id
+       ) THEN
+      RETURN jsonb_build_object(
+        'ok', true,
+        'already_opened', true,
+        'new_balance', round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2),
+        'profile', to_jsonb(v_profile)
+      );
     END IF;
   END IF;
 
@@ -291,6 +328,21 @@ BEGIN
 
   v_new_balance := round(greatest(0, v_current_balance - v_safe_amount)::numeric, 2);
 
+  IF v_clean_trade_id IS NOT NULL THEN
+    SELECT coalesce(jsonb_agg(val ORDER BY ord), '[]'::jsonb)
+    INTO v_next_opened_ids
+    FROM (
+      SELECT val, ord
+      FROM jsonb_array_elements(
+        coalesce(v_profile.opened_trade_ids, '[]'::jsonb) || jsonb_build_array(v_clean_trade_id)
+      ) WITH ORDINALITY AS t(val, ord)
+      ORDER BY ord DESC
+      LIMIT 100
+    ) sub;
+  ELSE
+    v_next_opened_ids := coalesce(v_profile.opened_trade_ids, '[]'::jsonb);
+  END IF;
+
   UPDATE public.profiles
   SET
     email = CASE
@@ -306,13 +358,16 @@ BEGIN
     display_name = v_clean_name,
     country = v_clean_country,
     live_balance = v_new_balance,
+    opened_trade_ids = v_next_opened_ids,
     ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_now_ms),
+    last_seen_at = greatest(coalesce(last_seen_at, 0), v_now_ms),
     updated_at = now()
   WHERE id = v_target_user_id
   RETURNING * INTO v_profile;
 
   RETURN jsonb_build_object(
     'ok', true,
+    'already_opened', false,
     'new_balance', v_new_balance,
     'profile', to_jsonb(v_profile)
   );
@@ -628,12 +683,15 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.apply_wallet_delta_atomic(text, numeric, text, text, text);
+
 CREATE OR REPLACE FUNCTION public.apply_wallet_delta_atomic(
   p_user_id text,
   p_delta numeric,
   p_email text DEFAULT NULL,
   p_display_name text DEFAULT 'Trader',
-  p_country text DEFAULT 'BD'
+  p_country text DEFAULT 'BD',
+  p_idempotency_key text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -645,9 +703,11 @@ DECLARE
   v_clean_email text;
   v_clean_name text;
   v_clean_country text;
+  v_clean_key text;
   v_base numeric;
   v_new numeric;
   v_now_ms bigint;
+  v_next_keys jsonb;
 BEGIN
   IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
     RETURN jsonb_build_object('ok', true, 'probe', true);
@@ -657,6 +717,7 @@ BEGIN
   v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
   v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
   v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
+  v_clean_key := NULLIF(trim(coalesce(p_idempotency_key, '')), '');
   v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
 
   SELECT * INTO v_profile FROM public.profiles WHERE id = v_target_user_id FOR UPDATE;
@@ -676,15 +737,19 @@ BEGIN
 
   IF NOT FOUND THEN
     INSERT INTO public.profiles (
-      id, email, display_name, country, active_mode, live_balance, ledger_updated_at
+      id, email, display_name, role, country, active_mode, demo_balance, live_balance, applied_wallet_keys, ledger_updated_at, last_seen_at
     )
     VALUES (
       v_target_user_id,
       v_clean_email,
       v_clean_name,
+      'user',
       v_clean_country,
       'LIVE',
+      10000,
       round(greatest(0, coalesce(p_delta, 0))::numeric, 2),
+      CASE WHEN v_clean_key IS NOT NULL THEN jsonb_build_array(v_clean_key) ELSE '[]'::jsonb END,
+      v_now_ms,
       v_now_ms
     )
     ON CONFLICT DO NOTHING;
@@ -699,6 +764,18 @@ BEGIN
 
     RETURN jsonb_build_object(
       'ok', true,
+      'already_applied', false,
+      'new_balance', round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2),
+      'profile', to_jsonb(v_profile)
+    );
+  END IF;
+
+  -- Idempotency guard: prevent duplicate deposit credits or duplicate withdrawal refunds
+  IF v_clean_key IS NOT NULL
+     AND coalesce(v_profile.applied_wallet_keys, '[]'::jsonb) @> jsonb_build_array(v_clean_key) THEN
+    RETURN jsonb_build_object(
+      'ok', true,
+      'already_applied', true,
       'new_balance', round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2),
       'profile', to_jsonb(v_profile)
     );
@@ -707,17 +784,197 @@ BEGIN
   v_base := round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2);
   v_new := round(greatest(0, v_base + coalesce(p_delta, 0))::numeric, 2);
 
+  IF v_clean_key IS NOT NULL THEN
+    SELECT coalesce(jsonb_agg(val ORDER BY ord), '[]'::jsonb)
+    INTO v_next_keys
+    FROM (
+      SELECT val, ord
+      FROM jsonb_array_elements(
+        coalesce(v_profile.applied_wallet_keys, '[]'::jsonb) || jsonb_build_array(v_clean_key)
+      ) WITH ORDINALITY AS t(val, ord)
+      ORDER BY ord DESC
+      LIMIT 100
+    ) sub;
+  ELSE
+    v_next_keys := coalesce(v_profile.applied_wallet_keys, '[]'::jsonb);
+  END IF;
+
   UPDATE public.profiles
   SET
     live_balance = v_new,
+    applied_wallet_keys = v_next_keys,
     ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_now_ms),
+    last_seen_at = greatest(coalesce(last_seen_at, 0), v_now_ms),
     updated_at = now()
   WHERE id = v_target_user_id
   RETURNING * INTO v_profile;
 
   RETURN jsonb_build_object(
     'ok', true,
+    'already_applied', false,
     'new_balance', v_new,
+    'profile', to_jsonb(v_profile)
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.sync_user_session_state_atomic(
+  p_user_id text,
+  p_email text DEFAULT NULL,
+  p_display_name text DEFAULT NULL,
+  p_country text DEFAULT NULL,
+  p_active_mode text DEFAULT NULL,
+  p_demo_balance numeric DEFAULT NULL,
+  p_pending_live_trades jsonb DEFAULT NULL,
+  p_deposited_method_ids jsonb DEFAULT NULL,
+  p_ledger_updated_at bigint DEFAULT 0,
+  p_last_seen_at bigint DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_profile public.profiles%ROWTYPE;
+  v_target_user_id text;
+  v_clean_email text;
+  v_clean_name text;
+  v_clean_country text;
+  v_clean_mode text;
+  v_now_ms bigint;
+  v_incoming_ts bigint;
+  v_can_overwrite_state boolean;
+  v_filtered_pending jsonb;
+BEGIN
+  IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
+    RETURN jsonb_build_object('ok', true, 'probe', true);
+  END IF;
+
+  v_target_user_id := trim(p_user_id);
+  v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
+  v_clean_name := NULLIF(trim(coalesce(p_display_name, '')), '');
+  v_clean_country := NULLIF(trim(coalesce(p_country, '')), '');
+  v_clean_mode := CASE
+    WHEN upper(trim(coalesce(p_active_mode, ''))) IN ('LIVE', 'DEMO') THEN upper(trim(p_active_mode))
+    ELSE NULL
+  END;
+  v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
+  v_incoming_ts := greatest(0, coalesce(p_ledger_updated_at, 0));
+
+  SELECT * INTO v_profile FROM public.profiles WHERE id = v_target_user_id FOR UPDATE;
+  IF NOT FOUND AND v_clean_email IS NOT NULL THEN
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE lower(email) = v_clean_email
+    ORDER BY (ledger_updated_at > 0 OR live_balance > 0 OR wins + losses > 0) DESC,
+             ledger_updated_at DESC,
+             updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+    IF FOUND THEN
+      v_target_user_id := v_profile.id;
+    END IF;
+  END IF;
+
+  IF NOT FOUND THEN
+    INSERT INTO public.profiles (
+      id,
+      email,
+      display_name,
+      role,
+      country,
+      active_mode,
+      demo_balance,
+      live_balance,
+      pending_live_trades,
+      deposited_method_ids,
+      ledger_updated_at,
+      last_seen_at
+    )
+    VALUES (
+      v_target_user_id,
+      v_clean_email,
+      coalesce(v_clean_name, 'Trader'),
+      'user',
+      coalesce(v_clean_country, 'BD'),
+      coalesce(v_clean_mode, 'DEMO'),
+      round(greatest(0, coalesce(p_demo_balance, 10000))::numeric, 2),
+      0,
+      coalesce(p_pending_live_trades, '[]'::jsonb),
+      coalesce(p_deposited_method_ids, '[]'::jsonb),
+      v_incoming_ts,
+      greatest(v_now_ms, coalesce(p_last_seen_at, 0))
+    )
+    ON CONFLICT DO NOTHING;
+
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE id = v_target_user_id
+       OR (v_clean_email IS NOT NULL AND lower(email) = v_clean_email)
+    ORDER BY (id = v_target_user_id) DESC, ledger_updated_at DESC
+    LIMIT 1
+    FOR UPDATE;
+
+    RETURN jsonb_build_object(
+      'ok', true,
+      'created', true,
+      'profile', to_jsonb(v_profile)
+    );
+  END IF;
+
+  -- Monotonic state guard: never allow an older client snapshot to overwrite newer DB state,
+  -- and NEVER touch live_balance, total_profit, wins, or losses here.
+  v_can_overwrite_state := (v_incoming_ts >= coalesce(v_profile.ledger_updated_at, 0));
+
+  IF p_pending_live_trades IS NOT NULL AND v_can_overwrite_state THEN
+    SELECT coalesce(jsonb_agg(elem), '[]'::jsonb)
+    INTO v_filtered_pending
+    FROM jsonb_array_elements(p_pending_live_trades) AS elem
+    WHERE NOT EXISTS (
+      SELECT 1 FROM public.trades t WHERE t.id = (elem->>'id')
+    );
+  ELSE
+    v_filtered_pending := coalesce(v_profile.pending_live_trades, '[]'::jsonb);
+  END IF;
+
+  UPDATE public.profiles
+  SET
+    email = CASE
+      WHEN v_clean_email IS NOT NULL
+       AND coalesce(lower(trim(email)), '') <> v_clean_email
+       AND NOT EXISTS (
+         SELECT 1 FROM public.profiles p2
+         WHERE p2.id <> v_target_user_id AND lower(p2.email) = v_clean_email
+       )
+      THEN v_clean_email
+      ELSE email
+    END,
+    display_name = coalesce(v_clean_name, display_name),
+    country = coalesce(v_clean_country, country),
+    active_mode = CASE
+      WHEN v_can_overwrite_state AND v_clean_mode IS NOT NULL THEN v_clean_mode
+      ELSE active_mode
+    END,
+    demo_balance = CASE
+      WHEN v_can_overwrite_state AND p_demo_balance IS NOT NULL
+      THEN round(greatest(0, p_demo_balance)::numeric, 2)
+      ELSE demo_balance
+    END,
+    pending_live_trades = v_filtered_pending,
+    deposited_method_ids = CASE
+      WHEN v_can_overwrite_state AND p_deposited_method_ids IS NOT NULL THEN p_deposited_method_ids
+      ELSE deposited_method_ids
+    END,
+    ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_incoming_ts),
+    last_seen_at = greatest(coalesce(last_seen_at, 0), v_now_ms, coalesce(p_last_seen_at, 0)),
+    updated_at = now()
+  WHERE id = v_target_user_id
+  RETURNING * INTO v_profile;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'created', false,
+    'applied_state', v_can_overwrite_state,
     'profile', to_jsonb(v_profile)
   );
 END;

@@ -680,6 +680,7 @@ export async function ensureSupabaseUserInitialized(params: {
   displayName: string;
   country?: string;
   seedInitialBalance?: number;
+  seedDemoBalance?: number;
 }): Promise<QuotexUserDoc | null> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) return null;
@@ -701,30 +702,55 @@ export async function ensureSupabaseUserInitialized(params: {
     const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
     const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
     const initialBalance = roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0));
+    const initialDemo =
+      typeof params.seedDemoBalance === 'number' && Number.isFinite(params.seedDemoBalance)
+        ? roundUsd(Math.max(0, params.seedDemoBalance))
+        : 10000;
     const nowMs = Date.now();
+
+    const insertRow = {
+      id: params.uid.trim(),
+      email: cleanEmail ?? null,
+      display_name: cleanName,
+      role: 'user',
+      country: cleanCountry,
+      active_mode: 'DEMO',
+      demo_balance: initialDemo,
+      live_balance: initialBalance,
+      is_public_leaderboard: true,
+      ledger_updated_at: nowMs,
+      last_seen_at: nowMs,
+      updated_at: new Date().toISOString(),
+    };
 
     const { data, error } = await client
       .from('profiles')
-      .upsert(
-        {
-          id: params.uid.trim(),
-          email: cleanEmail ?? null,
-          display_name: cleanName,
-          country: cleanCountry,
-          active_mode: 'DEMO',
-          demo_balance: 10000,
-          live_balance: initialBalance,
-          is_public_leaderboard: true,
-          ledger_updated_at: nowMs,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      )
+      .upsert(insertRow, { onConflict: 'id', ignoreDuplicates: true })
       .select('*')
       .maybeSingle();
 
-    if (error || !data) {
-      // Fallback re-query in case email unique constraint hit on concurrent write
+    if (error) {
+      // Fallback for older schemas missing `role` or `last_seen_at` columns
+      const minimalRow = {
+        id: params.uid.trim(),
+        email: cleanEmail ?? null,
+        display_name: cleanName,
+        country: cleanCountry,
+        active_mode: 'DEMO',
+        demo_balance: initialDemo,
+        live_balance: initialBalance,
+        is_public_leaderboard: true,
+        ledger_updated_at: nowMs,
+        updated_at: new Date().toISOString(),
+      };
+      await client
+        .from('profiles')
+        .upsert(minimalRow, { onConflict: 'id', ignoreDuplicates: true });
+      const retryRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+      return profileRowToQuotexUser(retryRow);
+    }
+
+    if (!data) {
       const retryRow = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
       return profileRowToQuotexUser(retryRow);
     }
@@ -742,6 +768,7 @@ export async function openLiveTradeInSupabase(params: {
   email?: string;
   emailVerified?: boolean;
   seedInitialBalance?: number;
+  tradeId?: string;
 }): Promise<OpenLiveTradeSupabaseResult> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) {
@@ -754,14 +781,30 @@ export async function openLiveTradeInSupabase(params: {
     const targetUserId =
       typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
 
-    const { data, error } = await client.rpc('open_live_trade_atomic', {
+    const baseArgs = {
       p_user_id: targetUserId,
       p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
       p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
       p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
       p_email: cleanEmail ?? null,
       p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+    };
+
+    let { data, error } = await client.rpc('open_live_trade_atomic', {
+      ...baseArgs,
+      p_trade_id: params.tradeId?.trim() || null,
     });
+
+    if (
+      error &&
+      (error.code === 'PGRST202' ||
+        error.code === '42883' ||
+        (error.message || '').toLowerCase().includes('p_trade_id'))
+    ) {
+      const fallback = await client.rpc('open_live_trade_atomic', baseArgs);
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error || !data || typeof data !== 'object') {
       return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
@@ -900,6 +943,7 @@ export async function applyWalletDeltaToSupabaseUser(params: {
   deltaUsd: number;
   displayName?: string;
   country?: string;
+  idempotencyKey?: string;
 }): Promise<number | null> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) return null;
@@ -910,14 +954,28 @@ export async function applyWalletDeltaToSupabaseUser(params: {
   const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
 
   try {
-    // Prefer atomic SQL RPC when deployed so concurrent trades/withdrawals cannot race
-    const { data: rpcData, error: rpcErr } = await client.rpc('apply_wallet_delta_atomic', {
+    const baseArgs = {
       p_user_id: params.uid.trim(),
       p_delta: delta,
       p_email: cleanEmail ?? null,
       p_display_name: cleanName,
       p_country: cleanCountry,
+    };
+    // Prefer atomic SQL RPC when deployed so concurrent trades/withdrawals cannot race
+    let { data: rpcData, error: rpcErr } = await client.rpc('apply_wallet_delta_atomic', {
+      ...baseArgs,
+      p_idempotency_key: params.idempotencyKey?.trim() || null,
     });
+    if (
+      rpcErr &&
+      (rpcErr.code === 'PGRST202' ||
+        rpcErr.code === '42883' ||
+        (rpcErr.message || '').toLowerCase().includes('p_idempotency_key'))
+    ) {
+      const fallback = await client.rpc('apply_wallet_delta_atomic', baseArgs);
+      rpcData = fallback.data;
+      rpcErr = fallback.error;
+    }
     if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as { ok?: unknown }).ok === true) {
       return roundUsd(Math.max(0, toNum((rpcData as { new_balance?: unknown }).new_balance, 0)));
     }
@@ -1080,6 +1138,94 @@ export async function loadUserProfileSnapshotFromSupabase(
     return { quotexUser, account, profile };
   } catch {
     return { quotexUser: null, account: null, profile: null };
+  }
+}
+
+export async function syncSessionStateAtomicallyInSupabase(params: {
+  uid: string;
+  email?: string;
+  displayName?: string;
+  country?: string;
+  activeMode?: AccountMode;
+  demoBalance?: number;
+  pendingLiveTrades?: readonly ActiveTrade[];
+  depositedMethodIds?: readonly string[];
+  ledgerUpdatedAt?: number;
+  lastSeenAt?: number;
+  excludeTradeIds?: readonly string[];
+}): Promise<CloudRestoredUserAccount | null> {
+  const client = getSupabaseClient();
+  const cleanUid = params.uid?.trim();
+  const cleanEmail = normalizeEmail(params.email);
+  if (!client || (!cleanUid && !cleanEmail)) return null;
+
+  const nowMs = Date.now();
+  const incomingLedgerAt =
+    typeof params.ledgerUpdatedAt === 'number' && Number.isFinite(params.ledgerUpdatedAt)
+      ? Math.max(0, Math.floor(params.ledgerUpdatedAt))
+      : nowMs;
+  const lastSeenMs =
+    typeof params.lastSeenAt === 'number' && Number.isFinite(params.lastSeenAt)
+      ? Math.max(nowMs, Math.floor(params.lastSeenAt))
+      : nowMs;
+  const excluded = new Set(params.excludeTradeIds ?? []);
+  const cleanedPending = Array.isArray(params.pendingLiveTrades)
+    ? params.pendingLiveTrades
+        .filter((t) => t && t.id && !excluded.has(t.id))
+        .slice(0, 30)
+        .map((t) => ({ ...t, stakeDeducted: true }))
+    : null;
+  const cleanedMethods = Array.isArray(params.depositedMethodIds)
+    ? Array.from(new Set(params.depositedMethodIds)).slice(0, 20)
+    : null;
+  const safeDemo =
+    typeof params.demoBalance === 'number' && Number.isFinite(params.demoBalance)
+      ? roundUsd(Math.max(0, params.demoBalance))
+      : null;
+
+  try {
+    const { data, error } = await client.rpc('sync_user_session_state_atomic', {
+      p_user_id: cleanUid || cleanEmail || '',
+      p_email: cleanEmail ?? null,
+      p_display_name: params.displayName ? params.displayName.trim().slice(0, 80) : null,
+      p_country: params.country ? params.country.trim().slice(0, 60) : null,
+      p_active_mode: params.activeMode ?? null,
+      p_demo_balance: safeDemo,
+      p_pending_live_trades: cleanedPending,
+      p_deposited_method_ids: cleanedMethods,
+      p_ledger_updated_at: incomingLedgerAt,
+      p_last_seen_at: lastSeenMs,
+    });
+
+    if (!error && data && typeof data === 'object' && (data as { ok?: unknown }).ok === true) {
+      const profile = (data as { profile?: Record<string, unknown> }).profile;
+      return profileRowToUserAccount(profile);
+    }
+
+    // Fallback if sync_user_session_state_atomic RPC is not yet deployed:
+    // Monotonic non-live-balance PATCH on profiles (never overwrites live_balance).
+    const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
+    if (!existingRow || typeof existingRow.id !== 'string') return null;
+    const existingLedgerAt = Math.max(0, Math.floor(toNum(existingRow.ledger_updated_at, 0)));
+    const patchPayload: Record<string, unknown> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (incomingLedgerAt >= existingLedgerAt) {
+      if (params.activeMode) patchPayload.active_mode = params.activeMode === 'LIVE' ? 'LIVE' : 'DEMO';
+      if (safeDemo !== null) patchPayload.demo_balance = safeDemo;
+      if (cleanedPending !== null) patchPayload.pending_live_trades = cleanedPending;
+      if (cleanedMethods !== null) patchPayload.deposited_method_ids = cleanedMethods;
+      patchPayload.ledger_updated_at = Math.max(existingLedgerAt, incomingLedgerAt);
+    }
+    const { data: patched } = await client
+      .from('profiles')
+      .update(patchPayload)
+      .eq('id', existingRow.id)
+      .select('*')
+      .maybeSingle();
+    return patched ? profileRowToUserAccount(patched as Record<string, unknown>) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -2629,6 +2775,71 @@ function matchesRealtimeRow(
   return false;
 }
 
+function profileMeaningfulSignature(row: Record<string, unknown> | undefined): string {
+  if (!row || typeof row !== 'object') return '';
+  const pendingIds = Array.isArray(row.pending_live_trades)
+    ? row.pending_live_trades
+        .map((t) =>
+          t && typeof t === 'object' && typeof (t as { id?: unknown }).id === 'string'
+            ? (t as { id: string }).id
+            : ''
+        )
+        .filter(Boolean)
+        .join(',')
+    : typeof row.pending_live_trades === 'string'
+      ? row.pending_live_trades
+      : '';
+  const depIds = Array.isArray(row.deposited_method_ids)
+    ? row.deposited_method_ids.join(',')
+    : '';
+  return [
+    String(row.live_balance ?? ''),
+    String(row.demo_balance ?? ''),
+    String(row.active_mode ?? ''),
+    String(row.total_profit ?? ''),
+    String(row.total_turnover ?? ''),
+    String(row.wins ?? ''),
+    String(row.losses ?? ''),
+    String(row.kyc_status ?? ''),
+    String(row.display_name ?? ''),
+    String(row.country ?? ''),
+    String(row.is_public_leaderboard ?? ''),
+    pendingIds,
+    depIds,
+  ].join('|');
+}
+
+function createProfileMeaningfulFilter(
+  extraPredicate?: (payload: {
+    new?: Record<string, unknown>;
+    old?: Record<string, unknown>;
+  }) => boolean
+) {
+  const sigById = new Map<string, string>();
+  return {
+    seed(rows: readonly Record<string, unknown>[]) {
+      for (const r of rows) {
+        const id = typeof r.id === 'string' ? r.id.trim() : '';
+        if (id) sigById.set(id, profileMeaningfulSignature(r));
+      }
+    },
+    shouldTrigger(payload: { new?: Record<string, unknown>; old?: Record<string, unknown> }) {
+      if (extraPredicate && !extraPredicate(payload)) return false;
+      const row = payload.new;
+      if (!row || typeof row !== 'object') return true;
+      const id = typeof row.id === 'string' ? row.id.trim() : '';
+      if (!id) return true;
+      const nextSig = profileMeaningfulSignature(row);
+      const prevSig = sigById.get(id);
+      if (prevSig !== undefined && prevSig === nextSig) {
+        return false;
+      }
+      sigById.set(id, nextSig);
+      return true;
+    },
+  };
+}
+
 export function subscribeSupabaseUserRealtime(
   params: { uid: string; email?: string },
   onDoc: (userDoc: QuotexUserDoc) => void,
@@ -2641,14 +2852,18 @@ export function subscribeSupabaseUserRealtime(
   if (!client || (!cleanUid && !cleanEmail)) return () => {};
 
   const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
+  const sigFilter = createProfileMeaningfulFilter((payload) =>
+    matchesRealtimeRow(payload, knownIds, canonEmail)
+  );
 
   const refresh = async () => {
     try {
-      const { primary: row, allIds } = await resolveProfileRows(client, {
+      const { primary: row, allRows, allIds } = await resolveProfileRows(client, {
         uid: params.uid,
         email: params.email,
       });
       for (const id of allIds) knownIds.add(id);
+      sigFilter.seed(allRows);
       if (!row) return;
       const qUser = profileRowToQuotexUser(row);
       if (qUser) onDoc(qUser);
@@ -2667,7 +2882,7 @@ export function subscribeSupabaseUserRealtime(
       void refresh();
     },
     undefined,
-    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail)
+    (payload) => sigFilter.shouldTrigger(payload)
   );
 }
 
@@ -2804,6 +3019,8 @@ export function subscribeSupabaseLeaderboardUsersRealtime(
   const client = getSupabaseClient();
   if (!client) return () => {};
 
+  const sigFilter = createProfileMeaningfulFilter();
+
   const refresh = async () => {
     try {
       const { data, error } = await client
@@ -2813,6 +3030,7 @@ export function subscribeSupabaseLeaderboardUsersRealtime(
         .order('total_profit', { ascending: false })
         .limit(50);
       if (error || !Array.isArray(data)) return;
+      sigFilter.seed(data as Record<string, unknown>[]);
       const out: QuotexUserDoc[] = [];
       for (const row of data as Record<string, unknown>[]) {
         const parsed = profileRowToQuotexUser(row);
@@ -2825,9 +3043,15 @@ export function subscribeSupabaseLeaderboardUsersRealtime(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'profiles', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'profiles',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => sigFilter.shouldTrigger(payload)
+  );
 }
 
 export function subscribePlatformSettingsFromSupabase(
@@ -2945,6 +3169,8 @@ export function subscribeAdminUsersFromSupabase(
   const client = getSupabaseClient();
   if (!client) return () => {};
 
+  const sigFilter = createProfileMeaningfulFilter();
+
   const refresh = async () => {
     try {
       const users = await loadAdminUsersFromSupabase();
@@ -2955,9 +3181,15 @@ export function subscribeAdminUsersFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'profiles', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'profiles',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => sigFilter.shouldTrigger(payload)
+  );
 }
 
 export function subscribeAdminUserAccountsFromSupabase(
@@ -2965,6 +3197,8 @@ export function subscribeAdminUserAccountsFromSupabase(
 ): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
+
+  const sigFilter = createProfileMeaningfulFilter();
 
   const refresh = async () => {
     try {
@@ -2976,9 +3210,15 @@ export function subscribeAdminUserAccountsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'profiles', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'profiles',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => sigFilter.shouldTrigger(payload)
+  );
 }
 
 export function subscribeAdminQuotexUsersRealtimeFromSupabase(
@@ -2986,6 +3226,8 @@ export function subscribeAdminQuotexUsersRealtimeFromSupabase(
 ): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
+
+  const sigFilter = createProfileMeaningfulFilter();
 
   const refresh = async () => {
     try {
@@ -2997,9 +3239,15 @@ export function subscribeAdminQuotexUsersRealtimeFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'profiles', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'profiles',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => sigFilter.shouldTrigger(payload)
+  );
 }
 
 export function subscribeWalletRequestsFromSupabase(

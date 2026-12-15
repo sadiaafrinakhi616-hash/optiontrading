@@ -21,12 +21,13 @@ import {
 } from '../shared/trading.ts';
 
 const REST_TIMEOUT_MS = 4500;
+export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
 
 export function getServerSupabaseConfig(): { url: string; anonKey: string; configured: boolean } {
   const url = (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
-    ''
+    DEFAULT_SUPABASE_URL
   )
     .trim()
     .replace(/\/+$/, '');
@@ -608,6 +609,265 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
       withdrawals,
       transactions,
     };
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureUserProfileInSupabaseRest(params: {
+  uid: string;
+  email: string;
+  fullName?: string;
+  country?: string;
+  role?: string;
+  demoBalance?: number;
+  liveBalance?: number;
+}): Promise<Record<string, unknown> | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  const cleanId = params.uid.trim();
+  const cleanEmail = normalizeEmail(params.email);
+  if (!cleanId || !cleanEmail) return null;
+
+  const nowMs = Date.now();
+  try {
+    const existingRes = await supabaseRestFetch(
+      `profiles?or=${encodeURIComponent(
+        `(id.eq."${cleanId}",email.eq."${cleanEmail}")`
+      )}&select=*&limit=5`
+    );
+    if (existingRes && existingRes.ok) {
+      const rows = (await existingRes.json().catch(() => null)) as
+        | Record<string, unknown>[]
+        | null;
+      if (Array.isArray(rows) && rows.length > 0) {
+        return pickAuthoritativeProfileRowRest(rows);
+      }
+    }
+
+    const payload = {
+      id: cleanId,
+      email: cleanEmail,
+      display_name: (params.fullName || cleanEmail.split('@')[0] || 'Trader').trim().slice(0, 80),
+      role: (params.role || 'user').trim(),
+      country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
+      active_mode: 'DEMO',
+      demo_balance: roundUsd(Math.max(0, params.demoBalance ?? 10000)),
+      live_balance: roundUsd(Math.max(0, params.liveBalance ?? 0)),
+      is_public_leaderboard: true,
+      ledger_updated_at: nowMs,
+      last_seen_at: nowMs,
+      updated_at: new Date().toISOString(),
+    };
+    const insertRes = await supabaseRestFetch('profiles?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+      body: JSON.stringify(payload),
+    });
+    if (insertRes && insertRes.ok) {
+      const inserted = (await insertRes.json().catch(() => null)) as
+        | Record<string, unknown>[]
+        | null;
+      if (Array.isArray(inserted) && inserted.length > 0) {
+        return inserted[0];
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function applyWalletDeltaInSupabaseRest(params: {
+  uid: string;
+  email?: string;
+  deltaUsd: number;
+  displayName?: string;
+  country?: string;
+  idempotencyKey?: string;
+}): Promise<{ ok: boolean; newBalance?: number; alreadyApplied?: boolean }> {
+  if (!isServerSupabaseConfigured()) return { ok: false };
+  const cleanId = params.uid.trim();
+  if (!cleanId) return { ok: false };
+  const roundedDelta = roundUsd(params.deltaUsd);
+  const cleanEmail = normalizeEmail(params.email) ?? null;
+
+  try {
+    const rpcBody: Record<string, unknown> = {
+      p_user_id: cleanId,
+      p_delta: roundedDelta,
+      p_email: cleanEmail,
+      p_display_name: (params.displayName || 'Trader').trim().slice(0, 80),
+      p_country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
+      p_idempotency_key: params.idempotencyKey ?? null,
+    };
+    let res = await supabaseRestFetch('rpc/apply_wallet_delta_atomic', {
+      method: 'POST',
+      body: JSON.stringify(rpcBody),
+    });
+    if (res && !res.ok && res.status === 404) {
+      // Fallback for older 5-argument SQL signature before script re-run
+      delete rpcBody.p_idempotency_key;
+      res = await supabaseRestFetch('rpc/apply_wallet_delta_atomic', {
+        method: 'POST',
+        body: JSON.stringify(rpcBody),
+      });
+    }
+    if (!res || !res.ok) return { ok: false };
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data || data.ok !== true) return { ok: false };
+    return {
+      ok: true,
+      alreadyApplied: data.already_applied === true,
+      newBalance:
+        typeof data.new_balance === 'number' || typeof data.new_balance === 'string'
+          ? roundUsd(Math.max(0, toNum(data.new_balance, 0)))
+          : undefined,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function syncUserSessionStateInSupabaseRest(params: {
+  uid: string;
+  email?: string;
+  displayName?: string;
+  country?: string;
+  activeMode?: AccountMode;
+  demoBalance?: number;
+  pendingLiveTrades?: readonly ActiveTrade[];
+  depositedMethodIds?: readonly string[];
+  ledgerUpdatedAt?: number;
+  lastSeenAt?: number;
+}): Promise<boolean> {
+  if (!isServerSupabaseConfigured()) return false;
+  const cleanId = params.uid.trim();
+  if (!cleanId) return false;
+  try {
+    const res = await supabaseRestFetch('rpc/sync_user_session_state_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_user_id: cleanId,
+        p_email: normalizeEmail(params.email) ?? null,
+        p_display_name: params.displayName ? params.displayName.trim().slice(0, 80) : null,
+        p_country: params.country ? params.country.trim().toUpperCase().slice(0, 8) : null,
+        p_active_mode: params.activeMode ?? null,
+        p_demo_balance:
+          typeof params.demoBalance === 'number' && Number.isFinite(params.demoBalance)
+            ? roundUsd(Math.max(0, params.demoBalance))
+            : null,
+        p_pending_live_trades: params.pendingLiveTrades ?? null,
+        p_deposited_method_ids: params.depositedMethodIds ?? null,
+        p_ledger_updated_at: Math.max(0, Math.floor(params.ledgerUpdatedAt ?? Date.now())),
+        p_last_seen_at: Math.max(0, Math.floor(params.lastSeenAt ?? Date.now())),
+      }),
+    });
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function syncWalletRequestToSupabaseRest(
+  req: CryptoDepositRequest | CryptoWithdrawalRequest,
+  kind: 'DEPOSIT' | 'WITHDRAWAL'
+): Promise<boolean> {
+  if (!isServerSupabaseConfigured()) return false;
+  try {
+    const isDeposit = kind === 'DEPOSIT';
+    const dep = req as CryptoDepositRequest;
+    const wd = req as CryptoWithdrawalRequest;
+    const payload = {
+      id: req.id,
+      request_kind: kind,
+      user_id: req.userId,
+      user_name: req.userName,
+      user_email: req.userEmail.toLowerCase(),
+      method_id: req.methodId,
+      network: req.network,
+      address_or_wallet: isDeposit ? dep.walletAddress : wd.destinationAddress,
+      amount: roundUsd(req.amount),
+      tx_hash: isDeposit ? dep.txHash : '',
+      promo_code: isDeposit ? dep.promoCode ?? null : null,
+      bonus_percent: isDeposit ? dep.bonusPercent ?? null : null,
+      bonus_amount: isDeposit ? dep.bonusAmount ?? null : null,
+      status: req.status,
+      review_note: req.reviewNote ?? null,
+      created_at_ms: req.createdAt,
+      reviewed_at_ms: req.reviewedAt ?? null,
+      updated_at: new Date().toISOString(),
+    };
+    const res = await supabaseRestFetch('wallet_requests?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify(payload),
+    });
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
+  users: Record<string, unknown>[];
+  walletRequests: CloudRestoredWalletRequest[];
+} | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  try {
+    const [profilesRes, walletsRes] = await Promise.all([
+      supabaseRestFetch('profiles?select=*&order=updated_at.desc&limit=500'),
+      supabaseRestFetch('wallet_requests?select=*&order=created_at_ms.desc&limit=500'),
+    ]);
+    if ((!profilesRes || !profilesRes.ok) && (!walletsRes || !walletsRes.ok)) {
+      return null;
+    }
+    const users =
+      profilesRes && profilesRes.ok
+        ? ((await profilesRes.json().catch(() => [])) as Record<string, unknown>[])
+        : [];
+    const walletRows =
+      walletsRes && walletsRes.ok
+        ? ((await walletsRes.json().catch(() => [])) as Record<string, unknown>[])
+        : [];
+
+    const walletRequests: CloudRestoredWalletRequest[] = [];
+    for (const row of walletRows) {
+      const id = typeof row.id === 'string' ? row.id.trim() : '';
+      const userId = typeof row.user_id === 'string' ? row.user_id.trim() : '';
+      const userEmail = normalizeEmail(row.user_email as string | undefined) || '';
+      if (!id || !userId || !userEmail) continue;
+      const requestKind = row.request_kind === 'WITHDRAWAL' ? 'WITHDRAWAL' : 'DEPOSIT';
+      const status =
+        row.status === 'APPROVED' || row.status === 'REJECTED' ? row.status : 'PENDING';
+      walletRequests.push({
+        id,
+        requestKind,
+        userId,
+        userName:
+          typeof row.user_name === 'string' && row.user_name.trim() ? row.user_name.trim() : 'Trader',
+        userEmail,
+        methodId: typeof row.method_id === 'string' ? row.method_id : 'usdt_trc20',
+        network: typeof row.network === 'string' && row.network.trim() ? row.network.trim() : 'Crypto',
+        addressOrWallet: typeof row.address_or_wallet === 'string' ? row.address_or_wallet : '',
+        amount: roundUsd(Math.max(0, toNum(row.amount, 0))),
+        txHash: typeof row.tx_hash === 'string' ? row.tx_hash : '',
+        promoCode: typeof row.promo_code === 'string' ? row.promo_code : undefined,
+        bonusPercent:
+          row.bonus_percent !== null && row.bonus_percent !== undefined
+            ? toNum(row.bonus_percent, 0)
+            : undefined,
+        bonusAmount:
+          row.bonus_amount !== null && row.bonus_amount !== undefined
+            ? toNum(row.bonus_amount, 0)
+            : undefined,
+        status,
+        reviewNote: typeof row.review_note === 'string' ? row.review_note : undefined,
+        createdAt: parseTimestampMs(row.created_at_ms) ?? Date.now(),
+        reviewedAt: parseTimestampMs(row.reviewed_at_ms),
+      });
+    }
+
+    return { users, walletRequests };
   } catch {
     return null;
   }
