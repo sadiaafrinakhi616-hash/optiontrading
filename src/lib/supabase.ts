@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS public.trades (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trades_user_settled ON public.trades (user_id, settled_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trades_user_created ON public.trades (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trades_email ON public.trades (email);
 
 -- 3. UTC Daily Balances Summary
@@ -268,6 +269,7 @@ CREATE OR REPLACE FUNCTION public.open_live_trade_atomic(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_profile public.profiles%ROWTYPE;
@@ -495,6 +497,7 @@ CREATE OR REPLACE FUNCTION public.settle_trade_atomic(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_existing_trade public.trades%ROWTYPE;
@@ -595,6 +598,7 @@ BEGIN
       AND date_key = v_date_key
     LIMIT 1;
     RETURN jsonb_build_object(
+      'ok', true,
       'already_settled', true,
       'date_key', v_date_key,
       'result', v_existing_trade.result,
@@ -799,6 +803,7 @@ BEGIN
     updated_at = now();
 
   RETURN jsonb_build_object(
+    'ok', true,
     'already_settled', false,
     'date_key', v_date_key,
     'result', v_result,
@@ -824,6 +829,7 @@ CREATE OR REPLACE FUNCTION public.apply_wallet_delta_atomic(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_profile public.profiles%ROWTYPE;
@@ -961,6 +967,7 @@ CREATE OR REPLACE FUNCTION public.sync_user_session_state_atomic(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_profile public.profiles%ROWTYPE;
@@ -1114,7 +1121,7 @@ DELETE FROM public.daily_balances WHERE user_id = '__connection_probe__';
 DELETE FROM public.leaderboard_daily WHERE user_id = '__connection_probe__';
 DELETE FROM public.profiles WHERE id = '__connection_probe__';
 
--- 11. Disable RLS for seamless client + admin operation
+-- 11. Disable RLS and grant explicit permissions for seamless client + admin operation
 ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.trades DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_balances DISABLE ROW LEVEL SECURITY;
@@ -1127,6 +1134,14 @@ ALTER TABLE public.bonus_codes DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.affiliates DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.affiliate_payouts DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.affiliate_attributions DISABLE ROW LEVEL SECURITY;
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.open_live_trade_atomic(text, numeric, text, text, text, numeric, text, jsonb) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.settle_trade_atomic(text, text, text, text, text, text, text, text, numeric, numeric, numeric, numeric, bigint, bigint, bigint, numeric, boolean) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.apply_wallet_delta_atomic(text, numeric, text, text, text, text) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.sync_user_session_state_atomic(text, text, text, text, text, numeric, jsonb, jsonb, bigint, bigint) TO anon, authenticated, service_role;
 
 -- 12. Enable Supabase Realtime Publication
 DO $$

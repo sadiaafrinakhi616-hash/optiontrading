@@ -473,7 +473,7 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
     const [tradesRes, walletRes] = await Promise.all([
       tradeOrParts.length > 0
         ? supabaseRestFetch(
-            `trades?or=${encodeURIComponent(`(${tradeOrParts.join(',')})`)}&select=*&order=settled_at.desc&limit=500`
+            `trades?or=${encodeURIComponent(`(${tradeOrParts.join(',')})`)}&select=*&order=created_at.desc,settled_at.desc&limit=500`
           )
         : Promise.resolve(null),
       walletOrParts.length > 0

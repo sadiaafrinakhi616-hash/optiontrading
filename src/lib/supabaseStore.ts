@@ -1639,6 +1639,7 @@ export async function loadUserSubcollectionsFromSupabase(
             .from('trades')
             .select('*')
             .or(tradeFilters.join(','))
+            .order('created_at', { ascending: false })
             .order('settled_at', { ascending: false })
             .limit(500)
         : Promise.resolve({ data: [], error: null }),
@@ -2055,7 +2056,11 @@ export async function loadDailyLeaderboardFromSupabase(
       .order('net_profit_usd', { ascending: false })
       .limit(100);
 
-    if (error || !Array.isArray(data)) return [];
+    if (error) {
+      console.warn('[supabaseStore] loadDailyLeaderboardFromSupabase failed:', error.code, error.message);
+      return [];
+    }
+    if (!Array.isArray(data)) return [];
     const out: CloudRestoredLeaderboardDailyEntry[] = [];
     for (const row of data as Record<string, unknown>[]) {
       const uid = typeof row.user_id === 'string' ? row.user_id : '';
@@ -3410,6 +3415,7 @@ export function subscribeSupabaseTradesRealtime(
         .from('trades')
         .select('*')
         .or(filters.join(','))
+        .order('created_at', { ascending: false })
         .order('settled_at', { ascending: false })
         .limit(500);
       if (error || !Array.isArray(data)) return;
