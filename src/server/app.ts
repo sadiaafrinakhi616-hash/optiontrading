@@ -194,6 +194,7 @@ import {
   isServerSupabaseConfigured,
   openLiveTradeInSupabaseRest,
   saveAdminSecurityToSupabaseRest,
+  savePlatformSettingsToSupabaseRest,
   settleTradeAtomicInSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
@@ -4449,7 +4450,9 @@ export async function createBrokerApp(
   });
 
   app.get('/api/admin/otc-controls', requireAdmin, async (_req, res) => {
-    await hydratePlatformFromCloud();
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     res.json({
       otcControls: getOtcControls(),
       settingsUpdatedAt: getSettingsUpdatedAt(),
@@ -4459,30 +4462,56 @@ export async function createBrokerApp(
   });
 
   app.patch('/api/admin/otc-controls/:symbol', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     const result = updateOtcControl(req.params.symbol, req.body ?? {});
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    stepMarketsOnly();
+    const savedAt = await savePlatformSettingsToSupabaseRest(
+      getAssetPayouts(),
+      result.otcControls,
+      result.settingsUpdatedAt,
+      { force: true }
+    );
+    if (savedAt && savedAt > 0) {
+      markCloudSynced({ settings: true });
+      lastCloudHydrationAt = Date.now();
+    }
     res.json({
       control: result.control,
       otcControls: result.otcControls,
-      settingsUpdatedAt: result.settingsUpdatedAt,
+      settingsUpdatedAt: savedAt && savedAt > result.settingsUpdatedAt ? savedAt : result.settingsUpdatedAt,
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
     });
   });
 
   app.patch('/api/admin/otc-controls-all', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     const result = updateAllOtcControls(req.body ?? {});
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    stepMarketsOnly();
+    const savedAt = await savePlatformSettingsToSupabaseRest(
+      getAssetPayouts(),
+      result.otcControls,
+      result.settingsUpdatedAt,
+      { force: true }
+    );
+    if (savedAt && savedAt > 0) {
+      markCloudSynced({ settings: true });
+      lastCloudHydrationAt = Date.now();
+    }
     res.json({
       otcControls: result.otcControls,
-      settingsUpdatedAt: result.settingsUpdatedAt,
+      settingsUpdatedAt: savedAt && savedAt > result.settingsUpdatedAt ? savedAt : result.settingsUpdatedAt,
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
     });
   });
@@ -4812,13 +4841,28 @@ export async function createBrokerApp(
   });
 
   app.patch('/api/admin/payouts', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     const result = updateAssetPayouts(req.body?.payouts ?? req.body ?? {});
     if (!result.valid) {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ payouts: result.payouts, settingsUpdatedAt: result.settingsUpdatedAt });
+    const savedAt = await savePlatformSettingsToSupabaseRest(
+      result.payouts,
+      getOtcControls(),
+      result.settingsUpdatedAt,
+      { force: true }
+    );
+    if (savedAt && savedAt > 0) {
+      markCloudSynced({ settings: true });
+      lastCloudHydrationAt = Date.now();
+    }
+    res.json({
+      payouts: result.payouts,
+      settingsUpdatedAt: savedAt && savedAt > result.settingsUpdatedAt ? savedAt : result.settingsUpdatedAt,
+    });
   });
 
   app.post('/api/admin/payment-methods', requireAdmin, (req, res) => {

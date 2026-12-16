@@ -360,6 +360,61 @@ export async function fetchPlatformSettingsFromSupabaseRest(): Promise<{
   }
 }
 
+export async function savePlatformSettingsToSupabaseRest(
+  payouts: AssetPayoutMap,
+  otcControls: OtcControlMap,
+  settingsUpdatedAt?: number,
+  options?: { force?: boolean }
+): Promise<number | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  try {
+    const checkRes = await supabaseRestFetch(
+      'platform_settings?id=eq.default&select=id,settings_updated_at'
+    );
+    const existingRows =
+      checkRes && checkRes.ok
+        ? ((await checkRes.json().catch(() => null)) as Array<Record<string, unknown>> | null)
+        : null;
+    const existingRow = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
+    const existingUpdatedAt = existingRow ? toNum(existingRow.settings_updated_at, 0) : 0;
+    const requestedAt = Math.floor(settingsUpdatedAt ?? Date.now());
+    if (!options?.force && existingUpdatedAt > 0 && requestedAt > 0 && existingUpdatedAt > requestedAt) {
+      return existingUpdatedAt;
+    }
+    const nextUpdatedAt = options?.force
+      ? Math.max(requestedAt, existingUpdatedAt + 1)
+      : requestedAt;
+    const nowIso = new Date().toISOString();
+    if (existingRow) {
+      const patchRes = await supabaseRestFetch('platform_settings?id=eq.default', {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          payouts,
+          otc_controls: otcControls,
+          settings_updated_at: nextUpdatedAt,
+          updated_at: nowIso,
+        }),
+      });
+      return patchRes && patchRes.ok ? nextUpdatedAt : null;
+    }
+    const upsertRes = await supabaseRestFetch('platform_settings?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        id: 'default',
+        payouts,
+        otc_controls: otcControls,
+        settings_updated_at: nextUpdatedAt,
+        updated_at: nowIso,
+      }),
+    });
+    return upsertRes && upsertRes.ok ? nextUpdatedAt : null;
+  } catch {
+    return null;
+  }
+}
+
 function encodeInFilter(values: readonly string[]): string {
   return values
     .map((v) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)

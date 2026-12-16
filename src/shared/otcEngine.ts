@@ -863,25 +863,43 @@ function computeForwardControlDelta(
     typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
       ? control.controlUpdatedAt
       : 0;
-  if (t0 === 0 && control.controlMode === 'NEUTRAL' && control.marketPattern === 'AUTO_MIXED') {
+  const carry =
+    typeof control.carryOffset === 'number' && Number.isFinite(control.carryOffset)
+      ? control.carryOffset
+      : 0;
+
+  if (
+    t0 === 0 &&
+    carry === 0 &&
+    control.controlMode === 'NEUTRAL' &&
+    control.marketPattern === 'AUTO_MIXED'
+  ) {
     return 0;
   }
+
+  if (t0 > 0 && evalMs < t0) {
+    if (carry === 0) return 0;
+    const bridgeWindowMs = 180_000;
+    const weight = Math.max(0, Math.min(1, 1 - (t0 - evalMs) / bridgeWindowMs));
+    return carry * weight;
+  }
+
   const dtSec = t0 > 0 ? Math.max(0, (evalMs - t0) / 1000) : Math.max(0, (evalMs % SEC_6H) / 1000);
-  if (dtSec <= 0) return 0;
+  let offset = carry;
+  if (dtSec <= 0) return offset;
 
   const asset = ASSET_MAP[symbol];
   const tickSize = Math.pow(10, -asset.decimals);
   const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
   const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
 
-  let offset = 0;
   const rampIn = Math.min(1, dtSec / 18);
 
   if (control.marketPattern === 'UPTREND') {
-    const channelBars = Math.min(dtSec / 15, 36);
+    const channelBars = Math.min(dtSec / 15, 72);
     offset += unitVol * (0.48 * channelBars + 1.8 * Math.sin(dtSec * 0.08) * rampIn);
   } else if (control.marketPattern === 'DOWNTREND') {
-    const channelBars = Math.min(dtSec / 15, 36);
+    const channelBars = Math.min(dtSec / 15, 72);
     offset -= unitVol * (0.48 * channelBars + 1.8 * Math.sin(dtSec * 0.08) * rampIn);
   } else if (control.marketPattern === 'RANGING') {
     offset += unitVol * 4.5 * Math.sin(dtSec * 0.055) * rampIn;
@@ -890,11 +908,11 @@ function computeForwardControlDelta(
   }
 
   if (control.controlMode === 'FORCE_UP') {
-    const biasBars = Math.min(dtSec / 12, 22);
-    offset += unitVol * (0.55 + strength * 0.25) * biasBars * rampIn;
+    const biasBars = Math.min(dtSec / 12, 160);
+    offset += unitVol * (0.55 + strength * 0.25) * biasBars * rampIn + unitVol * 0.45 * Math.sin(dtSec * 0.14) * rampIn;
   } else if (control.controlMode === 'FORCE_DOWN') {
-    const biasBars = Math.min(dtSec / 12, 22);
-    offset -= unitVol * (0.55 + strength * 0.25) * biasBars * rampIn;
+    const biasBars = Math.min(dtSec / 12, 160);
+    offset -= unitVol * (0.55 + strength * 0.25) * biasBars * rampIn + unitVol * 0.45 * Math.sin(dtSec * 0.14) * rampIn;
   }
 
   return offset;
@@ -1057,9 +1075,7 @@ function getRawAdjusted15sEndpoint(
     adjusted = linear15m + (rawPrice - linear15m) * sizeScale;
   }
 
-  if (t0 === 0 || barMs >= t0) {
-    adjusted += computeForwardControlDelta(symbol, barMs, control);
-  }
+  adjusted += computeForwardControlDelta(symbol, barMs, control);
   return adjusted;
 }
 
@@ -1195,7 +1211,8 @@ export function computeDeterministicOtcPrice(params: {
       if (dist > 0) {
         const msLeft =
           exposure.soonestExpiryMs !== null ? Math.max(400, exposure.soonestExpiryMs - evalMs) : 15000;
-        const urgency = msLeft <= 4000 ? 0.85 : msLeft <= 10000 ? 0.55 : 0.32;
+        const progress = 1 - Math.max(0, Math.min(1, msLeft / 20_000));
+        const urgency = 0.22 + 0.63 * Math.pow(progress, 1.35);
         price = price + dirSign * dist * urgency;
       }
     }

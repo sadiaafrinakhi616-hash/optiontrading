@@ -898,7 +898,7 @@ export default function App() {
         typeof next.settingsUpdatedAt === 'number' && Number.isFinite(next.settingsUpdatedAt)
           ? next.settingsUpdatedAt
           : 0;
-      if (incomingTs > 0 && settingsUpdatedAtRef.current > incomingTs) {
+      if (settingsUpdatedAtRef.current > 0 && (incomingTs === 0 || settingsUpdatedAtRef.current > incomingTs)) {
         return;
       }
       if (incomingTs > settingsUpdatedAtRef.current) {
@@ -908,6 +908,7 @@ export default function App() {
         setPayouts(next.payouts);
       }
       if (next.otcControls) {
+        otcControlsRef.current = next.otcControls;
         setOtcControls(next.otcControls);
       }
     },
@@ -1575,7 +1576,6 @@ export default function App() {
                 quotesRef.current = { ...quotesRef.current, ...tickParsed.data.tickers };
                 setQuotes((prev) => ({ ...prev, ...tickParsed.data!.tickers }));
                 if (tickParsed.data.otcControls) {
-                  otcControlsRef.current = tickParsed.data.otcControls;
                   applySettingsWithTimestamp({
                     otcControls: tickParsed.data.otcControls,
                     settingsUpdatedAt: tickParsed.data.settingsUpdatedAt,
@@ -1892,7 +1892,6 @@ export default function App() {
                   quotesRef.current = { ...quotesRef.current, ...parsed.data.tickers };
                   setQuotes((prev) => ({ ...prev, ...parsed.data!.tickers }));
                   if (parsed.data.otcControls) {
-                    otcControlsRef.current = parsed.data.otcControls;
                     applySettingsWithTimestamp({
                       otcControls: parsed.data.otcControls,
                       settingsUpdatedAt: parsed.data.settingsUpdatedAt,
@@ -3204,11 +3203,11 @@ export default function App() {
         if (data.tickers) {
           const incomingTickers = data.tickers;
           setQuotes((prev) => {
-            if (!serverStreamSupportedRef.current && chartMountedRef.current) {
+            if (chartMountedRef.current) {
               const activeSym = selectedSymbolRef.current;
               const next: Record<AssetSymbol, TickerQuote> = { ...prev };
               for (const symKey of Object.keys(incomingTickers) as AssetSymbol[]) {
-                if (symKey === activeSym) continue;
+                if (symKey === activeSym && prev[activeSym]) continue;
                 const quote = incomingTickers[symKey];
                 if (quote) next[symKey] = quote;
               }

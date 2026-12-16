@@ -441,6 +441,7 @@ export interface OtcMarketControl {
   candleSizeMode: OtcCandleSizeMode;
   srtrMode?: boolean;
   controlUpdatedAt?: number;
+  carryOffset?: number;
 }
 
 export type OtcControlMap = Record<OtcSymbol, OtcMarketControl>;

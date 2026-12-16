@@ -43,6 +43,7 @@ import {
   parseBase64DataUrl,
   type AdminTraderSummary,
 } from '../shared/auth.ts';
+import { computeDeterministicOtcPrice } from '../shared/otcEngine.ts';
 import {
   mergePaymentMethodsWithCloud,
   toWalletRequestBackupInputs,
@@ -219,6 +220,11 @@ function normalizeOtcControls(raw: unknown): OtcControlMap {
         Number.isFinite(item.controlUpdatedAt) &&
         item.controlUpdatedAt >= 0
           ? { controlUpdatedAt: Math.floor(item.controlUpdatedAt) }
+          : {}),
+        ...(typeof item.carryOffset === 'number' &&
+        Number.isFinite(item.carryOffset) &&
+        Math.abs(item.carryOffset) > 1e-12
+          ? { carryOffset: item.carryOffset }
           : {}),
       };
     }
@@ -736,7 +742,7 @@ export function updateAssetPayouts(
   if (!touched) {
     return { valid: false, error: 'Provide at least one asset payout percentage to update.' };
   }
-  const now = Date.now();
+  const now = Math.max(Date.now(), (platformCache.settingsUpdatedAt ?? 0) + 1);
   platformCache.assetPayouts = next;
   platformCache.hasLocalSettingsEdits = true;
   platformCache.settingsUpdatedAt = now;
@@ -822,8 +828,55 @@ export function updateOtcControl(
     next.srtrMode = updates.srtrMode;
   }
 
-  const now = typeof overrideTimestamp === 'number' && overrideTimestamp > 0 ? overrideTimestamp : Date.now();
-  next.controlUpdatedAt = now;
+  const now =
+    typeof overrideTimestamp === 'number' && overrideTimestamp > 0
+      ? overrideTimestamp
+      : Math.max(Date.now(), (platformCache.settingsUpdatedAt ?? 0) + 1);
+
+  const curveChanged =
+    next.controlMode !== current.controlMode ||
+    next.marketPattern !== current.marketPattern ||
+    next.candleSizeMode !== current.candleSizeMode ||
+    Boolean(next.srtrMode) !== Boolean(current.srtrMode) ||
+    (next.enabled !== current.enabled && next.enabled === false) ||
+    !current.controlUpdatedAt;
+
+  if (curveChanged) {
+    const prevPrice = computeDeterministicOtcPrice({
+      symbol,
+      nowMs: now,
+      control: current,
+    });
+    const nextWithoutCarry: OtcMarketControl = {
+      ...next,
+      controlUpdatedAt: now,
+    };
+    delete nextWithoutCarry.carryOffset;
+    const nextBasePrice = computeDeterministicOtcPrice({
+      symbol,
+      nowMs: now,
+      control: nextWithoutCarry,
+    });
+    const delta = prevPrice - nextBasePrice;
+    next.controlUpdatedAt = now;
+    if (
+      Number.isFinite(delta) &&
+      Math.abs(delta) > 1e-10 &&
+      Math.abs(delta) < ASSET_MAP[symbol].basePrice * 0.25
+    ) {
+      next.carryOffset = delta;
+    } else {
+      delete next.carryOffset;
+    }
+  } else {
+    next.controlUpdatedAt = current.controlUpdatedAt;
+    if (typeof current.carryOffset === 'number' && Number.isFinite(current.carryOffset)) {
+      next.carryOffset = current.carryOffset;
+    } else {
+      delete next.carryOffset;
+    }
+  }
+
   platformCache.otcControls[symbol] = next;
   platformCache.hasLocalSettingsEdits = true;
   platformCache.settingsUpdatedAt = now;
@@ -846,7 +899,7 @@ export function updateAllOtcControls(updates: {
 }):
   | { ok: true; otcControls: OtcControlMap; settingsUpdatedAt: number }
   | { ok: false; status: number; error: string } {
-  const now = Date.now();
+  const now = Math.max(Date.now(), (platformCache.settingsUpdatedAt ?? 0) + 1);
   for (const sym of OTC_SYMBOLS) {
     const res = updateOtcControl(sym, updates, now);
     if (!res.ok) return res;
@@ -1585,7 +1638,7 @@ export function applyCloudPlatformSettings(
   const localUpdatedAt = platformCache.settingsUpdatedAt ?? 0;
 
   if (!options.forceCloudOverwrite) {
-    if (cloudUpdatedAt > 0 && localUpdatedAt > cloudUpdatedAt) {
+    if (localUpdatedAt > 0 && (cloudUpdatedAt === 0 || localUpdatedAt > cloudUpdatedAt)) {
       return false;
     }
     if (cloudUpdatedAt === 0 && platformCache.hasLocalSettingsEdits) {

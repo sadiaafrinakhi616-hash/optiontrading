@@ -2158,10 +2158,11 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
 export async function savePlatformSettingsToSupabase(
   payouts: AssetPayoutMap,
   otcControls: OtcControlMap,
-  settingsUpdatedAt?: number
-): Promise<void> {
+  settingsUpdatedAt?: number,
+  options?: { force?: boolean }
+): Promise<number | null> {
   const client = getSupabaseClient();
-  if (!client) return;
+  if (!client) return null;
 
   try {
     const existing = await client
@@ -2174,10 +2175,13 @@ export async function savePlatformSettingsToSupabase(
       (existing.data as { settings_updated_at?: unknown } | null)?.settings_updated_at,
       0
     );
-    const nextUpdatedAt = Math.floor(settingsUpdatedAt ?? Date.now());
-    if (existingUpdatedAt > 0 && nextUpdatedAt > 0 && existingUpdatedAt > nextUpdatedAt) {
-      return;
+    const requestedAt = Math.floor(settingsUpdatedAt ?? Date.now());
+    if (!options?.force && existingUpdatedAt > 0 && requestedAt > 0 && existingUpdatedAt > requestedAt) {
+      return existingUpdatedAt;
     }
+    const nextUpdatedAt = options?.force
+      ? Math.max(requestedAt, existingUpdatedAt + 1)
+      : requestedAt;
 
     if (existing.data) {
       await client
@@ -2201,8 +2205,9 @@ export async function savePlatformSettingsToSupabase(
         { onConflict: 'id' }
       );
     }
+    return nextUpdatedAt;
   } catch {
-    // Non-fatal; caller retains local settings state
+    return null;
   }
 }
 

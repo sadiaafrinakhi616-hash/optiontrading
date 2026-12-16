@@ -522,6 +522,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onNotificationsUpdatedRef.current = onNotificationsUpdated;
   const onOtpSettingsUpdatedRef = useRef(onOtpSettingsUpdated);
   onOtpSettingsUpdatedRef.current = onOtpSettingsUpdated;
+  const otcMutationSeqRef = useRef<number>(0);
+  const latestSettingsUpdatedAtRef = useRef<number>(0);
+  const refreshOtcInFlightRef = useRef<boolean>(false);
 
   const payoutsFromDraft = useCallback(
     (draft: Record<AssetSymbol, string>): AssetPayoutMap =>
@@ -839,6 +842,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const loadOverview = useCallback(
     async (token: string, options: { fresh?: boolean } = {}) => {
+      const reqSeq = otcMutationSeqRef.current;
       setLoadingData(true);
       setActionErr(null);
       try {
@@ -916,13 +920,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setOtpSettings(data.otpSettings);
           onOtpSettingsUpdatedRef.current?.(data.otpSettings);
         }
-        if (data.payouts) {
-          syncPayoutInputs(data.payouts);
-          onPayoutsUpdatedRef.current(data.payouts, data.settingsUpdatedAt);
-        }
-        if (data.otcControls) {
-          setOtcControls(data.otcControls);
-          onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
+        const incomingSettingsTs =
+          typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+            ? data.settingsUpdatedAt
+            : 0;
+        const canApplySettings =
+          reqSeq === otcMutationSeqRef.current &&
+          (incomingSettingsTs === 0
+            ? latestSettingsUpdatedAtRef.current === 0
+            : incomingSettingsTs >= latestSettingsUpdatedAtRef.current);
+        if (canApplySettings) {
+          if (incomingSettingsTs > latestSettingsUpdatedAtRef.current) {
+            latestSettingsUpdatedAtRef.current = incomingSettingsTs;
+          }
+          if (data.payouts) {
+            syncPayoutInputs(data.payouts);
+            onPayoutsUpdatedRef.current(data.payouts, data.settingsUpdatedAt);
+          }
+          if (data.otcControls) {
+            setOtcControls(data.otcControls);
+            onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
+          }
         }
         if (data.otcExposures) {
           setOtcExposures(data.otcExposures);
@@ -1070,6 +1088,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
       if ((!isCloudAdmin && !cloudDbConnected) || cloudSyncBusyRef.current) return;
+      const reqSeq = otcMutationSeqRef.current;
       cloudSyncBusyRef.current = true;
       setCloudSyncBusy(true);
       if (!silent) {
@@ -1184,13 +1203,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           );
           onPaymentMethodsUpdatedRef.current(importData.paymentMethods);
         }
-        if (importData.payouts) {
-          syncPayoutInputs(importData.payouts);
-          onPayoutsUpdatedRef.current(importData.payouts, importData.settingsUpdatedAt);
-        }
-        if (importData.otcControls) {
-          setOtcControls(importData.otcControls);
-          onOtcControlsUpdatedRef.current?.(importData.otcControls, importData.settingsUpdatedAt);
+        const incomingCloudSettingsTs =
+          typeof importData.settingsUpdatedAt === 'number' &&
+          Number.isFinite(importData.settingsUpdatedAt)
+            ? importData.settingsUpdatedAt
+            : 0;
+        const canApplyCloudSettings =
+          reqSeq === otcMutationSeqRef.current &&
+          (incomingCloudSettingsTs === 0
+            ? latestSettingsUpdatedAtRef.current === 0
+            : incomingCloudSettingsTs >= latestSettingsUpdatedAtRef.current);
+        if (canApplyCloudSettings) {
+          if (incomingCloudSettingsTs > latestSettingsUpdatedAtRef.current) {
+            latestSettingsUpdatedAtRef.current = incomingCloudSettingsTs;
+          }
+          if (importData.payouts) {
+            syncPayoutInputs(importData.payouts);
+            onPayoutsUpdatedRef.current(importData.payouts, importData.settingsUpdatedAt);
+          }
+          if (importData.otcControls) {
+            setOtcControls(importData.otcControls);
+            onOtcControlsUpdatedRef.current?.(importData.otcControls, importData.settingsUpdatedAt);
+          }
         }
         if (importData.traders) {
           const incomingTraders = importData.traders;
@@ -1988,6 +2022,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     if (!adminToken || activeTab !== 'otc') return;
     const refreshOtc = async () => {
+      if (refreshOtcInFlightRef.current) return;
+      refreshOtcInFlightRef.current = true;
+      const reqSeq = otcMutationSeqRef.current;
       try {
         const res = await adminFetch('/api/admin/otc-controls', {
           headers: {
@@ -1997,20 +2034,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
         const parsed = await parseApiResponse<{
           otcControls?: OtcControlMap;
+          settingsUpdatedAt?: number;
           otcExposures?: OtcLiveExposure[];
         }>(res, 'Failed to refresh OTC controls.');
         if (!parsed.ok || !parsed.data) return;
         const data = parsed.data;
-        if (data.otcControls) setOtcControls(data.otcControls);
         if (data.otcExposures) setOtcExposures(data.otcExposures);
+        const incomingTs =
+          typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+            ? data.settingsUpdatedAt
+            : 0;
+        if (
+          data.otcControls &&
+          reqSeq === otcMutationSeqRef.current &&
+          (incomingTs === 0
+            ? latestSettingsUpdatedAtRef.current === 0
+            : incomingTs >= latestSettingsUpdatedAtRef.current)
+        ) {
+          if (incomingTs > latestSettingsUpdatedAtRef.current) {
+            latestSettingsUpdatedAtRef.current = incomingTs;
+          }
+          setOtcControls(data.otcControls);
+          onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
+        }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        refreshOtcInFlightRef.current = false;
       }
     };
     void refreshOtc();
     const timer = window.setInterval(() => void refreshOtc(), 2000);
     return () => clearInterval(timer);
-  }, [adminToken, activeTab]);
+  }, [adminToken, activeTab, setOtcControls, setOtcExposures]);
 
   const handlePatchOtcControl = async (
     symbol: OtcSymbol,
@@ -2026,6 +2082,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     msg: string
   ) => {
     if (!adminToken) return;
+    otcMutationSeqRef.current += 1;
+    const mySeq = otcMutationSeqRef.current;
     setOtcBusySymbol(symbol);
     setActionMsg(null);
     setActionErr(null);
@@ -2048,22 +2106,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!data.otcControls) {
         throw new Error(data.error ?? 'Failed to update OTC market setting.');
       }
-      setOtcControls(data.otcControls);
+      const incomingTs =
+        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+          ? data.settingsUpdatedAt
+          : 0;
+      if (mySeq === otcMutationSeqRef.current || incomingTs >= latestSettingsUpdatedAtRef.current) {
+        if (incomingTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = incomingTs;
+        }
+        setOtcControls(data.otcControls);
+        onOtcControlsUpdatedRef.current?.(data.otcControls, incomingTs || data.settingsUpdatedAt);
+      }
       if (data.otcExposures) setOtcExposures(data.otcExposures);
-      onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
-      if (isCloudAdmin) {
-        await savePlatformSettingsToSupabase(
+
+      const hasSupabase = getSupabaseConfig().configured;
+      if (hasSupabase || isCloudAdmin) {
+        const persistedTs = await savePlatformSettingsToSupabase(
           payoutsFromDraft(payoutDraft),
           data.otcControls,
-          data.settingsUpdatedAt
+          data.settingsUpdatedAt,
+          { force: true }
         );
-        await markServerCloudSynced(adminToken, { settings: true });
+        const effectiveTs = Math.max(incomingTs, persistedTs ?? 0);
+        if (effectiveTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = effectiveTs;
+          onOtcControlsUpdatedRef.current?.(data.otcControls, effectiveTs);
+        }
+        await markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
         setCloudLastSyncedAt(Date.now());
         setActionMsg(`${msg} (Synced to Supabase)`);
       } else {
-        setActionMsg(`${msg} (Saved locally — connect Supabase DB to push across all browsers)`);
+        setActionMsg(`${msg} (Saved on live server)`);
       }
-      await onWalletUpdated();
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to update OTC control.');
     } finally {
@@ -2081,6 +2155,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     msg: string
   ) => {
     if (!adminToken) return;
+    otcMutationSeqRef.current += 1;
+    const mySeq = otcMutationSeqRef.current;
     setOtcBusySymbol('EURUSD_OTC');
     setActionMsg(null);
     setActionErr(null);
@@ -2103,22 +2179,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!data.otcControls) {
         throw new Error(data.error ?? 'Failed to update all OTC markets.');
       }
-      setOtcControls(data.otcControls);
+      const incomingTs =
+        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+          ? data.settingsUpdatedAt
+          : 0;
+      if (mySeq === otcMutationSeqRef.current || incomingTs >= latestSettingsUpdatedAtRef.current) {
+        if (incomingTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = incomingTs;
+        }
+        setOtcControls(data.otcControls);
+        onOtcControlsUpdatedRef.current?.(data.otcControls, incomingTs || data.settingsUpdatedAt);
+      }
       if (data.otcExposures) setOtcExposures(data.otcExposures);
-      onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
-      if (isCloudAdmin) {
-        await savePlatformSettingsToSupabase(
+
+      const hasSupabase = getSupabaseConfig().configured;
+      if (hasSupabase || isCloudAdmin) {
+        const persistedTs = await savePlatformSettingsToSupabase(
           payoutsFromDraft(payoutDraft),
           data.otcControls,
-          data.settingsUpdatedAt
+          data.settingsUpdatedAt,
+          { force: true }
         );
-        await markServerCloudSynced(adminToken, { settings: true });
+        const effectiveTs = Math.max(incomingTs, persistedTs ?? 0);
+        if (effectiveTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = effectiveTs;
+          onOtcControlsUpdatedRef.current?.(data.otcControls, effectiveTs);
+        }
+        await markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
         setCloudLastSyncedAt(Date.now());
         setActionMsg(`${msg} (Synced to Supabase)`);
       } else {
-        setActionMsg(`${msg} (Saved locally — connect Supabase DB to push across all browsers)`);
+        setActionMsg(`${msg} (Saved on live server)`);
       }
-      await onWalletUpdated();
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to update OTC presets.');
     } finally {
@@ -2905,16 +2997,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!data.payouts) {
         throw new Error(data.error ?? 'Failed to update payouts.');
       }
+      const incomingTs =
+        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+          ? data.settingsUpdatedAt
+          : 0;
+      if (incomingTs > latestSettingsUpdatedAtRef.current) {
+        latestSettingsUpdatedAtRef.current = incomingTs;
+      }
       syncPayoutInputs(data.payouts);
       onPayoutsUpdatedRef.current(data.payouts, data.settingsUpdatedAt);
-      if (isCloudAdmin) {
-        await savePlatformSettingsToSupabase(data.payouts, otcControls, data.settingsUpdatedAt);
-        await markServerCloudSynced(adminToken, { settings: true });
+      if (getSupabaseConfig().configured || isCloudAdmin) {
+        const persistedTs = await savePlatformSettingsToSupabase(
+          data.payouts,
+          otcControls,
+          data.settingsUpdatedAt,
+          { force: true }
+        );
+        if (persistedTs && persistedTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = persistedTs;
+          onPayoutsUpdatedRef.current(data.payouts, persistedTs);
+        }
+        await markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
         setCloudLastSyncedAt(Date.now());
       }
       await onWalletUpdated();
       setActionMsg(
-        isCloudAdmin
+        getSupabaseConfig().configured || isCloudAdmin
           ? 'All market payout percentages updated & synced to Supabase.'
           : 'All market payout percentages updated locally (connect Supabase DB to push across browsers).'
       );
@@ -4672,69 +4780,113 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 })()}
 
                 {/* Global Apply-All Smooth Move & Candle Size Bar */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                  <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-slate-300">
-                      All Markets Speed &amp; Smoothness:
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {(
-                        [
-                          { id: 'ULTRA_SLOW', label: 'Ultra Slow' },
-                          { id: 'SMOOTH', label: 'Smooth' },
-                          { id: 'NORMAL', label: 'Normal' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={`all-smooth-${opt.id}`}
-                          type="button"
-                          disabled={otcBusySymbol !== null}
-                          data-testid={`otc-all-smooth-${opt.id}`}
-                          onClick={() =>
-                            void handlePatchAllOtcControls(
-                              { smoothnessMode: opt.id },
-                              `All OTC markets speed set to "${opt.label}".`
-                            )
-                          }
-                          className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#151a21] hover:bg-sky-500/20 border border-white/[0.1] hover:border-sky-400/50 text-slate-200 cursor-pointer transition-colors"
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                {(() => {
+                  const smoothModes = new Set(
+                    OTC_SYMBOLS.map(
+                      (sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).smoothnessMode ?? 'ULTRA_SLOW'
+                    )
+                  );
+                  const sharedSmooth = smoothModes.size === 1 ? Array.from(smoothModes)[0] : null;
+                  const sizeModes = new Set(
+                    OTC_SYMBOLS.map(
+                      (sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).candleSizeMode ?? 'MEDIUM'
+                    )
+                  );
+                  const sharedSize = sizeModes.size === 1 ? Array.from(sizeModes)[0] : null;
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                      <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold text-slate-300">
+                            All Markets Speed &amp; Smoothness:
+                          </span>
+                          {!sharedSmooth && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                              CUSTOM
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {(
+                            [
+                              { id: 'ULTRA_SLOW', label: 'Ultra Slow' },
+                              { id: 'SMOOTH', label: 'Smooth' },
+                              { id: 'NORMAL', label: 'Normal' },
+                            ] as const
+                          ).map((opt) => {
+                            const active = sharedSmooth === opt.id;
+                            return (
+                              <button
+                                key={`all-smooth-${opt.id}`}
+                                type="button"
+                                disabled={otcBusySymbol !== null}
+                                data-testid={`otc-all-smooth-${opt.id}`}
+                                onClick={() =>
+                                  void handlePatchAllOtcControls(
+                                    { smoothnessMode: opt.id },
+                                    `All OTC markets speed set to "${opt.label}".`
+                                  )
+                                }
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                  active
+                                    ? 'bg-sky-500/25 border-sky-400 text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
+                                    : 'bg-[#151a21] hover:bg-sky-500/20 border-white/[0.1] hover:border-sky-400/50 text-slate-300'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
 
-                  <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-slate-300">
-                      All Markets Candle Size:
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {(
-                        [
-                          { id: 'SMALL', label: 'Small' },
-                          { id: 'MEDIUM', label: 'Medium' },
-                          { id: 'REALISTIC', label: 'Realistic' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={`all-size-${opt.id}`}
-                          type="button"
-                          disabled={otcBusySymbol !== null}
-                          data-testid={`otc-all-size-${opt.id}`}
-                          onClick={() =>
-                            void handlePatchAllOtcControls(
-                              { candleSizeMode: opt.id },
-                              `All OTC candle bodies set to "${opt.label}" (compact wicks, zero mega-bars).`
-                            )
-                          }
-                          className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#151a21] hover:bg-emerald-500/20 border border-white/[0.1] hover:border-emerald-400/50 text-slate-200 cursor-pointer transition-colors"
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
+                      <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold text-slate-300">
+                            All Markets Candle Size:
+                          </span>
+                          {!sharedSize && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                              CUSTOM
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {(
+                            [
+                              { id: 'SMALL', label: 'Small' },
+                              { id: 'MEDIUM', label: 'Medium' },
+                              { id: 'REALISTIC', label: 'Realistic' },
+                            ] as const
+                          ).map((opt) => {
+                            const active = sharedSize === opt.id;
+                            return (
+                              <button
+                                key={`all-size-${opt.id}`}
+                                type="button"
+                                disabled={otcBusySymbol !== null}
+                                data-testid={`otc-all-size-${opt.id}`}
+                                onClick={() =>
+                                  void handlePatchAllOtcControls(
+                                    { candleSizeMode: opt.id },
+                                    `All OTC candle bodies set to "${opt.label}" (compact wicks, zero mega-bars).`
+                                  )
+                                }
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                  active
+                                    ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
+                                    : 'bg-[#151a21] hover:bg-emerald-500/20 border-white/[0.1] hover:border-emerald-400/50 text-slate-300'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* Global SR/TR Mode Toggle Bar */}
                 {(() => {

@@ -528,6 +528,11 @@ export function sanitizePlatformSettingsForCloud(params: {
             : 'MEDIUM',
           ...(typeof src.srtrMode === 'boolean' ? { srtrMode: src.srtrMode } : {}),
           ...(controlUpdatedAt !== undefined ? { controlUpdatedAt } : {}),
+          ...(typeof src.carryOffset === 'number' &&
+          Number.isFinite(src.carryOffset) &&
+          Math.abs(src.carryOffset) > 1e-12
+            ? { carryOffset: src.carryOffset }
+            : {}),
         },
       ];
     })
