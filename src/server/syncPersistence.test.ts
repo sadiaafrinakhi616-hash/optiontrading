@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pickAuthoritativeProfileRowRest } from './supabaseRest';
+import {
+  getPublicSupabaseClientConfigServer,
+  pickAuthoritativeProfileRowRest,
+} from './supabaseRest';
 
 test('hydrateVerifiedScryptAdminPasscodeHash validates scrypt format and enables immediate verification', async () => {
   const prevDataDir = process.env.OT_DATA_DIR;
@@ -139,4 +142,41 @@ test('pickAuthoritativeProfileRowRest selects the established traded profile ove
   ]);
   assert.equal(picked?.id, 'usr-8f9da9c9');
   assert.equal(picked?.live_balance, 5500);
+});
+
+test('getPublicSupabaseClientConfigServer returns SUPABASE_URL and SUPABASE_ANON_KEY without exposing service role key', () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevViteUrl = process.env.VITE_SUPABASE_URL;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevViteAnon = process.env.VITE_SUPABASE_ANON_KEY;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    delete process.env.VITE_SUPABASE_URL;
+    delete process.env.VITE_SUPABASE_ANON_KEY;
+    process.env.SUPABASE_URL = 'https://server-env-proj.supabase.co/';
+    process.env.SUPABASE_ANON_KEY = 'public-anon-key-0123456789abcdef';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'secret-service-role-key-never-expose';
+
+    const cfg = getPublicSupabaseClientConfigServer();
+    assert.equal(cfg.url, 'https://server-env-proj.supabase.co');
+    assert.equal(cfg.anonKey, 'public-anon-key-0123456789abcdef');
+    assert.equal(cfg.configured, true);
+
+    delete process.env.SUPABASE_ANON_KEY;
+    const unconfigured = getPublicSupabaseClientConfigServer();
+    assert.equal(unconfigured.anonKey, '');
+    assert.equal(unconfigured.configured, false);
+  } finally {
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevViteUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevViteUrl;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+    if (prevViteAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevViteAnon;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+  }
 });

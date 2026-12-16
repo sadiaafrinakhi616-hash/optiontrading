@@ -186,10 +186,14 @@ import {
   ensureUserProfileInSupabaseRest,
   fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchAdminSecurityFromSupabaseRest,
+  fetchDailyLeaderboardFromSupabaseRest,
   fetchPlatformSettingsFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
+  getPublicSupabaseClientConfigServer,
   isServerSupabaseConfigured,
+  openLiveTradeInSupabaseRest,
   saveAdminSecurityToSupabaseRest,
+  settleTradeAtomicInSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
 } from './supabaseRest.ts';
@@ -515,7 +519,7 @@ export async function createBrokerApp(
     if (
       !force &&
       cloudDailyLeaderboardCache.dayKey === dayKey &&
-      now - cloudDailyLeaderboardCache.fetchedAt < 120_000
+      now - cloudDailyLeaderboardCache.fetchedAt < 20_000
     ) {
       return;
     }
@@ -528,7 +532,10 @@ export async function createBrokerApp(
     }
     cloudDailyLeaderboardInFlight = (async () => {
       try {
-        const fetched = await fetchCloudDailyLeaderboardRest(dayKey);
+        const fetched = isServerSupabaseConfigured()
+          ? (await fetchDailyLeaderboardFromSupabaseRest(dayKey)) ??
+            (await fetchCloudDailyLeaderboardRest(dayKey))
+          : await fetchCloudDailyLeaderboardRest(dayKey);
         if (fetched !== null) {
           cloudDailyLeaderboardCache = {
             dayKey,
@@ -1390,16 +1397,6 @@ export async function createBrokerApp(
         sbSnapshot.withdrawals
       );
     }
-    const mergedClosedMap = new Map<string, ClosedTrade>();
-    for (const t of user.account.live.closedTrades) mergedClosedMap.set(t.id, t);
-    for (const t of sbSnapshot.liveClosedTrades) mergedClosedMap.set(t.id, t);
-    const mergedClosed = Array.from(mergedClosedMap.values())
-      .sort((a, b) => b.settledAt - a.settledAt)
-      .slice(0, 500);
-    if (mergedClosed.length > 0) {
-      user.account.live.closedTrades = mergedClosed;
-    }
-    const allClosedIds = new Set(user.account.live.closedTrades.map((t) => t.id));
     const sbUpdatedAt = sbSnapshot.account.ledgerUpdatedAt ?? 0;
     const localUpdatedAt = user.account.ledgerUpdatedAt ?? 0;
     const hasActiveSbWithdrawals = sbSnapshot.withdrawals.some((w) => w.status !== 'REJECTED');
@@ -1414,8 +1411,45 @@ export async function createBrokerApp(
       authoritativeLocalLiveBalance: user.account.live.balance,
       localClosedTradesCount: user.account.live.closedTrades.length,
     });
+    const sbHasTradesOrActivity =
+      sbSnapshot.wins + sbSnapshot.losses > 0 ||
+      sbSnapshot.liveClosedTrades.length > 0 ||
+      sbSnapshot.pendingLiveTrades.length > 0 ||
+      sbSnapshot.totalTurnover > 0;
+    const localHasNewerPendingTrades = user.account.live.activeTrades.some(
+      (t) => t.openedAt > sbUpdatedAt
+    );
+    const localHasMoreTradesAndNewer =
+      localUpdatedAt > sbUpdatedAt &&
+      user.account.live.closedTrades.length > sbSnapshot.liveClosedTrades.length;
     const shouldAdoptSbState =
-      !isUntradedZeroSbSnapshot && (localUpdatedAt === 0 || sbUpdatedAt >= localUpdatedAt);
+      !isUntradedZeroSbSnapshot &&
+      (localUpdatedAt === 0 ||
+        sbUpdatedAt >= localUpdatedAt ||
+        (sbHasTradesOrActivity && !localHasMoreTradesAndNewer && !localHasNewerPendingTrades));
+
+    const mergedClosedMap = new Map<string, ClosedTrade>();
+    if (shouldAdoptSbState) {
+      for (const t of sbSnapshot.liveClosedTrades) mergedClosedMap.set(t.id, t);
+      for (const t of user.account.live.closedTrades) {
+        if (!mergedClosedMap.has(t.id) && t.settledAt > sbUpdatedAt) {
+          mergedClosedMap.set(t.id, t);
+        }
+      }
+      user.account.live.closedTrades = Array.from(mergedClosedMap.values())
+        .sort((a, b) => b.settledAt - a.settledAt)
+        .slice(0, 500);
+    } else {
+      for (const t of user.account.live.closedTrades) mergedClosedMap.set(t.id, t);
+      for (const t of sbSnapshot.liveClosedTrades) mergedClosedMap.set(t.id, t);
+      const mergedClosed = Array.from(mergedClosedMap.values())
+        .sort((a, b) => b.settledAt - a.settledAt)
+        .slice(0, 500);
+      if (mergedClosed.length > 0) {
+        user.account.live.closedTrades = mergedClosed;
+      }
+    }
+    const allClosedIds = new Set(user.account.live.closedTrades.map((t) => t.id));
 
     if (shouldAdoptSbState) {
       const activeById = new Map<string, ActiveTrade>();
@@ -1459,12 +1493,12 @@ export async function createBrokerApp(
     user: StoredUser | null,
     _newlyClosedDemo: readonly ClosedTrade[] = [],
     newlyClosedLive: readonly ClosedTrade[] = [],
-    awaitInForeground = isServerless
+    awaitInForeground = isServerless || newlyClosedLive.length > 0
   ): Promise<void> {
     if (!user) return;
     const auth = verifiedFirebaseRequestAuth.get(req);
-    if (newlyClosedLive.length > 0 && auth) {
-      updateCloudDailyLeaderboardCacheForUser(user, auth.uid);
+    if (newlyClosedLive.length > 0) {
+      updateCloudDailyLeaderboardCacheForUser(user, auth?.uid);
     }
     if (!isServerSupabaseConfigured()) return;
     const targetUid =
@@ -1474,22 +1508,49 @@ export async function createBrokerApp(
       getRequestsForUser(user.id, user.email).deposits,
       user.account.live.transactions
     );
-    const syncPromise = syncUserSessionStateInSupabaseRest({
-      uid: targetUid,
-      email: user.email,
-      displayName: user.fullName,
-      country: user.country,
-      activeMode: user.account.activeMode,
-      demoBalance: user.account.demo.balance,
-      pendingLiveTrades: user.account.live.activeTrades,
-      depositedMethodIds,
-      ledgerUpdatedAt: user.account.ledgerUpdatedAt ?? Date.now(),
-      lastSeenAt: Date.now(),
-    });
+    const syncTask = (async () => {
+      if (newlyClosedLive.length > 0) {
+        let latestSbBalance: number | undefined;
+        for (const trade of newlyClosedLive) {
+          const settledRes = await settleTradeAtomicInSupabaseRest({
+            uid: targetUid,
+            trade,
+            email: user.email,
+            displayName: user.fullName,
+            country: user.country,
+            seedInitialBalance: user.account.live.balance,
+            stakeAlreadyDeducted: true,
+          }).catch(() => ({ ok: false as const }));
+          if (settledRes.ok && typeof settledRes.newBalance === 'number') {
+            latestSbBalance = settledRes.newBalance;
+          }
+        }
+        if (typeof latestSbBalance === 'number') {
+          user.account.live.balance = computeAvailableLiveBalance(
+            latestSbBalance,
+            user.account.live.activeTrades
+          );
+          saveUsersToDisk();
+        }
+        await hydrateDailyLeaderboardFromCloud(getUtcDayKey(), true).catch(() => {});
+      }
+      await syncUserSessionStateInSupabaseRest({
+        uid: targetUid,
+        email: user.email,
+        displayName: user.fullName,
+        country: user.country,
+        activeMode: user.account.activeMode,
+        demoBalance: user.account.demo.balance,
+        pendingLiveTrades: user.account.live.activeTrades,
+        depositedMethodIds,
+        ledgerUpdatedAt: user.account.ledgerUpdatedAt ?? Date.now(),
+        lastSeenAt: Date.now(),
+      });
+    })();
     if (awaitInForeground) {
-      await syncPromise.catch(() => false);
+      await syncTask.catch(() => false);
     } else {
-      void syncPromise.catch(() => false);
+      void syncTask.catch(() => false);
     }
   }
 
@@ -2382,7 +2443,7 @@ export async function createBrokerApp(
     const nowMs = Date.now();
     await Promise.all([
       hydrateAuthenticatedUserFromHeaders(req),
-      hydrateDailyLeaderboardFromCloud(getUtcDayKey(nowMs)),
+      hydrateDailyLeaderboardFromCloud(getUtcDayKey(nowMs), req.query.fresh === '1'),
     ]);
     const ctx = getActiveAccountContext(req);
     const settled = await settleExpiredTradesForAccount(
@@ -2785,7 +2846,34 @@ export async function createBrokerApp(
         ctx.ledger.balance = cloudPostOpenBalance;
       }
     } else {
-      ctx.ledger.balance = Math.round((ctx.ledger.balance - parsedAmount) * 100) / 100;
+      let openFallbackBalance = Math.round((ctx.ledger.balance - parsedAmount) * 100) / 100;
+      if (ctx.account.activeMode === 'LIVE' && ctx.user && isServerSupabaseConfigured()) {
+        const fbAuth = verifiedFirebaseRequestAuth.get(req);
+        const targetUid =
+          fbAuth?.uid || userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) || ctx.user.id;
+        const sbOpen = await openLiveTradeInSupabaseRest({
+          uid: targetUid,
+          amount: parsedAmount,
+          displayName: ctx.user.fullName,
+          country: ctx.user.country,
+          email: ctx.user.email,
+          seedInitialBalance: ctx.ledger.balance,
+          tradeId: trade.id,
+          pendingTrade: trade,
+        });
+        if (!sbOpen.ok && sbOpen.reason === 'INSUFFICIENT_BALANCE') {
+          if (typeof sbOpen.currentBalance === 'number') {
+            ctx.ledger.balance = sbOpen.currentBalance;
+            ctx.persist();
+          }
+          res.status(400).json({ error: 'Insufficient Live balance for this trade.' });
+          return;
+        }
+        if (sbOpen.ok && typeof sbOpen.newBalance === 'number') {
+          openFallbackBalance = sbOpen.newBalance;
+        }
+      }
+      ctx.ledger.balance = openFallbackBalance;
     }
     ctx.ledger.activeTrades = [trade, ...ctx.ledger.activeTrades];
     if (
@@ -2852,6 +2940,11 @@ export async function createBrokerApp(
       );
     }
     res.json(toAccountState(ctx.account, ctx.label));
+  });
+
+  app.get('/api/config/supabase', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPublicSupabaseClientConfigServer());
   });
 
   app.get('/api/config/payouts', async (_req, res) => {

@@ -20,6 +20,7 @@ import {
   type OtcControlMap,
   type WalletTransaction,
 } from '../shared/trading.ts';
+import type { CloudDailyLeaderboardRow } from '../shared/leaderboard.ts';
 
 const REST_TIMEOUT_MS = 4500;
 export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
@@ -34,6 +35,31 @@ export function getServerSupabaseConfig(): { url: string; anonKey: string; confi
     .replace(/\/+$/, '');
   const anonKey = (
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  const validUrl = /^https?:\/\/[a-zA-Z0-9.-]+/.test(url);
+  return {
+    url,
+    anonKey,
+    configured: validUrl && anonKey.length >= 20,
+  };
+}
+
+export function getPublicSupabaseClientConfigServer(): {
+  url: string;
+  anonKey: string;
+  configured: boolean;
+} {
+  const url = (
+    process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    DEFAULT_SUPABASE_URL
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const anonKey = (
     process.env.SUPABASE_ANON_KEY ||
     process.env.VITE_SUPABASE_ANON_KEY ||
     ''
@@ -938,5 +964,187 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
     return { users, walletRequests };
   } catch {
     return null;
+  }
+}
+
+export async function fetchDailyLeaderboardFromSupabaseRest(
+  dayKey: string
+): Promise<CloudDailyLeaderboardRow[] | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  const cleanDayKey = dayKey.trim();
+  if (!cleanDayKey) return null;
+
+  try {
+    const res = await supabaseRestFetch(
+      `leaderboard_daily?day_key=eq.${encodeURIComponent(
+        cleanDayKey
+      )}&is_public_leaderboard=eq.true&order=net_profit_usd.desc&limit=100`
+    );
+    if (!res || !res.ok) return null;
+    const rows = (await res.json().catch(() => null)) as Record<string, unknown>[] | null;
+    if (!Array.isArray(rows)) return null;
+
+    const out: CloudDailyLeaderboardRow[] = [];
+    for (const row of rows) {
+      const uid = typeof row.user_id === 'string' ? row.user_id.trim() : '';
+      if (!uid) continue;
+      out.push({
+        uid,
+        dayKey: typeof row.day_key === 'string' && row.day_key ? row.day_key : cleanDayKey,
+        displayName:
+          typeof row.display_name === 'string' && row.display_name.trim()
+            ? row.display_name.trim().slice(0, 80)
+            : 'Trader',
+        country:
+          typeof row.country === 'string' && row.country.trim()
+            ? row.country.trim().slice(0, 60)
+            : 'BD',
+        netProfitUsd: roundUsd(toNum(row.net_profit_usd, 0)),
+        tradesCount: Math.max(0, Math.floor(toNum(row.trades_count, 0))),
+        winCount: Math.max(0, Math.floor(toNum(row.win_count, 0))),
+        turnoverUsd: roundUsd(Math.max(0, toNum(row.turnover_usd, 0))),
+      });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export async function openLiveTradeInSupabaseRest(params: {
+  uid: string;
+  amount: number;
+  displayName?: string;
+  country?: string;
+  email?: string;
+  seedInitialBalance?: number;
+  tradeId?: string;
+  pendingTrade?: ActiveTrade;
+}): Promise<{
+  ok: boolean;
+  reason?: 'INSUFFICIENT_BALANCE' | 'UNAVAILABLE';
+  newBalance?: number;
+  currentBalance?: number;
+}> {
+  if (!isServerSupabaseConfigured()) return { ok: false, reason: 'UNAVAILABLE' };
+  const cleanId = params.uid.trim();
+  if (!cleanId) return { ok: false, reason: 'UNAVAILABLE' };
+
+  const cleanEmail = normalizeEmail(params.email) ?? null;
+  const requestedName = (params.displayName || '').trim().slice(0, 80) || 'Trader';
+  const requestedCountry = (params.country || '').trim().slice(0, 60) || 'BD';
+  const baseArgs = {
+    p_user_id: cleanId,
+    p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
+    p_display_name: requestedName,
+    p_country: requestedCountry,
+    p_email: cleanEmail,
+    p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+  };
+  const cleanTradeId = params.tradeId?.trim() || params.pendingTrade?.id?.trim() || null;
+  const sanitizedPending =
+    params.pendingTrade && params.pendingTrade.id
+      ? { ...params.pendingTrade, stakeDeducted: true }
+      : null;
+
+  try {
+    let res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...baseArgs,
+        p_trade_id: cleanTradeId,
+        p_pending_trade: sanitizedPending,
+      }),
+    });
+    if (res && !res.ok && (res.status === 404 || res.status === 400)) {
+      res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...baseArgs,
+          p_trade_id: cleanTradeId,
+        }),
+      });
+    }
+    if (res && !res.ok && (res.status === 404 || res.status === 400)) {
+      res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
+        method: 'POST',
+        body: JSON.stringify(baseArgs),
+      });
+    }
+    if (!res || !res.ok) return { ok: false, reason: 'UNAVAILABLE' };
+
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data) return { ok: false, reason: 'UNAVAILABLE' };
+    if (data.ok !== true) {
+      return {
+        ok: false,
+        reason: data.reason === 'INSUFFICIENT_BALANCE' ? 'INSUFFICIENT_BALANCE' : 'UNAVAILABLE',
+        currentBalance: roundUsd(Math.max(0, toNum(data.current_balance, 0))),
+      };
+    }
+
+    return {
+      ok: true,
+      newBalance: roundUsd(Math.max(0, toNum(data.new_balance, 0))),
+    };
+  } catch {
+    return { ok: false, reason: 'UNAVAILABLE' };
+  }
+}
+
+export async function settleTradeAtomicInSupabaseRest(params: {
+  uid: string;
+  trade: ClosedTrade;
+  email?: string;
+  displayName?: string;
+  country?: string;
+  seedInitialBalance?: number;
+  stakeAlreadyDeducted?: boolean;
+}): Promise<{
+  ok: boolean;
+  alreadySettled?: boolean;
+  newBalance?: number;
+  pnl?: number;
+}> {
+  if (!isServerSupabaseConfigured()) return { ok: false };
+  const cleanId = params.uid.trim();
+  const trade = params.trade;
+  if (!cleanId || !trade.id) return { ok: false };
+
+  try {
+    const res = await supabaseRestFetch('rpc/settle_trade_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_user_id: cleanId,
+        p_trade_id: trade.id,
+        p_email: normalizeEmail(params.email) ?? null,
+        p_display_name: (params.displayName || '').trim().slice(0, 80) || 'Trader',
+        p_country: (params.country || '').trim().slice(0, 60) || 'BD',
+        p_symbol: (trade.symbol || 'EURUSD_OTC').slice(0, 24),
+        p_pair: (trade.pair || 'EUR/USD (OTC)').slice(0, 40),
+        p_direction: trade.direction === 'DOWN' ? 'SELL' : 'BUY',
+        p_amount: roundUsd(Math.max(0.01, trade.amount)),
+        p_payout_percent: Number.isFinite(trade.payoutPercent) ? trade.payoutPercent : 85,
+        p_entry_price: trade.entryPrice > 0 ? trade.entryPrice : 1,
+        p_exit_price: trade.closePrice > 0 ? trade.closePrice : trade.entryPrice || 1,
+        p_opened_at: Math.floor(trade.openedAt || trade.settledAt - 60_000),
+        p_expires_at: Math.floor(trade.expiresAt || trade.settledAt),
+        p_settled_at: Math.floor(trade.settledAt || Date.now()),
+        p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+        p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
+      }),
+    });
+    if (!res || !res.ok) return { ok: false };
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data) return { ok: false };
+    return {
+      ok: true,
+      alreadySettled: data.already_settled === true,
+      newBalance:
+        data.new_balance !== undefined ? roundUsd(Math.max(0, toNum(data.new_balance, 0))) : undefined,
+      pnl: data.pnl !== undefined ? roundUsd(toNum(data.pnl, 0)) : undefined,
+    };
+  } catch {
+    return { ok: false };
   }
 }

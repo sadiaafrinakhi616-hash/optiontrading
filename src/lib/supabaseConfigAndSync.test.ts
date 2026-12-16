@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  CUSTOM_SUPABASE_KEY_KEY,
+  CUSTOM_SUPABASE_URL_KEY,
   DEFAULT_SUPABASE_URL,
   SUPABASE_SETUP_SQL,
   getSupabaseConfig,
+  setRuntimeSupabaseEnvFallback,
 } from './supabase.ts';
 import { extractAdminHashFromSettingsRow } from './supabaseStore.ts';
 import { extractAdminHashFromRestRow } from '../server/supabaseRest.ts';
@@ -32,6 +35,7 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
     'ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS settings_updated_at bigint NOT NULL DEFAULT 0;',
     'DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric)',
     'p_trade_id text DEFAULT NULL',
+    'p_pending_trade jsonb DEFAULT NULL',
     'DROP FUNCTION IF EXISTS public.apply_wallet_delta_atomic(text, numeric, text, text, text)',
     'p_idempotency_key text DEFAULT NULL',
     'CREATE OR REPLACE FUNCTION public.sync_user_session_state_atomic(',
@@ -225,4 +229,59 @@ test('shouldBackfillUntradedCloudBalance refuses to overwrite or revive balance 
     false
   );
 });
+
+test('getSupabaseConfig prioritizes localStorage > env > runtime env fallback reliably', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevEnvUrl = process.env.VITE_SUPABASE_URL;
+  const prevEnvKey = process.env.VITE_SUPABASE_ANON_KEY;
+  const store = new Map<string, string>();
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  };
+  delete process.env.VITE_SUPABASE_URL;
+  delete process.env.VITE_SUPABASE_ANON_KEY;
+
+  try {
+    const runtimeCfg = setRuntimeSupabaseEnvFallback(
+      'https://runtime-proj.supabase.co',
+      'runtime-anon-key-0123456789abcdef'
+    );
+    assert.equal(runtimeCfg.configured, true);
+    assert.equal(runtimeCfg.source, 'env');
+    assert.equal(runtimeCfg.url, 'https://runtime-proj.supabase.co');
+    assert.equal(runtimeCfg.anonKey, 'runtime-anon-key-0123456789abcdef');
+
+    process.env.VITE_SUPABASE_URL = 'https://env-proj.supabase.co';
+    process.env.VITE_SUPABASE_ANON_KEY = 'env-anon-key-0123456789abcdef';
+    const envCfg = getSupabaseConfig();
+    assert.equal(envCfg.configured, true);
+    assert.equal(envCfg.source, 'env');
+    assert.equal(envCfg.url, 'https://env-proj.supabase.co');
+    assert.equal(envCfg.anonKey, 'env-anon-key-0123456789abcdef');
+
+    store.set(CUSTOM_SUPABASE_URL_KEY, 'https://browser-proj.supabase.co');
+    store.set(CUSTOM_SUPABASE_KEY_KEY, 'browser-anon-key-0123456789abcdef');
+    const localCfg = getSupabaseConfig();
+    assert.equal(localCfg.configured, true);
+    assert.equal(localCfg.source, 'localStorage');
+    assert.equal(localCfg.url, 'https://browser-proj.supabase.co');
+    assert.equal(localCfg.anonKey, 'browser-anon-key-0123456789abcdef');
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevEnvUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevEnvUrl;
+    if (prevEnvKey === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevEnvKey;
+  }
+});
+
 

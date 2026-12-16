@@ -779,6 +779,7 @@ export async function openLiveTradeInSupabase(params: {
   emailVerified?: boolean;
   seedInitialBalance?: number;
   tradeId?: string;
+  pendingTrade?: ActiveTrade;
 }): Promise<OpenLiveTradeSupabaseResult> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) {
@@ -790,20 +791,60 @@ export async function openLiveTradeInSupabase(params: {
     const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
     const targetUserId =
       typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+    const resolvedName =
+      typeof resolved?.display_name === 'string' && resolved.display_name.trim()
+        ? resolved.display_name.trim().slice(0, 80)
+        : '';
+    const resolvedCountry =
+      typeof resolved?.country === 'string' && resolved.country.trim()
+        ? resolved.country.trim().slice(0, 60)
+        : '';
+    const requestedName = (params.displayName || '').trim().slice(0, 80);
+    const requestedCountry = (params.country || '').trim().slice(0, 60);
+    const effectiveName =
+      requestedName && requestedName !== 'Trader'
+        ? requestedName
+        : resolvedName || requestedName || 'Trader';
+    const effectiveCountry =
+      requestedCountry && requestedCountry !== 'BD'
+        ? requestedCountry
+        : resolvedCountry || requestedCountry || 'BD';
 
     const baseArgs = {
       p_user_id: targetUserId,
       p_amount: roundUsd(Math.max(0.01, Number(params.amount) || 0)),
-      p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
-      p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+      p_display_name: effectiveName,
+      p_country: effectiveCountry,
       p_email: cleanEmail ?? null,
       p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
     };
 
+    const cleanTradeId = params.tradeId?.trim() || params.pendingTrade?.id?.trim() || null;
+    const sanitizedPendingTrade =
+      params.pendingTrade && params.pendingTrade.id
+        ? { ...params.pendingTrade, stakeDeducted: true }
+        : null;
+
     let { data, error } = await client.rpc('open_live_trade_atomic', {
       ...baseArgs,
-      p_trade_id: params.tradeId?.trim() || null,
+      p_trade_id: cleanTradeId,
+      p_pending_trade: sanitizedPendingTrade,
     });
+
+    if (
+      error &&
+      (error.code === 'PGRST202' ||
+        error.code === '42883' ||
+        (error.message || '').toLowerCase().includes('p_pending_trade') ||
+        (error.message || '').toLowerCase().includes('open_live_trade_atomic'))
+    ) {
+      const retry7 = await client.rpc('open_live_trade_atomic', {
+        ...baseArgs,
+        p_trade_id: cleanTradeId,
+      });
+      data = retry7.data;
+      error = retry7.error;
+    }
 
     if (
       error &&
@@ -817,6 +858,9 @@ export async function openLiveTradeInSupabase(params: {
     }
 
     if (error || !data || typeof data !== 'object') {
+      if (error) {
+        console.warn('[supabaseStore] open_live_trade_atomic RPC failed:', error.code, error.message);
+      }
       return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
     }
 
@@ -840,8 +884,8 @@ export async function openLiveTradeInSupabase(params: {
       nextUser: parsedProfile ?? {
         uid: targetUserId,
         ...(cleanEmail ? { email: cleanEmail, emailVerified: true } : {}),
-        displayName: params.displayName || 'Trader',
-        country: params.country || 'BD',
+        displayName: effectiveName,
+        country: effectiveCountry,
         balance: newBalance,
         totalProfit: 0,
         totalTurnover: 0,
@@ -851,7 +895,8 @@ export async function openLiveTradeInSupabase(params: {
         updatedAtMs: Date.now(),
       },
     };
-  } catch {
+  } catch (err) {
+    console.warn('[supabaseStore] openLiveTradeInSupabase unexpected error:', err);
     return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
   }
 }
@@ -870,6 +915,25 @@ export async function settleTradeAtomicallyInSupabase(
     const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
     const targetUserId =
       typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+    const resolvedName =
+      typeof resolved?.display_name === 'string' && resolved.display_name.trim()
+        ? resolved.display_name.trim().slice(0, 80)
+        : '';
+    const resolvedCountry =
+      typeof resolved?.country === 'string' && resolved.country.trim()
+        ? resolved.country.trim().slice(0, 60)
+        : '';
+    const requestedName = (params.displayName || '').trim().slice(0, 80);
+    const requestedCountry = (params.country || '').trim().slice(0, 60);
+    const effectiveName =
+      requestedName && requestedName !== 'Trader'
+        ? requestedName
+        : resolvedName || requestedName || 'Trader';
+    const effectiveCountry =
+      requestedCountry && requestedCountry !== 'BD'
+        ? requestedCountry
+        : resolvedCountry || requestedCountry || 'BD';
+
     const settledAtMs =
       typeof params.settledAtMs === 'number' && Number.isFinite(params.settledAtMs) && params.settledAtMs > 0
         ? Math.floor(params.settledAtMs)
@@ -888,8 +952,8 @@ export async function settleTradeAtomicallyInSupabase(
       p_user_id: targetUserId,
       p_trade_id: tradeId,
       p_email: cleanEmail ?? null,
-      p_display_name: (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader',
-      p_country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
+      p_display_name: effectiveName,
+      p_country: effectiveCountry,
       p_symbol: (params.symbol || 'EURUSD_OTC').slice(0, 24),
       p_pair: (params.pair || 'EUR/USD (OTC)').slice(0, 40),
       p_direction: params.direction === 'DOWN' || params.direction === 'SELL' ? 'SELL' : 'BUY',
@@ -905,6 +969,9 @@ export async function settleTradeAtomicallyInSupabase(
     });
 
     if (error || !data || typeof data !== 'object') {
+      if (error) {
+        console.warn('[supabaseStore] settle_trade_atomic RPC failed:', error.code, error.message);
+      }
       return null;
     }
 
@@ -917,6 +984,8 @@ export async function settleTradeAtomicallyInSupabase(
       ...params,
       uid: targetUserId,
       tradeId,
+      displayName: effectiveName,
+      country: effectiveCountry,
       entryPrice: safeEntry,
       exitPrice: safeExit,
       settledAtMs,
@@ -942,7 +1011,8 @@ export async function settleTradeAtomicallyInSupabase(
       nextTrade: nextTrade ?? fallback.nextTrade,
       nextDailyBalance: nextDaily ?? fallback.nextDailyBalance,
     };
-  } catch {
+  } catch (err) {
+    console.warn('[supabaseStore] settleTradeAtomicallyInSupabase unexpected error:', err);
     return null;
   }
 }
@@ -1779,15 +1849,98 @@ export async function syncUserWithdrawalsBatchToSupabase(
 // Leaderboard Daily
 // ============================================================================
 
+export async function loadDailyBalancesFromSupabase(
+  uid?: string,
+  email?: string
+): Promise<DailyBalanceDoc[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+  const cleanUid = uid?.trim() || '';
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanUid && !cleanEmail) return [];
+
+  try {
+    const { allIds } = await resolveProfileRows(client, { uid: cleanUid, email: cleanEmail });
+    const targetIds = allIds.length > 0 ? allIds : cleanUid ? [cleanUid] : [];
+    if (targetIds.length === 0) return [];
+
+    const { data, error } = await client
+      .from('daily_balances')
+      .select('*')
+      .in('user_id', targetIds)
+      .order('date_key', { ascending: false })
+      .limit(60);
+    if (error || !Array.isArray(data)) return [];
+
+    const out: DailyBalanceDoc[] = [];
+    for (const row of data as Record<string, unknown>[]) {
+      const parsed = dailyBalanceRowToDoc(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchFreshLiveStateAndLeaderboardFromSupabase(params: {
+  uid?: string;
+  email?: string;
+  userName?: string;
+  dayKey?: string;
+}): Promise<{
+  snapshot: {
+    quotexUser: QuotexUserDoc | null;
+    account: CloudRestoredUserAccount | null;
+    profile: CloudRestoredUser | null;
+  };
+  subcollections: LoadedUserSubcollections | null;
+  dailyBalances: DailyBalanceDoc[];
+  leaderboardEntries: CloudRestoredLeaderboardDailyEntry[];
+}> {
+  const cleanUid = params.uid?.trim() || undefined;
+  const cleanEmail = normalizeEmail(params.email);
+  const dayKey = params.dayKey || getUtcDayKey();
+
+  const [snapshot, subcollections, dailyBalances, leaderboardEntries] = await Promise.all([
+    cleanUid || cleanEmail
+      ? loadUserProfileSnapshotFromSupabase(cleanUid, cleanEmail).catch(() => ({
+          quotexUser: null,
+          account: null,
+          profile: null,
+        }))
+      : Promise.resolve({ quotexUser: null, account: null, profile: null }),
+    cleanUid || cleanEmail
+      ? loadUserSubcollectionsFromSupabase(cleanUid, {
+          userId: cleanUid,
+          userName: params.userName,
+          userEmail: cleanEmail,
+        }).catch(() => null)
+      : Promise.resolve(null),
+    cleanUid || cleanEmail
+      ? loadDailyBalancesFromSupabase(cleanUid, cleanEmail).catch(() => [])
+      : Promise.resolve([]),
+    loadDailyLeaderboardFromSupabase(dayKey).catch(() => []),
+  ]);
+
+  return {
+    snapshot,
+    subcollections,
+    dailyBalances,
+    leaderboardEntries,
+  };
+}
+
 export async function syncUserLiveLeaderboardDailyToSupabase(params: {
   uid: string;
+  email?: string;
   displayName: string;
   country?: string;
   liveClosedTrades: readonly ClosedTrade[];
   nowMs?: number;
 }): Promise<CloudRestoredLeaderboardDailyEntry | null> {
   const client = getSupabaseClient();
-  if (!client || !params.uid.trim()) return null;
+  if (!client || (!params.uid.trim() && !params.email?.trim())) return null;
 
   const nowMs = params.nowMs ?? Date.now();
   const bounds = getLeaderboardWindowBounds(nowMs);
@@ -1806,16 +1959,40 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
     if (t.outcome === 'WON') winCount += 1;
   }
 
-  const rowId = `${dayKey}_${params.uid.trim()}`;
-  const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
-  const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
-
   try {
+    const cleanEmail = normalizeEmail(params.email);
+    const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    const canonicalUid =
+      typeof resolved?.id === 'string' && resolved.id.trim()
+        ? resolved.id.trim()
+        : params.uid.trim();
+    if (!canonicalUid) return null;
+
+    const resolvedName =
+      typeof resolved?.display_name === 'string' && resolved.display_name.trim()
+        ? resolved.display_name.trim().slice(0, 80)
+        : '';
+    const resolvedCountry =
+      typeof resolved?.country === 'string' && resolved.country.trim()
+        ? resolved.country.trim().slice(0, 60)
+        : '';
+    const requestedName = (params.displayName || '').trim().slice(0, 80);
+    const requestedCountry = (params.country || '').trim().slice(0, 60);
+    const cleanName =
+      requestedName && requestedName !== 'Trader'
+        ? requestedName
+        : resolvedName || requestedName || 'Trader';
+    const cleanCountry =
+      requestedCountry && requestedCountry !== 'BD'
+        ? requestedCountry
+        : resolvedCountry || requestedCountry || 'BD';
+
+    const rowId = `${dayKey}_${canonicalUid}`;
     const { error } = await client.from('leaderboard_daily').upsert(
       {
         id: rowId,
         day_key: dayKey,
-        user_id: params.uid.trim(),
+        user_id: canonicalUid,
         display_name: cleanName,
         country: cleanCountry,
         net_profit_usd: roundUsd(netProfitUsd),
@@ -1830,7 +2007,7 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
 
     if (error) return null;
     return {
-      uid: params.uid.trim(),
+      uid: canonicalUid,
       dayKey,
       displayName: cleanName,
       country: cleanCountry,

@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS public.affiliate_attributions (
 
 -- 10. Atomic Live Trade Open, Settlement, Wallet & Session Sync RPC Functions
 DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric);
+DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric, text);
 
 CREATE OR REPLACE FUNCTION public.open_live_trade_atomic(
   p_user_id text,
@@ -261,7 +262,8 @@ CREATE OR REPLACE FUNCTION public.open_live_trade_atomic(
   p_country text DEFAULT 'BD',
   p_email text DEFAULT NULL,
   p_seed_balance numeric DEFAULT 0,
-  p_trade_id text DEFAULT NULL
+  p_trade_id text DEFAULT NULL,
+  p_pending_trade jsonb DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -280,6 +282,8 @@ DECLARE
   v_now_ms bigint;
   v_was_inserted boolean := false;
   v_next_opened_ids jsonb;
+  v_next_pending_trades jsonb;
+  v_pending_trade_id text;
 BEGIN
   IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
     RETURN jsonb_build_object('ok', true, 'probe', true);
@@ -402,6 +406,34 @@ BEGIN
     v_next_opened_ids := coalesce(v_profile.opened_trade_ids, '[]'::jsonb);
   END IF;
 
+  v_next_pending_trades := coalesce(v_profile.pending_live_trades, '[]'::jsonb);
+  IF p_pending_trade IS NOT NULL AND jsonb_typeof(p_pending_trade) = 'object' THEN
+    v_pending_trade_id := NULLIF(trim(coalesce(p_pending_trade->>'id', '')), '');
+    IF v_pending_trade_id IS NOT NULL THEN
+      SELECT coalesce(jsonb_agg(elem ORDER BY ord), '[]'::jsonb)
+      INTO v_next_pending_trades
+      FROM (
+        SELECT elem, ord
+        FROM jsonb_array_elements(
+          jsonb_build_array(p_pending_trade || jsonb_build_object('stakeDeducted', true)) ||
+          coalesce(
+            (
+              SELECT jsonb_agg(existing_elem)
+              FROM jsonb_array_elements(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) AS existing_elem
+              WHERE existing_elem->>'id' IS DISTINCT FROM v_pending_trade_id
+                AND NOT EXISTS (
+                  SELECT 1 FROM public.trades t WHERE t.id = (existing_elem->>'id')
+                )
+            ),
+            '[]'::jsonb
+          )
+        ) WITH ORDINALITY AS t(elem, ord)
+        ORDER BY ord ASC
+        LIMIT 30
+      ) sub;
+    END IF;
+  END IF;
+
   UPDATE public.profiles
   SET
     email = CASE
@@ -414,9 +446,17 @@ BEGIN
       THEN v_clean_email
       ELSE email
     END,
-    display_name = v_clean_name,
-    country = v_clean_country,
+    display_name = CASE
+      WHEN v_clean_name = 'Trader' AND coalesce(NULLIF(trim(display_name), ''), '') <> '' THEN display_name
+      ELSE v_clean_name
+    END,
+    country = CASE
+      WHEN v_clean_country = 'BD' AND coalesce(NULLIF(trim(country), ''), '') <> '' THEN country
+      ELSE v_clean_country
+    END,
+    active_mode = 'LIVE',
     live_balance = v_new_balance,
+    pending_live_trades = v_next_pending_trades,
     opened_trade_ids = v_next_opened_ids,
     ledger_updated_at = greatest(coalesce(ledger_updated_at, 0), v_now_ms),
     last_seen_at = greatest(coalesce(last_seen_at, 0), v_now_ms),
@@ -478,6 +518,8 @@ DECLARE
   v_lb_id text;
   v_clean_name text;
   v_clean_country text;
+  v_effective_name text;
+  v_effective_country text;
   v_clean_email text;
   v_was_inserted boolean := false;
 BEGIN
@@ -522,11 +564,30 @@ BEGIN
   v_daily_id := v_target_user_id || '_' || v_date_key;
   v_lb_id := v_date_key || '_' || v_target_user_id;
 
-  -- Idempotency check (trade already settled -> never settle twice)
+  -- Idempotency check (trade already settled -> never settle twice, but clean any stale pending entry)
   SELECT * INTO v_existing_trade FROM public.trades WHERE id = trim(p_trade_id);
   IF FOUND THEN
     IF v_profile.id IS NULL THEN
-      SELECT * INTO v_profile FROM public.profiles WHERE id = v_existing_trade.user_id;
+      SELECT * INTO v_profile FROM public.profiles WHERE id = v_existing_trade.user_id FOR UPDATE;
+    END IF;
+    IF v_profile.id IS NOT NULL AND EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) AS elem
+      WHERE elem->>'id' = trim(p_trade_id)
+    ) THEN
+      UPDATE public.profiles
+      SET
+        pending_live_trades = coalesce(
+          (
+            SELECT jsonb_agg(elem)
+            FROM jsonb_array_elements(coalesce(pending_live_trades, '[]'::jsonb)) AS elem
+            WHERE elem->>'id' IS DISTINCT FROM trim(p_trade_id)
+          ),
+          '[]'::jsonb
+        ),
+        updated_at = now()
+      WHERE id = v_profile.id
+      RETURNING * INTO v_profile;
     END IF;
     SELECT * INTO v_daily
     FROM public.daily_balances
@@ -622,6 +683,14 @@ BEGIN
   END IF;
 
   v_new_balance := round(greatest(0, v_base_balance + v_balance_delta)::numeric, 2);
+  v_effective_name := CASE
+    WHEN v_clean_name = 'Trader' AND coalesce(NULLIF(trim(v_profile.display_name), ''), '') <> '' THEN v_profile.display_name
+    ELSE v_clean_name
+  END;
+  v_effective_country := CASE
+    WHEN v_clean_country = 'BD' AND coalesce(NULLIF(trim(v_profile.country), ''), '') <> '' THEN v_profile.country
+    ELSE v_clean_country
+  END;
 
   UPDATE public.profiles
   SET
@@ -635,8 +704,8 @@ BEGIN
       THEN v_clean_email
       ELSE email
     END,
-    display_name = v_clean_name,
-    country = v_clean_country,
+    display_name = v_effective_name,
+    country = v_effective_country,
     live_balance = v_new_balance,
     total_profit = round((coalesce(total_profit, 0) + v_pnl)::numeric, 2),
     total_turnover = round((coalesce(total_turnover, 0) + v_safe_amount)::numeric, 2),
@@ -711,8 +780,8 @@ BEGIN
     v_lb_id,
     v_date_key,
     v_target_user_id,
-    v_clean_name,
-    v_clean_country,
+    v_effective_name,
+    v_effective_country,
     v_pnl,
     1,
     CASE WHEN v_result = 'WIN' THEN 1 ELSE 0 END,
@@ -1092,16 +1161,29 @@ END $$;
 let cachedClient: SupabaseClient | null = null;
 let cachedConfigSig = '';
 let configVersion = 0;
+let runtimeEnvConfig: { url: string; anonKey: string } | null = null;
+let runtimeConfigPromise: Promise<SupabaseConfigState> | null = null;
 const configListeners = new Set<() => void>();
 
 function readEnvValue(key: 'VITE_SUPABASE_URL' | 'VITE_SUPABASE_ANON_KEY'): string {
   try {
     const metaEnv = (import.meta as unknown as { env?: Record<string, unknown> }).env;
     const raw = metaEnv?.[key];
-    return typeof raw === 'string' ? raw.trim() : '';
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
   } catch {
-    return '';
+    // Ignore import.meta access errors
   }
+  try {
+    const procEnv = (globalThis as { process?: { env?: Record<string, unknown> } }).process?.env;
+    if (procEnv) {
+      const altKey = key === 'VITE_SUPABASE_URL' ? 'SUPABASE_URL' : 'SUPABASE_ANON_KEY';
+      const val = procEnv[key] ?? procEnv[altKey];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+  } catch {
+    // Ignore process.env errors
+  }
+  return '';
 }
 
 function readLocalStorageValue(key: string): string {
@@ -1113,6 +1195,69 @@ function readLocalStorageValue(key: string): string {
   }
 }
 
+export function setRuntimeSupabaseEnvFallback(
+  url?: string | null,
+  anonKey?: string | null
+): SupabaseConfigState {
+  const cleanUrl = (url ?? '').trim().replace(/\/+$/, '');
+  const cleanKey = (anonKey ?? '').trim();
+  const validUrl = /^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(cleanUrl);
+  if (validUrl && cleanKey.length >= 20) {
+    const changed =
+      !runtimeEnvConfig ||
+      runtimeEnvConfig.url !== cleanUrl ||
+      runtimeEnvConfig.anonKey !== cleanKey;
+    runtimeEnvConfig = { url: cleanUrl, anonKey: cleanKey };
+    if (changed) {
+      cachedClient = null;
+      cachedConfigSig = '';
+      notifySupabaseConfigChanged();
+    }
+  }
+  return getSupabaseConfig();
+}
+
+export async function hydrateSupabaseConfigFromRuntime(
+  endpointUrl = '/api/config/supabase',
+  force = false
+): Promise<SupabaseConfigState> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return getSupabaseConfig();
+  }
+  if (!force && runtimeConfigPromise) {
+    return runtimeConfigPromise;
+  }
+  runtimeConfigPromise = (async () => {
+    try {
+      const res = await fetch(endpointUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return getSupabaseConfig();
+      const body = (await res.json().catch(() => null)) as {
+        url?: unknown;
+        anonKey?: unknown;
+        configured?: unknown;
+      } | null;
+      if (
+        body &&
+        body.configured === true &&
+        typeof body.url === 'string' &&
+        typeof body.anonKey === 'string'
+      ) {
+        return setRuntimeSupabaseEnvFallback(body.url, body.anonKey);
+      }
+    } catch {
+      // Ignore runtime config endpoint unavailability
+    } finally {
+      runtimeConfigPromise = null;
+    }
+    return getSupabaseConfig();
+  })();
+  return runtimeConfigPromise;
+}
+
 export function getSupabaseConfig(): SupabaseConfigState {
   const customUrl = readLocalStorageValue(CUSTOM_SUPABASE_URL_KEY).replace(/\/+$/, '');
   const customKey = readLocalStorageValue(CUSTOM_SUPABASE_KEY_KEY);
@@ -1121,16 +1266,29 @@ export function getSupabaseConfig(): SupabaseConfigState {
       url: customUrl,
       anonKey: customKey,
       source: 'localStorage',
-      configured: true,
+      configured: /^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(customUrl) && customKey.length >= 20,
     };
   }
 
   const envUrl = readEnvValue('VITE_SUPABASE_URL').replace(/\/+$/, '');
   const envKey = readEnvValue('VITE_SUPABASE_ANON_KEY');
-  if ((envUrl || DEFAULT_SUPABASE_URL) && envKey) {
+  if ((envUrl || customUrl || DEFAULT_SUPABASE_URL) && envKey.length >= 20) {
     return {
-      url: envUrl || DEFAULT_SUPABASE_URL,
+      url: customUrl || envUrl || DEFAULT_SUPABASE_URL,
       anonKey: envKey,
+      source: 'env',
+      configured: true,
+    };
+  }
+
+  if (
+    runtimeEnvConfig &&
+    runtimeEnvConfig.anonKey.length >= 20 &&
+    (runtimeEnvConfig.url || customUrl || DEFAULT_SUPABASE_URL)
+  ) {
+    return {
+      url: customUrl || runtimeEnvConfig.url || DEFAULT_SUPABASE_URL,
+      anonKey: runtimeEnvConfig.anonKey,
       source: 'env',
       configured: true,
     };
@@ -1146,9 +1304,9 @@ export function getSupabaseConfig(): SupabaseConfigState {
   }
 
   return {
-    url: customUrl || envUrl || DEFAULT_SUPABASE_URL,
-    anonKey: customKey || envKey || DEFAULT_SUPABASE_ANON_KEY,
-    source: customUrl || envUrl ? 'none' : 'default',
+    url: customUrl || envUrl || runtimeEnvConfig?.url || DEFAULT_SUPABASE_URL,
+    anonKey: customKey || envKey || runtimeEnvConfig?.anonKey || DEFAULT_SUPABASE_ANON_KEY,
+    source: customUrl || envUrl || runtimeEnvConfig ? 'none' : 'default',
     configured: false,
   };
 }

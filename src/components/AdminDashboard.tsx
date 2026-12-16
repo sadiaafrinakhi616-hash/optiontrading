@@ -108,6 +108,7 @@ import {
   ALL_SUPABASE_TABLES,
   clearSupabaseCredentials,
   getSupabaseConfig,
+  hydrateSupabaseConfigFromRuntime,
   REQUIRED_CORE_TABLES,
   saveSupabaseCredentials,
   SUPABASE_SETUP_SQL,
@@ -1264,14 +1265,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDbSetupErr(null);
     setDbSetupMsg(null);
     setDbModalOpen(true);
-    if (cfg.configured) {
-      setDbSetupBusy(true);
-      void testSupabaseConnection()
-        .then((res) => {
-          applySupabaseCheckResult(res);
-        })
-        .finally(() => setDbSetupBusy(false));
-    }
+    setDbSetupBusy(true);
+    void hydrateSupabaseConfigFromRuntime(resolveApiUrl('/api/config/supabase'))
+      .then((hydratedCfg) => {
+        setSupabaseUrlInput(hydratedCfg.url);
+        setSupabaseKeyInput(hydratedCfg.anonKey);
+        if (hydratedCfg.configured) {
+          return testSupabaseConnection().then((res) => {
+            applySupabaseCheckResult(res);
+          });
+        }
+        return undefined;
+      })
+      .finally(() => setDbSetupBusy(false));
   }, [applySupabaseCheckResult]);
 
   const handleSaveAndConnectSupabase = async (e?: React.FormEvent) => {
@@ -1289,6 +1295,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         );
         if (adminTokenRef.current) {
           void runBidirectionalCloudSync(adminTokenRef.current, true);
+        } else {
+          void onWalletUpdatedRef.current();
         }
       } else if (res.connected) {
         setDbSetupMsg(
@@ -1320,6 +1328,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setDbSetupMsg('All 12 tables and atomic RPC verified ready.');
         if (adminTokenRef.current) {
           void runBidirectionalCloudSync(adminTokenRef.current, true);
+        } else {
+          void onWalletUpdatedRef.current();
         }
       } else if (res.connected) {
         setDbSetupMsg(
