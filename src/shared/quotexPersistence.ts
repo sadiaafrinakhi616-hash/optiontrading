@@ -20,6 +20,8 @@ export interface QuotexUserDoc {
   totalTurnover: number;
   wins: number;
   losses: number;
+  openedTradeIdsCount?: number;
+  hasLegacySeedApplied?: boolean;
   isPublicLeaderboard: true;
   createdAtMs?: number;
   updatedAtMs?: number;

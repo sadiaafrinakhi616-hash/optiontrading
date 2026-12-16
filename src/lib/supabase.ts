@@ -161,6 +161,10 @@ CREATE TABLE IF NOT EXISTS public.platform_settings (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS otp_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS admin_passcode_hash text;
+ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS settings_updated_at bigint NOT NULL DEFAULT 0;
+
 -- 6. Deposit & Withdrawal Payment Channels
 CREATE TABLE IF NOT EXISTS public.payment_methods (
   id text PRIMARY KEY,

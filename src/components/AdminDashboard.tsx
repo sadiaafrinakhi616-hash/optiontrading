@@ -804,6 +804,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     void checkAdminStatus();
   }, [checkAdminStatus]);
 
+  useEffect(() => {
+    if (configured || adminToken || statusLoading || statusError) return;
+    if (!getSupabaseConfig().configured) return;
+    let active = true;
+    void loadAdminSecurityFromSupabase()
+      .then(async (sbSec) => {
+        if (!active || !sbSec?.passcodeHash) return;
+        const syncRes = await adminFetch('/api/admin/cloud-sync/security', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ supabasePasscodeHash: sbSec.passcodeHash }),
+        }).catch(() => null);
+        if (!active || !syncRes || !syncRes.ok) return;
+        const syncJson = (await syncRes.json().catch(() => null)) as {
+          configured?: boolean;
+        } | null;
+        if (active && syncJson?.configured) {
+          setConfigured(true);
+          setLockNotice((prev) =>
+            prev ?? 'Saved passcode restored from Supabase. Enter your passcode to unlock.'
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [adminToken, cloudDbConnected, configured, statusError, statusLoading, supabaseConfigVersion]);
+
   const loadOverview = useCallback(
     async (token: string, options: { fresh?: boolean } = {}) => {
       setLoadingData(true);
@@ -1021,6 +1053,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       affiliatePartners: AffiliatePartner[];
       affiliatePayouts: AffiliatePayoutRequest[];
       affiliateAttributions: AffiliateReferralAttribution[];
+      adminPasscodeHash?: string;
       hasLocalPaymentEdits: boolean;
       hasLocalSettingsEdits: boolean;
     }>(res, 'Failed to export local platform catalog for cloud sync.');
@@ -1116,6 +1149,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             exported.otcControls,
             exported.settingsUpdatedAt
           ),
+          ...(exported.adminPasscodeHash
+            ? [saveAdminSecurityToSupabase(exported.adminPasscodeHash)]
+            : []),
           syncAdminUsersToSupabase(exported.traders, { skipLiveBalanceOverwrite: true }),
           syncWalletRequestsToSupabase(exported.walletRequests ?? []),
           syncAllNotificationsToSupabase(exported.notifications ?? []),
@@ -2071,6 +2107,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAuthError(null);
     setRestoringCloudPasscode(true);
     try {
+      const sbSecurity = await loadAdminSecurityFromSupabase().catch(() => null);
+      if (sbSecurity?.passcodeHash) {
+        const sbSyncRes = await adminFetch('/api/admin/cloud-sync/security', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ supabasePasscodeHash: sbSecurity.passcodeHash }),
+        });
+        const sbSyncJson = await readAdminJson<{
+          configured?: boolean;
+          restoredFromCloud?: boolean;
+          error?: string;
+        }>(sbSyncRes, 'Could not restore passcode from Supabase.');
+        if (sbSyncJson.configured) {
+          setConfigured(true);
+          setLockNotice('Saved passcode restored from Supabase. Enter your passcode to unlock.');
+          return;
+        }
+      }
+
       let currentFb = auth.currentUser;
       if (!currentFb || !currentFb.emailVerified || !isOwnerAdminEmail(currentFb.email)) {
         await signInAdminWithGoogle();
@@ -2083,7 +2141,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           activeAdminFirebaseUid = currentFb.uid;
         }
       }
-      const sbSecurity = await loadAdminSecurityFromSupabase().catch(() => null);
       const res = await adminFetch('/api/admin/cloud-sync/security', {
         method: 'POST',
         headers: {
@@ -2129,6 +2186,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           activeAdminFirebaseUid = currentFb.uid;
         }
       }
+      const existingSbSec = await loadAdminSecurityFromSupabase().catch(() => null);
+      if (existingSbSec?.passcodeHash) {
+        const preSyncRes = await adminFetch('/api/admin/cloud-sync/security', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ supabasePasscodeHash: existingSbSec.passcodeHash }),
+        }).catch(() => null);
+        if (preSyncRes && preSyncRes.ok) {
+          const preSyncJson = (await preSyncRes.json().catch(() => null)) as {
+            configured?: boolean;
+          } | null;
+          if (preSyncJson?.configured) {
+            setConfigured(true);
+            setPasscode('');
+            setConfirmPasscode('');
+            setLockNotice('Saved passcode restored from Supabase. Enter your existing passcode to unlock.');
+            return;
+          }
+        }
+      }
       const res = await adminFetch('/api/admin/bootstrap', {
         method: 'POST',
         headers: {
@@ -2163,7 +2243,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setIdleTimeoutMs(json.idleTimeoutMs);
       }
       if (json.passcodeHash) {
-        await saveAdminSecurityToSupabase(json.passcodeHash).catch(() => 'failed');
+        const sbSaveResult = await saveAdminSecurityToSupabase(json.passcodeHash).catch(
+          () => 'failed' as const
+        );
+        if (sbSaveResult === 'failed' && getSupabaseConfig().configured) {
+          setActionErr(
+            'Admin passcode set on server, but saving to Supabase failed. Open Database Setup, run the latest SQL Setup Script, then click Sync Cloud Now.'
+          );
+        }
       }
       void adminFetch('/api/admin/cloud-sync/security', {
         method: 'POST',
@@ -2242,7 +2329,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setIdleTimeoutMs(json.idleTimeoutMs);
       }
       if (json.passcodeHash) {
-        void saveAdminSecurityToSupabase(json.passcodeHash).catch(() => undefined);
+        await saveAdminSecurityToSupabase(json.passcodeHash).catch(() => 'failed');
       }
       markAdminTabUnlocked(true);
       setPasscode('');

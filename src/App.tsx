@@ -1008,10 +1008,18 @@ export default function App() {
       setAccount((prev) => {
         const allowMerge = sameOwner && prev.accountMode === data.accountMode;
         const activeCloudUid = firebaseActiveUserRef.current?.uid ?? currentUserRef.current?.id ?? null;
-        const activeQuotexUser =
-          activeCloudUid && quotexHydratedUidRef.current === activeCloudUid
-            ? quotexUserRef.current
-            : null;
+        const hydratedUid = quotexHydratedUidRef.current;
+        const qUser = quotexUserRef.current;
+        const matchesHydratedOwner = Boolean(
+          qUser &&
+            hydratedUid &&
+            ((activeCloudUid && hydratedUid === activeCloudUid) ||
+              (currentUserRef.current?.id && hydratedUid === currentUserRef.current.id) ||
+              (currentUserRef.current?.email &&
+                qUser.email &&
+                qUser.email.toLowerCase() === currentUserRef.current.email.toLowerCase()))
+        );
+        const activeQuotexUser = matchesHydratedOwner ? qUser : null;
         const quotexClosedTrades =
           data.accountMode === 'LIVE' && activeCloudUid
             ? quotexTradesRef.current.map(quotexTradeDocToClosedTrade)
@@ -1022,6 +1030,7 @@ export default function App() {
             activeQuotexUser &&
               (activeQuotexUser.wins + activeQuotexUser.losses > 0 ||
                 activeQuotexUser.totalTurnover > 0 ||
+                (activeQuotexUser.openedTradeIdsCount ?? 0) > 0 ||
                 activeQuotexUser.balance > 0) &&
               (data.closedTrades.length === 0 ||
                 quotexClosedTrades.length >= data.closedTrades.length)
@@ -1121,6 +1130,9 @@ export default function App() {
               (activeQuotexUser.balance > 0 ||
                 activeQuotexUser.wins > 0 ||
                 activeQuotexUser.losses > 0 ||
+                activeQuotexUser.totalTurnover > 0 ||
+                (activeQuotexUser.openedTradeIdsCount ?? 0) > 0 ||
+                (activeQuotexUser.hasLegacySeedApplied ?? false) ||
                 lastLocalLiveMutationAt > 0 ||
                 reconciled.liveBalance === 0)
           );
@@ -1472,6 +1484,8 @@ export default function App() {
             cloudTotalTurnover: cloudQuotexUser?.totalTurnover ?? 0,
             cloudClosedTradesCount: precheckClosed.length,
             cloudPendingLiveTradesCount: precheckPending.length,
+            cloudOpenedTradeIdsCount: cloudQuotexUser?.openedTradeIdsCount ?? 0,
+            hasLegacySeedAlreadyApplied: cloudQuotexUser?.hasLegacySeedApplied ?? false,
             hasActiveCloudWithdrawals,
             authoritativeLocalLiveBalance: seededLiveHint,
             localClosedTradesCount: localClosedCountHint,
@@ -1488,6 +1502,7 @@ export default function App() {
             displayName: profile.fullName,
             country: profile.country,
             activeMode: seedHint?.accountMode,
+            onlyIfUntraded: true,
           }).catch(() => false);
           if (currentUserRef.current?.id !== profile.id) {
             return;
@@ -2547,12 +2562,15 @@ export default function App() {
         cloudTotalTurnover: quotexUser.totalTurnover,
         cloudClosedTradesCount: quotexTrades.length,
         cloudPendingLiveTradesCount: 0,
+        cloudOpenedTradeIdsCount: quotexUser.openedTradeIdsCount ?? 0,
+        hasLegacySeedAlreadyApplied: quotexUser.hasLegacySeedApplied ?? false,
         hasActiveCloudWithdrawals,
         authoritativeLocalLiveBalance: accountRef.current.liveBalance,
         localClosedTradesCount: accountRef.current.closedTrades.length,
         hasPendingLocalMutations:
           lastLocalLiveOpenAtRef.current > 0 ||
           lastLocalLiveSettleAtRef.current > 0 ||
+          settledTradeIdsRef.current.size > 0 ||
           accountRef.current.activeTrades.length > 0,
       })
     ) {
@@ -2565,6 +2583,7 @@ export default function App() {
         displayName: user?.fullName || quotexUser.displayName,
         country: user?.country || quotexUser.country,
         activeMode: accountRef.current.accountMode,
+        onlyIfUntraded: true,
       }).then((ok) => {
         if (!ok) return;
         const syncNow = Date.now();
@@ -2701,7 +2720,12 @@ export default function App() {
       pendingCloudSettlementIdsRef.current.size > 0 ||
       settlingRef.current;
     const safeBackupLiveBalance =
-      currQuotex && currQuotex.balance > 0 && currAccount.liveBalance === 0
+      currQuotex &&
+      !hasPendingTradeMutations &&
+      (currQuotex.wins + currQuotex.losses > 0 ||
+        currQuotex.totalTurnover > 0 ||
+        (currQuotex.openedTradeIdsCount ?? 0) > 0 ||
+        currQuotex.balance > 0)
         ? currQuotex.balance
         : currAccount.liveBalance;
 
@@ -3056,6 +3080,8 @@ export default function App() {
           (quotexUserRef.current.balance > 0 ||
             quotexUserRef.current.wins > 0 ||
             quotexUserRef.current.losses > 0 ||
+            quotexUserRef.current.totalTurnover > 0 ||
+            (quotexUserRef.current.openedTradeIdsCount ?? 0) > 0 ||
             allExpiredWereDeducted);
         const seedLiveBalance = quotexMatchesExpectedBase
           ? quotexUserRef.current!.balance
@@ -4233,6 +4259,8 @@ export default function App() {
                   cloudTotalTurnover: quotexUserRef.current?.totalTurnover ?? 0,
                   cloudClosedTradesCount: quotexTradesRef.current.length,
                   cloudPendingLiveTradesCount: 0,
+                  cloudOpenedTradeIdsCount: quotexUserRef.current?.openedTradeIdsCount ?? 0,
+                  hasLegacySeedAlreadyApplied: quotexUserRef.current?.hasLegacySeedApplied ?? false,
                   hasActiveCloudWithdrawals: recentWithdrawalsRef.current.some(
                     (w) => w.status !== 'REJECTED'
                   ),
@@ -4248,6 +4276,7 @@ export default function App() {
                   displayName: tradeDisplayName,
                   country: tradeCountry,
                   activeMode: 'LIVE',
+                  onlyIfUntraded: true,
                 }).catch(() => false);
                 if (synced) {
                   openRes = await openLiveTradeInSupabase({

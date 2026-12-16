@@ -149,3 +149,128 @@ test('hydrateCloudAdminPasscodeHash restores configured admin passcode on cold s
   }
 });
 
+test('HTTP /admin bootstrap, logout, cold disk wipe, Supabase hash restore, login, and export round-trip', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const http = await import('node:http');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-admin-http-'));
+  const prevDir = process.env.OT_DATA_DIR;
+  const prevPass = process.env.ADMIN_PASSCODE;
+  process.env.OT_DATA_DIR = tempDir;
+  delete process.env.ADMIN_PASSCODE;
+
+  try {
+    const authStore = await import('./authStore.ts');
+    const platformStore = await import('./platformStore.ts');
+    const { createBrokerApp } = await import('./app.ts');
+    authStore.reloadUsersFromDisk();
+    platformStore.reloadPlatformDataFromDisk();
+
+    const owner = authStore.createUser({
+      fullName: 'Owner Admin',
+      email: 'shifatfx86@gmail.com',
+      password: 'OwnerLoginPass#2026',
+      country: 'BD',
+    });
+    const userToken = authStore.createSessionToken(owner.id);
+
+    const { app } = await createBrokerApp({ serverless: true });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+      const ownerHeaders = {
+        'X-User-Authorization': `Bearer ${userToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+        'Content-Type': 'application/json',
+      };
+
+      const st1 = await fetch(`${base}/api/admin/status`, { headers: ownerHeaders });
+      assert.equal(st1.status, 200);
+      const st1Json = (await st1.json()) as { configured: boolean };
+      assert.equal(st1Json.configured, false);
+
+      const bootRes = await fetch(`${base}/api/admin/bootstrap`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          passcode: 'AdminSecret#2026',
+          confirmPasscode: 'AdminSecret#2026',
+        }),
+      });
+      assert.equal(bootRes.status, 201);
+      const bootJson = (await bootRes.json()) as {
+        adminToken: string;
+        passcodeHash?: string;
+      };
+      assert.ok(bootJson.adminToken);
+      assert.ok(bootJson.passcodeHash && platformStore.isValidScryptPasscodeHash(bootJson.passcodeHash));
+
+      // Exiting /admin revokes only the session token, NOT configured passcode
+      await fetch(`${base}/api/admin/logout`, {
+        method: 'POST',
+        headers: {
+          ...ownerHeaders,
+          Authorization: `Bearer ${bootJson.adminToken}`,
+        },
+      });
+      const st2 = await fetch(`${base}/api/admin/status`, { headers: ownerHeaders });
+      assert.equal(st2.status, 200);
+      const st2Json = (await st2.json()) as { configured: boolean; authenticated: boolean };
+      assert.equal(st2Json.configured, true);
+      assert.equal(st2Json.authenticated, false);
+
+      // Simulate fresh container disk wipe -> status initially unconfigured, then restored via Supabase hash
+      fs.rmSync(path.join(tempDir, 'platform-data.json'), { force: true });
+      fs.rmSync(path.join(tempDir, 'platform-data.json.bak'), { force: true });
+      platformStore.reloadPlatformDataFromDisk();
+      assert.equal(platformStore.getAdminPasscodeStatus().configured, false);
+
+      const syncRes = await fetch(`${base}/api/admin/cloud-sync/security`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ supabasePasscodeHash: bootJson.passcodeHash }),
+      });
+      assert.equal(syncRes.status, 200);
+      const syncJson = (await syncRes.json()) as {
+        configured: boolean;
+        restoredFromCloud: boolean;
+      };
+      assert.equal(syncJson.configured, true);
+      assert.equal(syncJson.restoredFromCloud, true);
+
+      // Existing passcode unlocks immediately after restore; never asks to claim again
+      const loginRes = await fetch(`${base}/api/admin/login`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({ passcode: 'AdminSecret#2026' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginJson = (await loginRes.json()) as { adminToken: string };
+      assert.ok(loginJson.adminToken);
+
+      const exportRes = await fetch(`${base}/api/admin/cloud-sync/export`, {
+        headers: {
+          ...ownerHeaders,
+          Authorization: `Bearer ${loginJson.adminToken}`,
+        },
+      });
+      assert.equal(exportRes.status, 200);
+      const exportJson = (await exportRes.json()) as { adminPasscodeHash?: string };
+      assert.equal(exportJson.adminPasscodeHash, bootJson.passcodeHash);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    if (prevDir === undefined) delete process.env.OT_DATA_DIR;
+    else process.env.OT_DATA_DIR = prevDir;
+    if (prevPass === undefined) delete process.env.ADMIN_PASSCODE;
+    else process.env.ADMIN_PASSCODE = prevPass;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+

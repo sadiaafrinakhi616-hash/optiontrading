@@ -222,6 +222,14 @@ export function profileRowToQuotexUser(raw: Record<string, unknown> | null | und
   const totalTurnover = roundUsd(Math.max(0, toNum(raw.total_turnover, 0)));
   const wins = Math.max(0, Math.floor(toNum(raw.wins, 0)));
   const losses = Math.max(0, Math.floor(toNum(raw.losses, 0)));
+  const openedTradeIdsCount = Array.isArray(raw.opened_trade_ids)
+    ? raw.opened_trade_ids.length
+    : 0;
+  const hasLegacySeedApplied = Array.isArray(raw.applied_wallet_keys)
+    ? raw.applied_wallet_keys.some(
+        (k) => typeof k === 'string' && k.startsWith('legacy_seed_')
+      )
+    : false;
 
   return {
     uid,
@@ -233,6 +241,8 @@ export function profileRowToQuotexUser(raw: Record<string, unknown> | null | und
     totalTurnover,
     wins,
     losses,
+    openedTradeIdsCount,
+    hasLegacySeedApplied,
     isPublicLeaderboard: true,
     createdAtMs: parseTimestampMs(raw.created_at),
     updatedAtMs: parseTimestampMs(raw.ledger_updated_at) ?? parseTimestampMs(raw.updated_at),
@@ -1049,20 +1059,88 @@ export async function syncAuthoritativeBalanceToSupabaseUser(params: {
   country?: string;
   activeMode?: AccountMode;
   idempotencyKey?: string;
+  onlyIfUntraded?: boolean;
 }): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client || !params.targetUid.trim()) return false;
   try {
     const nextBalance = roundUsd(Math.max(0, Number(params.balance) || 0));
+    if (nextBalance <= 0) return false;
+    const onlyIfUntraded = params.onlyIfUntraded !== false;
     const existing = await resolveProfileRow(client, { uid: params.targetUid, email: params.email });
 
     if (existing) {
+      const targetId = String(existing.id);
       const existingBalance = roundUsd(Math.max(0, toNum(existing.live_balance, 0)));
+      const existingWins = Math.max(0, Math.floor(toNum(existing.wins, 0)));
+      const existingLosses = Math.max(0, Math.floor(toNum(existing.losses, 0)));
+      const existingTurnover = roundUsd(Math.max(0, toNum(existing.total_turnover, 0)));
+      const existingOpenedCount = Array.isArray(existing.opened_trade_ids)
+        ? existing.opened_trade_ids.length
+        : 0;
+      const existingPendingCount = Array.isArray(existing.pending_live_trades)
+        ? existing.pending_live_trades.length
+        : 0;
+      const existingWalletKeys = Array.isArray(existing.applied_wallet_keys)
+        ? existing.applied_wallet_keys.filter((k): k is string => typeof k === 'string')
+        : [];
+      const legacyKey = params.idempotencyKey || `legacy_seed_${targetId}`;
+      const alreadySeeded = existingWalletKeys.some(
+        (k) => k === legacyKey || k.startsWith('legacy_seed_')
+      );
+
+      if (
+        onlyIfUntraded &&
+        (existingBalance > 0 ||
+          existingWins > 0 ||
+          existingLosses > 0 ||
+          existingTurnover > 0 ||
+          existingOpenedCount > 0 ||
+          existingPendingCount > 0 ||
+          alreadySeeded)
+      ) {
+        return false;
+      }
+
+      if (onlyIfUntraded) {
+        const [{ count: tradesCount }, { count: activeWithdrawalCount }] = await Promise.all([
+          client
+            .from('trades')
+            .select('id', { count: 'exact', head: true })
+            .eq('user_id', targetId),
+          client
+            .from('wallet_requests')
+            .select('id', { count: 'exact', head: true })
+            .eq('user_id', targetId)
+            .eq('request_kind', 'WITHDRAWAL')
+            .neq('status', 'REJECTED'),
+        ]);
+        if ((tradesCount ?? 0) > 0 || (activeWithdrawalCount ?? 0) > 0) {
+          return false;
+        }
+      }
+
       if (existingBalance >= nextBalance && nextBalance > 0) {
         return true;
       }
+
+      // Prefer atomic RPC with a permanent one-time legacy seed key so refreshes can never credit twice
+      const applied = await applyWalletDeltaToSupabaseUser({
+        uid: targetId,
+        email: params.email,
+        deltaUsd: roundUsd(nextBalance - existingBalance),
+        displayName: params.displayName,
+        country: params.country,
+        idempotencyKey: legacyKey,
+      });
+      if (applied !== null && roundUsd(applied) >= nextBalance) {
+        return true;
+      }
+
+      const nextKeys = Array.from(new Set([...existingWalletKeys, legacyKey])).slice(-100);
       const patch: Record<string, unknown> = {
         live_balance: nextBalance,
+        applied_wallet_keys: nextKeys,
         ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), Date.now()),
         updated_at: new Date().toISOString(),
       };
@@ -1073,54 +1151,31 @@ export async function syncAuthoritativeBalanceToSupabaseUser(params: {
       const { data: updatedRow, error } = await client
         .from('profiles')
         .update(patch)
-        .eq('id', String(existing.id))
+        .eq('id', targetId)
+        .eq('live_balance', existing.live_balance ?? 0)
+        .eq('wins', 0)
+        .eq('losses', 0)
+        .eq('total_turnover', 0)
         .select('id, live_balance')
         .maybeSingle();
 
-      if (
+      return Boolean(
         !error &&
-        updatedRow &&
-        roundUsd(Math.max(0, toNum((updatedRow as { live_balance?: unknown }).live_balance, -1))) ===
-          nextBalance
-      ) {
-        return true;
-      }
+          updatedRow &&
+          roundUsd(Math.max(0, toNum((updatedRow as { live_balance?: unknown }).live_balance, -1))) ===
+            nextBalance
+      );
     }
 
-    // Fallback (also handles RLS-protected profiles tables because apply_wallet_delta_atomic is SECURITY DEFINER):
-    const baselineBalance =
-      typeof params.knownCloudBalance === 'number' && Number.isFinite(params.knownCloudBalance)
-        ? roundUsd(Math.max(0, params.knownCloudBalance))
-        : existing
-          ? roundUsd(Math.max(0, toNum(existing.live_balance, 0)))
-          : 0;
-    const deltaNeeded = roundUsd(nextBalance - baselineBalance);
-    if (deltaNeeded <= 0) {
-      if (!existing) {
-        const created = await ensureSupabaseUserInitialized({
-          uid: params.targetUid,
-          email: params.email,
-          emailVerified: true,
-          displayName: params.displayName || 'Trader',
-          country: params.country || 'BD',
-          seedInitialBalance: nextBalance,
-        });
-        return Boolean(created);
-      }
-      return false;
-    }
-
-    const applied = await applyWalletDeltaToSupabaseUser({
-      uid: existing?.id ? String(existing.id) : params.targetUid,
+    const created = await ensureSupabaseUserInitialized({
+      uid: params.targetUid,
       email: params.email,
-      deltaUsd: deltaNeeded,
-      displayName: params.displayName,
-      country: params.country,
-      idempotencyKey:
-        params.idempotencyKey ||
-        `sync_bal_${params.targetUid.trim()}_${Math.round(baselineBalance * 100)}_to_${Math.round(nextBalance * 100)}`,
+      emailVerified: true,
+      displayName: params.displayName || 'Trader',
+      country: params.country || 'BD',
+      seedInitialBalance: nextBalance,
     });
-    return applied !== null && roundUsd(applied) >= nextBalance;
+    return Boolean(created);
   } catch {
     return false;
   }
@@ -1870,16 +1925,28 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
           ) as OtcControlMap)
         : undefined;
 
+    const rawOtp =
+      raw.otp_settings && typeof raw.otp_settings === 'object'
+        ? (raw.otp_settings as Record<string, unknown>)
+        : null;
+    const hasExplicitOtpKeys = Boolean(
+      rawOtp &&
+        (typeof rawOtp.loginOtpEnabled === 'boolean' ||
+          typeof rawOtp.withdrawOtpEnabled === 'boolean')
+    );
+
     return {
       payouts:
         raw.payouts && typeof raw.payouts === 'object'
           ? ({ ...DEFAULT_ASSET_PAYOUTS, ...(raw.payouts as AssetPayoutMap) })
           : undefined,
       otcControls: normalizedOtcControls,
-      otpSettings:
-        raw.otp_settings && typeof raw.otp_settings === 'object' && Object.keys(raw.otp_settings as object).length > 0
-          ? (raw.otp_settings as OtpSecuritySettings)
-          : undefined,
+      otpSettings: hasExplicitOtpKeys
+        ? {
+            loginOtpEnabled: rawOtp?.loginOtpEnabled === true,
+            withdrawOtpEnabled: rawOtp?.withdrawOtpEnabled === true,
+          }
+        : undefined,
       settingsUpdatedAt: toNum(raw.settings_updated_at, 0) || undefined,
     };
   } catch {
@@ -1938,19 +2005,44 @@ export async function savePlatformSettingsToSupabase(
   }
 }
 
+export function extractAdminHashFromSettingsRow(
+  raw: Record<string, unknown> | null | undefined
+): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const colHash = raw.admin_passcode_hash;
+  if (typeof colHash === 'string' && colHash.trim().length >= 10) {
+    return colHash.trim();
+  }
+  const otpObj = raw.otp_settings;
+  if (otpObj && typeof otpObj === 'object') {
+    const otpHash = (otpObj as Record<string, unknown>)._adminPasscodeHash;
+    if (typeof otpHash === 'string' && otpHash.trim().length >= 10) {
+      return otpHash.trim();
+    }
+  }
+  const otcObj = raw.otc_controls;
+  if (otcObj && typeof otcObj === 'object') {
+    const otcHash = (otcObj as Record<string, unknown>)._adminPasscodeHash;
+    if (typeof otcHash === 'string' && otcHash.trim().length >= 10) {
+      return otcHash.trim();
+    }
+  }
+  return null;
+}
+
 export async function loadAdminSecurityFromSupabase(): Promise<{ passcodeHash: string } | null> {
   const client = getSupabaseClient();
   if (!client) return null;
   try {
     const { data, error } = await client
       .from('platform_settings')
-      .select('admin_passcode_hash')
+      .select('*')
       .eq('id', 'default')
       .maybeSingle();
     if (error || !data) return null;
-    const hash = (data as { admin_passcode_hash?: unknown }).admin_passcode_hash;
-    if (typeof hash === 'string' && hash.trim().length >= 10) {
-      return { passcodeHash: hash.trim() };
+    const hash = extractAdminHashFromSettingsRow(data as Record<string, unknown>);
+    if (hash) {
+      return { passcodeHash: hash };
     }
     return null;
   } catch {
@@ -1966,38 +2058,99 @@ export async function saveAdminSecurityToSupabase(
   if (!client || cleanHash.length < 10) return 'failed';
 
   try {
-    const { data: existingRow } = await client
+    const { data: existingRow, error: readErr } = await client
       .from('platform_settings')
-      .select('id, admin_passcode_hash')
+      .select('*')
       .eq('id', 'default')
       .maybeSingle();
 
-    const existingHash = (existingRow as { admin_passcode_hash?: unknown } | null)
-      ?.admin_passcode_hash;
-    if (typeof existingHash === 'string' && existingHash.trim().length >= 10) {
+    if (readErr) {
+      return 'failed';
+    }
+
+    const rowObj =
+      existingRow && typeof existingRow === 'object'
+        ? (existingRow as Record<string, unknown>)
+        : null;
+    const existingHash = extractAdminHashFromSettingsRow(rowObj);
+    if (existingHash) {
+      if (existingHash === cleanHash && typeof rowObj?.admin_passcode_hash !== 'string') {
+        await client
+          .from('platform_settings')
+          .update({ admin_passcode_hash: cleanHash, updated_at: new Date().toISOString() })
+          .eq('id', 'default')
+          .then(() => undefined, () => undefined);
+      }
       return 'already_exists';
     }
 
-    if (existingRow) {
-      const { error } = await client
+    const nowIso = new Date().toISOString();
+    if (rowObj) {
+      const { error: directErr } = await client
         .from('platform_settings')
         .update({
           admin_passcode_hash: cleanHash,
-          updated_at: new Date().toISOString(),
+          updated_at: nowIso,
         })
         .eq('id', 'default');
-      return error ? 'failed' : 'saved';
+      if (!directErr) return 'saved';
+
+      const prevOtp =
+        rowObj.otp_settings && typeof rowObj.otp_settings === 'object'
+          ? (rowObj.otp_settings as Record<string, unknown>)
+          : {};
+      const { error: otpFallbackErr } = await client
+        .from('platform_settings')
+        .update({
+          otp_settings: { ...prevOtp, _adminPasscodeHash: cleanHash },
+          updated_at: nowIso,
+        })
+        .eq('id', 'default');
+      if (!otpFallbackErr) return 'saved';
+
+      const prevOtc =
+        rowObj.otc_controls && typeof rowObj.otc_controls === 'object'
+          ? (rowObj.otc_controls as Record<string, unknown>)
+          : {};
+      const { error: otcFallbackErr } = await client
+        .from('platform_settings')
+        .update({
+          otc_controls: { ...prevOtc, _adminPasscodeHash: cleanHash },
+          updated_at: nowIso,
+        })
+        .eq('id', 'default');
+      return otcFallbackErr ? 'failed' : 'saved';
     }
 
-    const { error } = await client.from('platform_settings').upsert(
+    const { error: insertErr } = await client.from('platform_settings').upsert(
       {
         id: 'default',
         admin_passcode_hash: cleanHash,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       },
       { onConflict: 'id' }
     );
-    return error ? 'failed' : 'saved';
+    if (!insertErr) return 'saved';
+
+    const { error: otpInsertErr } = await client.from('platform_settings').upsert(
+      {
+        id: 'default',
+        otp_settings: { _adminPasscodeHash: cleanHash },
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    if (!otpInsertErr) return 'saved';
+
+    const { error: otcInsertErr } = await client.from('platform_settings').upsert(
+      {
+        id: 'default',
+        otc_controls: { _adminPasscodeHash: cleanHash },
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    return otcInsertErr ? 'failed' : 'saved';
   } catch {
     return 'failed';
   }

@@ -7,6 +7,8 @@ import {
   SUPABASE_SETUP_SQL,
   getSupabaseConfig,
 } from './supabase.ts';
+import { extractAdminHashFromSettingsRow } from './supabaseStore.ts';
+import { extractAdminHashFromRestRow } from '../server/supabaseRest.ts';
 import { shouldBackfillUntradedCloudBalance } from '../shared/firestorePayload.ts';
 
 test('DEFAULT_SUPABASE_URL points to the configured project and getSupabaseConfig handles default fallback cleanly', () => {
@@ -25,6 +27,9 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
     'opened_trade_ids jsonb NOT NULL DEFAULT \'[]\'::jsonb',
     'applied_wallet_keys jsonb NOT NULL DEFAULT \'[]\'::jsonb',
     'last_seen_at bigint NOT NULL DEFAULT 0',
+    'ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS otp_settings jsonb NOT NULL DEFAULT \'{}\'::jsonb;',
+    'ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS admin_passcode_hash text;',
+    'ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS settings_updated_at bigint NOT NULL DEFAULT 0;',
     'DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric)',
     'p_trade_id text DEFAULT NULL',
     'DROP FUNCTION IF EXISTS public.apply_wallet_delta_atomic(text, numeric, text, text, text)',
@@ -37,6 +42,30 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
   for (const token of requiredTokens) {
     assert.ok(fileSql.includes(token), `Missing expected SQL token: ${token}`);
   }
+});
+
+test('extractAdminHashFromSettingsRow and extractAdminHashFromRestRow read primary column and fallback JSON fields cleanly', () => {
+  const sampleHash = '0123456789abcdef0123456789abcdef:'.padEnd(161, 'a');
+
+  assert.equal(
+    extractAdminHashFromSettingsRow({ admin_passcode_hash: sampleHash }),
+    sampleHash
+  );
+  assert.equal(
+    extractAdminHashFromSettingsRow({
+      admin_passcode_hash: null,
+      otp_settings: { loginOtpEnabled: false, _adminPasscodeHash: sampleHash },
+    }),
+    sampleHash
+  );
+  assert.equal(
+    extractAdminHashFromSettingsRow({
+      otc_controls: { _adminPasscodeHash: sampleHash },
+    }),
+    sampleHash
+  );
+  assert.equal(extractAdminHashFromRestRow({ otp_settings: { _adminPasscodeHash: sampleHash } }), sampleHash);
+  assert.equal(extractAdminHashFromSettingsRow({ admin_passcode_hash: '' }), null);
 });
 
 test('shouldBackfillUntradedCloudBalance returns true when migrating a positive Express live balance to an untraded $0 Supabase profile', () => {
@@ -113,7 +142,25 @@ test('shouldBackfillUntradedCloudBalance refuses to overwrite or revive balance 
     false
   );
 
-  // Incomplete legacy migration (e.g. 230 closed trades on Express vs 3 test trades & $0 in Supabase) reconciles cleanly
+  // Regression: after starting at $11,805.46 (with 230 Express closed trades) and losing trades in Supabase,
+  // refreshing must NEVER re-credit losses back to $11,805.46 even if Express still reports 230 closed trades.
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 1805.46,
+      cloudWins: 1,
+      cloudLosses: 12,
+      cloudTotalTurnover: 10000,
+      cloudClosedTradesCount: 13,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+      localClosedTradesCount: 230,
+    }),
+    false
+  );
+
+  // Even when a trader loses their entire $11,805.46 balance down to $0 across trades in Supabase,
+  // refreshing must stay $0 and never re-credit from stale Express state.
   assert.equal(
     shouldBackfillUntradedCloudBalance({
       cloudLiveBalance: 0,
@@ -126,7 +173,40 @@ test('shouldBackfillUntradedCloudBalance refuses to overwrite or revive balance 
       authoritativeLocalLiveBalance: 11805.46,
       localClosedTradesCount: 230,
     }),
-    true
+    false
+  );
+
+  // Opened live trades (or legacy seed already applied) must also block any backfill.
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 0,
+      cloudLosses: 0,
+      cloudTotalTurnover: 0,
+      cloudClosedTradesCount: 0,
+      cloudPendingLiveTradesCount: 0,
+      cloudOpenedTradeIdsCount: 1,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+      localClosedTradesCount: 230,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 0,
+      cloudLosses: 0,
+      cloudTotalTurnover: 0,
+      cloudClosedTradesCount: 0,
+      cloudPendingLiveTradesCount: 0,
+      hasLegacySeedAlreadyApplied: true,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+      localClosedTradesCount: 230,
+    }),
+    false
   );
 
   // Equal trade counts (all trades already in Supabase) never re-credit losses

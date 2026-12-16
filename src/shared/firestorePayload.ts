@@ -2452,6 +2452,8 @@ export interface UntradedCloudBackfillCheck {
   cloudTotalTurnover: number;
   cloudClosedTradesCount: number;
   cloudPendingLiveTradesCount: number;
+  cloudOpenedTradeIdsCount?: number;
+  hasLegacySeedAlreadyApplied?: boolean;
   hasActiveCloudWithdrawals: boolean;
   authoritativeLocalLiveBalance: number;
   localClosedTradesCount?: number;
@@ -2466,30 +2468,26 @@ export function shouldBackfillUntradedCloudBalance(params: UntradedCloudBackfill
   if (params.hasActiveCloudWithdrawals) {
     return false;
   }
+  if (params.hasLegacySeedAlreadyApplied) {
+    return false;
+  }
   if (params.cloudPendingLiveTradesCount > 0) {
+    return false;
+  }
+  if ((params.cloudOpenedTradeIdsCount ?? 0) > 0) {
     return false;
   }
   const safeCloudBalance = Number.isFinite(params.cloudLiveBalance)
     ? Math.max(0, params.cloudLiveBalance)
     : 0;
-  const isPureUntradedCloud =
+  // CRITICAL: Only migrate legacy balance into an account with ZERO Supabase trading history.
+  // Never backfill or re-credit when cloud has any settled trades, wins, losses, turnover, or opened trades,
+  // even if a stale Express/local cache has a higher localClosedTradesCount or higher balance.
+  return (
     safeCloudBalance === 0 &&
     params.cloudWins === 0 &&
     params.cloudLosses === 0 &&
     params.cloudTotalTurnover === 0 &&
-    params.cloudClosedTradesCount === 0;
-  if (isPureUntradedCloud) {
-    return true;
-  }
-  // If local Express ledger clearly contains an older/larger migrated trading history (e.g. 230 closed trades)
-  // that Supabase has not yet received and Supabase turnover has not drained the balance, reconcile up cleanly.
-  const localClosed = Math.max(0, Math.floor(params.localClosedTradesCount ?? 0));
-  if (
-    localClosed > params.cloudClosedTradesCount &&
-    safeCloudBalance < params.authoritativeLocalLiveBalance &&
-    params.cloudTotalTurnover < params.authoritativeLocalLiveBalance
-  ) {
-    return true;
-  }
-  return false;
+    params.cloudClosedTradesCount === 0
+  );
 }

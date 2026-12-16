@@ -583,7 +583,7 @@ export function isValidScryptPasscodeHash(hash: unknown): hash is string {
 export function hydrateCloudAdminPasscodeHash(cloudHash: string | null | undefined): boolean {
   if (typeof cloudHash !== 'string') return false;
   const trimmed = cloudHash.trim();
-  if (trimmed.length < 10 || trimmed.length > 220) return false;
+  if (trimmed.length < 10 || trimmed.length > 340) return false;
   if (platformCache.adminPasscodeHash === trimmed) return false;
   platformCache.adminPasscodeHash = trimmed;
   savePlatformData();

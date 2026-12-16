@@ -3901,6 +3901,9 @@ export async function createBrokerApp(
 
   app.get('/api/admin/cloud-sync/export', requireAdmin, (_req, res) => {
     const affiliateExport = getAffiliateCloudExport();
+    const passcodeStatus = getAdminPasscodeStatus();
+    const claimedPasscodeHash =
+      passcodeStatus.source === 'claimed' ? getAdminPasscodeHash() : null;
     res.json({
       paymentMethods: getPaymentMethods(),
       payouts: getAssetPayouts(),
@@ -3914,6 +3917,7 @@ export async function createBrokerApp(
       affiliatePartners: affiliateExport.partners,
       affiliatePayouts: affiliateExport.payouts,
       affiliateAttributions: affiliateExport.attributions,
+      ...(claimedPasscodeHash ? { adminPasscodeHash: claimedPasscodeHash } : {}),
       ...getCloudSyncFlags(),
     });
   });

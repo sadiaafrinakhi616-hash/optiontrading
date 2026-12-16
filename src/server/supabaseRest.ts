@@ -150,23 +150,41 @@ export function pickAuthoritativeProfileRowRest(
   return scored[0]?.row ?? rows[0];
 }
 
+export function extractAdminHashFromRestRow(
+  raw: Record<string, unknown> | null | undefined
+): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const colHash = raw.admin_passcode_hash;
+  if (typeof colHash === 'string' && colHash.trim().length >= 10) {
+    return colHash.trim();
+  }
+  const otpObj = raw.otp_settings;
+  if (otpObj && typeof otpObj === 'object') {
+    const otpHash = (otpObj as Record<string, unknown>)._adminPasscodeHash;
+    if (typeof otpHash === 'string' && otpHash.trim().length >= 10) {
+      return otpHash.trim();
+    }
+  }
+  const otcObj = raw.otc_controls;
+  if (otcObj && typeof otcObj === 'object') {
+    const otcHash = (otcObj as Record<string, unknown>)._adminPasscodeHash;
+    if (typeof otcHash === 'string' && otcHash.trim().length >= 10) {
+      return otcHash.trim();
+    }
+  }
+  return null;
+}
+
 export async function fetchAdminSecurityFromSupabaseRest(): Promise<{
   passcodeHash: string;
 } | null> {
   try {
-    const res = await supabaseRestFetch(
-      'platform_settings?id=eq.default&select=admin_passcode_hash'
-    );
+    const res = await supabaseRestFetch('platform_settings?id=eq.default&select=*');
     if (!res || !res.ok) return null;
-    const rows = (await res.json().catch(() => null)) as Array<{
-      admin_passcode_hash?: unknown;
-    }> | null;
+    const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
     if (!Array.isArray(rows) || rows.length === 0) return null;
-    const hash = rows[0]?.admin_passcode_hash;
-    if (typeof hash === 'string' && hash.trim().length >= 10) {
-      return { passcodeHash: hash.trim() };
-    }
-    return null;
+    const hash = extractAdminHashFromRestRow(rows[0]);
+    return hash ? { passcodeHash: hash } : null;
   } catch {
     return null;
   }
@@ -180,17 +198,16 @@ export async function saveAdminSecurityToSupabaseRest(
   if (cleanHash.length < 10) return 'failed';
 
   try {
-    const checkRes = await supabaseRestFetch(
-      'platform_settings?id=eq.default&select=id,admin_passcode_hash'
-    );
+    const checkRes = await supabaseRestFetch('platform_settings?id=eq.default&select=*');
+    const nowIso = new Date().toISOString();
     if (checkRes && checkRes.ok) {
-      const rows = (await checkRes.json().catch(() => null)) as Array<{
-        id?: unknown;
-        admin_passcode_hash?: unknown;
-      }> | null;
+      const rows = (await checkRes.json().catch(() => null)) as Array<
+        Record<string, unknown>
+      > | null;
       if (Array.isArray(rows) && rows.length > 0) {
-        const existingHash = rows[0]?.admin_passcode_hash;
-        if (typeof existingHash === 'string' && existingHash.trim().length >= 10) {
+        const rowObj = rows[0];
+        const existingHash = extractAdminHashFromRestRow(rowObj);
+        if (existingHash) {
           return 'already_exists';
         }
         const patchRes = await supabaseRestFetch('platform_settings?id=eq.default', {
@@ -198,10 +215,38 @@ export async function saveAdminSecurityToSupabaseRest(
           headers: { Prefer: 'return=minimal' },
           body: JSON.stringify({
             admin_passcode_hash: cleanHash,
-            updated_at: new Date().toISOString(),
+            updated_at: nowIso,
           }),
         });
-        return patchRes && patchRes.ok ? 'saved' : 'failed';
+        if (patchRes && patchRes.ok) return 'saved';
+
+        const prevOtp =
+          rowObj.otp_settings && typeof rowObj.otp_settings === 'object'
+            ? (rowObj.otp_settings as Record<string, unknown>)
+            : {};
+        const otpPatchRes = await supabaseRestFetch('platform_settings?id=eq.default', {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            otp_settings: { ...prevOtp, _adminPasscodeHash: cleanHash },
+            updated_at: nowIso,
+          }),
+        });
+        if (otpPatchRes && otpPatchRes.ok) return 'saved';
+
+        const prevOtc =
+          rowObj.otc_controls && typeof rowObj.otc_controls === 'object'
+            ? (rowObj.otc_controls as Record<string, unknown>)
+            : {};
+        const otcPatchRes = await supabaseRestFetch('platform_settings?id=eq.default', {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            otc_controls: { ...prevOtc, _adminPasscodeHash: cleanHash },
+            updated_at: nowIso,
+          }),
+        });
+        return otcPatchRes && otcPatchRes.ok ? 'saved' : 'failed';
       }
     }
 
@@ -211,10 +256,32 @@ export async function saveAdminSecurityToSupabaseRest(
       body: JSON.stringify({
         id: 'default',
         admin_passcode_hash: cleanHash,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       }),
     });
-    return insertRes && insertRes.ok ? 'saved' : 'failed';
+    if (insertRes && insertRes.ok) return 'saved';
+
+    const otpInsertRes = await supabaseRestFetch('platform_settings?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        id: 'default',
+        otp_settings: { _adminPasscodeHash: cleanHash },
+        updated_at: nowIso,
+      }),
+    });
+    if (otpInsertRes && otpInsertRes.ok) return 'saved';
+
+    const otcInsertRes = await supabaseRestFetch('platform_settings?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        id: 'default',
+        otc_controls: { _adminPasscodeHash: cleanHash },
+        updated_at: nowIso,
+      }),
+    });
+    return otcInsertRes && otcInsertRes.ok ? 'saved' : 'failed';
   } catch {
     return 'failed';
   }
