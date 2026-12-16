@@ -3,6 +3,7 @@ import {
   decodePendingTradesJson,
   encodePendingTradesJson,
   type CloudRestoredUserAccount,
+  type CloudRestoredWalletRequest,
 } from '../shared/firestorePayload.ts';
 import { roundUsd } from '../shared/quotexPersistence.ts';
 import {

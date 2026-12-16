@@ -1655,6 +1655,7 @@ export async function createBrokerApp(
                 .map((row) => ({
                   id: String(row.id),
                   email: String(row.email),
+                  passwordHash: '',
                   fullName:
                     typeof row.display_name === 'string' && row.display_name.trim()
                       ? row.display_name
@@ -1663,9 +1664,7 @@ export async function createBrokerApp(
                   phone: typeof row.phone === 'string' ? row.phone : '',
                   dateOfBirth: typeof row.date_of_birth === 'string' ? row.date_of_birth : '',
                   kycStatus:
-                    row.kyc_status === 'VERIFIED' ||
-                    row.kyc_status === 'PENDING' ||
-                    row.kyc_status === 'REJECTED'
+                    row.kyc_status === 'VERIFIED' || row.kyc_status === 'PENDING_REVIEW'
                       ? row.kyc_status
                       : 'UNVERIFIED',
                   demoBalance: Number(row.demo_balance ?? 10000),
