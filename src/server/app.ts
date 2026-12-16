@@ -18,6 +18,7 @@ import {
   isValidAccountMode,
   isValidAssetSymbol,
   isValidExpiration,
+  mergeClosedTradesById,
   validateDepositForMethod,
   validateTradeOrder,
   validateWithdrawalForMethod,
@@ -1485,6 +1486,16 @@ export async function createBrokerApp(
         liveClosedTrades: [],
       });
     }
+    const sbLiveCount = Math.max(
+      sbSnapshot.wins + sbSnapshot.losses + sbSnapshot.pendingLiveTrades.length,
+      sbSnapshot.liveClosedTrades.length + sbSnapshot.pendingLiveTrades.length
+    );
+    if (sbLiveCount > (user.account.cloudLiveTradesCount ?? 0)) {
+      user.account.cloudLiveTradesCount = sbLiveCount;
+    }
+    if (sbSnapshot.totalTurnover > (user.account.cloudTotalTurnover ?? 0)) {
+      user.account.cloudTotalTurnover = sbSnapshot.totalTurnover;
+    }
     saveUsersToDisk();
   }
 
@@ -1749,6 +1760,11 @@ export async function createBrokerApp(
                   depositedMethodIds: Array.isArray(row.deposited_method_ids)
                     ? (row.deposited_method_ids as string[])
                     : [],
+                  liveTradesCount:
+                    Math.max(0, Math.floor(Number(row.wins ?? 0) || 0)) +
+                    Math.max(0, Math.floor(Number(row.losses ?? 0) || 0)) +
+                    (Array.isArray(row.pending_live_trades) ? row.pending_live_trades.length : 0),
+                  totalTurnover: Math.max(0, Number(row.total_turnover ?? 0) || 0),
                 }))
             );
           }
@@ -2504,6 +2520,208 @@ export async function createBrokerApp(
     });
   });
 
+  app.post('/api/account/sync-cloud', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
+    const { user } = resolveSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      liveBalance?: unknown;
+      demoBalance?: unknown;
+      activeMode?: unknown;
+      wins?: unknown;
+      losses?: unknown;
+      totalTurnover?: unknown;
+      ledgerUpdatedAt?: unknown;
+      closedTrades?: unknown;
+      activeTrades?: unknown;
+    };
+
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const cloudLive =
+      typeof body.liveBalance === 'number' &&
+      Number.isFinite(body.liveBalance) &&
+      body.liveBalance >= 0
+        ? round2(body.liveBalance)
+        : null;
+    const cloudDemo =
+      typeof body.demoBalance === 'number' &&
+      Number.isFinite(body.demoBalance) &&
+      body.demoBalance >= 0
+        ? round2(body.demoBalance)
+        : null;
+    const cloudWins =
+      typeof body.wins === 'number' && Number.isFinite(body.wins)
+        ? Math.max(0, Math.floor(body.wins))
+        : 0;
+    const cloudLosses =
+      typeof body.losses === 'number' && Number.isFinite(body.losses)
+        ? Math.max(0, Math.floor(body.losses))
+        : 0;
+    const cloudTurnover =
+      typeof body.totalTurnover === 'number' && Number.isFinite(body.totalTurnover)
+        ? round2(Math.max(0, body.totalTurnover))
+        : 0;
+    const cloudLedgerAt =
+      typeof body.ledgerUpdatedAt === 'number' &&
+      Number.isFinite(body.ledgerUpdatedAt) &&
+      body.ledgerUpdatedAt > 0
+        ? Math.floor(body.ledgerUpdatedAt)
+        : Date.now();
+
+    let changed = false;
+    if (Array.isArray(body.closedTrades) && body.closedTrades.length > 0) {
+      const validClosed: ClosedTrade[] = [];
+      for (const item of body.closedTrades) {
+        if (!item || typeof item !== 'object') continue;
+        const ct = item as Partial<ClosedTrade>;
+        if (
+          typeof ct.id === 'string' &&
+          typeof ct.symbol === 'string' &&
+          (ct.direction === 'UP' || ct.direction === 'DOWN') &&
+          typeof ct.amount === 'number' &&
+          Number.isFinite(ct.amount) &&
+          ct.amount > 0 &&
+          typeof ct.entryPrice === 'number' &&
+          Number.isFinite(ct.entryPrice) &&
+          typeof ct.closePrice === 'number' &&
+          Number.isFinite(ct.closePrice) &&
+          (ct.outcome === 'WON' || ct.outcome === 'LOST' || ct.outcome === 'TIE')
+        ) {
+          validClosed.push({
+            id: ct.id,
+            symbol: ct.symbol as AssetSymbol,
+            pair: typeof ct.pair === 'string' ? ct.pair : ct.symbol,
+            direction: ct.direction,
+            amount: round2(ct.amount),
+            payoutPercent: typeof ct.payoutPercent === 'number' ? ct.payoutPercent : 85,
+            entryPrice: ct.entryPrice,
+            closePrice: ct.closePrice,
+            openedAt: typeof ct.openedAt === 'number' ? ct.openedAt : Date.now() - 60_000,
+            expiresAt: typeof ct.expiresAt === 'number' ? ct.expiresAt : Date.now(),
+            settledAt: typeof ct.settledAt === 'number' ? ct.settledAt : Date.now(),
+            durationSeconds: isValidExpiration(ct.durationSeconds) ? ct.durationSeconds : 60,
+            outcome: ct.outcome,
+            profitLoss: typeof ct.profitLoss === 'number' ? round2(ct.profitLoss) : 0,
+            totalReturn: typeof ct.totalReturn === 'number' ? round2(ct.totalReturn) : 0,
+          });
+        }
+      }
+      if (validClosed.length > 0) {
+        const merged = mergeClosedTradesById(user.account.live.closedTrades, validClosed, 400);
+        if (
+          merged.length !== user.account.live.closedTrades.length ||
+          merged[0]?.id !== user.account.live.closedTrades[0]?.id
+        ) {
+          user.account.live.closedTrades = merged;
+          changed = true;
+        }
+      }
+    }
+
+    const closedIdSet = new Set(user.account.live.closedTrades.map((t) => t.id));
+    if (Array.isArray(body.activeTrades)) {
+      const validActive: ActiveTrade[] = [];
+      for (const item of body.activeTrades) {
+        if (!item || typeof item !== 'object') continue;
+        const at = item as Partial<ActiveTrade>;
+        if (
+          typeof at.id === 'string' &&
+          !closedIdSet.has(at.id) &&
+          typeof at.symbol === 'string' &&
+          (at.direction === 'UP' || at.direction === 'DOWN') &&
+          typeof at.amount === 'number' &&
+          Number.isFinite(at.amount) &&
+          at.amount > 0 &&
+          typeof at.entryPrice === 'number' &&
+          Number.isFinite(at.entryPrice) &&
+          typeof at.openedAt === 'number' &&
+          typeof at.expiresAt === 'number'
+        ) {
+          validActive.push({
+            id: at.id,
+            symbol: at.symbol as AssetSymbol,
+            pair: typeof at.pair === 'string' ? at.pair : at.symbol,
+            direction: at.direction,
+            amount: round2(at.amount),
+            payoutPercent: typeof at.payoutPercent === 'number' ? at.payoutPercent : 85,
+            entryPrice: at.entryPrice,
+            openedAt: at.openedAt,
+            expiresAt: at.expiresAt,
+            durationSeconds: isValidExpiration(at.durationSeconds) ? at.durationSeconds : 60,
+            stakeDeducted: true,
+          });
+        }
+      }
+      if (validActive.length > 0 || user.account.live.activeTrades.some((t) => closedIdSet.has(t.id))) {
+        const nextActive = validActive.length > 0 ? validActive : user.account.live.activeTrades.filter((t) => !closedIdSet.has(t.id));
+        if (nextActive.map((t) => t.id).join('|') !== user.account.live.activeTrades.map((t) => t.id).join('|')) {
+          user.account.live.activeTrades = nextActive;
+          changed = true;
+        }
+      }
+    }
+
+    const localLiveCount = Math.max(
+      user.account.live.activeTrades.length + user.account.live.closedTrades.length,
+      user.account.cloudLiveTradesCount ?? 0
+    );
+    const incomingLiveCount = Math.max(
+      cloudWins + cloudLosses + user.account.live.activeTrades.length,
+      user.account.live.closedTrades.length + user.account.live.activeTrades.length
+    );
+    if (incomingLiveCount > (user.account.cloudLiveTradesCount ?? 0)) {
+      user.account.cloudLiveTradesCount = incomingLiveCount;
+      changed = true;
+    }
+    if (cloudTurnover > (user.account.cloudTotalTurnover ?? 0)) {
+      user.account.cloudTotalTurnover = cloudTurnover;
+      changed = true;
+    }
+
+    const cloudHasMoreOrEqualTrades = incomingLiveCount >= localLiveCount;
+    if (
+      cloudLive !== null &&
+      (incomingLiveCount > localLiveCount ||
+        (cloudHasMoreOrEqualTrades && cloudLedgerAt >= (user.account.ledgerUpdatedAt ?? 0)) ||
+        (user.account.live.balance === 0 && cloudLive > 0))
+    ) {
+      const availableLive = computeAvailableLiveBalance(cloudLive, user.account.live.activeTrades);
+      if (user.account.live.balance !== availableLive) {
+        user.account.live.balance = availableLive;
+        changed = true;
+      }
+      user.account.ledgerUpdatedAt = Math.max(user.account.ledgerUpdatedAt ?? 0, cloudLedgerAt);
+    }
+
+    if (
+      cloudDemo !== null &&
+      cloudLedgerAt >= (user.account.ledgerUpdatedAt ?? 0) &&
+      user.account.demo.activeTrades.length === 0 &&
+      user.account.demo.balance !== cloudDemo
+    ) {
+      user.account.demo.balance = cloudDemo;
+      changed = true;
+    }
+
+    if (isValidAccountMode(body.activeMode) && user.account.activeMode !== body.activeMode) {
+      user.account.activeMode = body.activeMode;
+      changed = true;
+    }
+
+    if (changed) {
+      saveUsersToDisk();
+    }
+
+    res.json({
+      ok: true,
+      state: toAccountState(user.account, user.fullName),
+    });
+  });
+
   app.post('/api/account/demo-refill', async (req, res) => {
     await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
@@ -2929,6 +3147,74 @@ export async function createBrokerApp(
       ctx.user?.id,
       { clientSettledTrades }
     );
+    const cloudSettledApplied = req.body?.cloudSettledApplied === true;
+    const cloudBalanceAfterRaw = Number(req.body?.cloudBalanceAfter);
+    const cloudWinsRaw = Number(req.body?.cloudWins);
+    const cloudLossesRaw = Number(req.body?.cloudLosses);
+    const cloudTurnoverRaw = Number(req.body?.cloudTotalTurnover);
+    const cloudClosedList = Array.isArray(req.body?.cloudClosedTrades)
+      ? (req.body.cloudClosedTrades as ClosedTrade[])
+      : [];
+
+    if (ctx.user && ctx.account.activeMode === 'LIVE' && (cloudSettledApplied || cloudClosedList.length > 0)) {
+      let extraChanged = false;
+      const round2 = (n: number) => Math.round(n * 100) / 100;
+      const validCloudClosed = cloudClosedList.filter(
+        (t) =>
+          t &&
+          typeof t.id === 'string' &&
+          typeof t.amount === 'number' &&
+          Number.isFinite(t.amount) &&
+          t.amount > 0 &&
+          (t.outcome === 'WON' || t.outcome === 'LOST' || t.outcome === 'TIE')
+      );
+      if (validCloudClosed.length > 0) {
+        const closedIdSet = new Set(validCloudClosed.map((t) => t.id));
+        const filteredActive = ctx.account.live.activeTrades.filter((t) => !closedIdSet.has(t.id));
+        if (filteredActive.length !== ctx.account.live.activeTrades.length) {
+          ctx.account.live.activeTrades = filteredActive;
+          extraChanged = true;
+        }
+        const mergedClosed = mergeClosedTradesById(ctx.account.live.closedTrades, validCloudClosed, 400);
+        if (
+          mergedClosed.length !== ctx.account.live.closedTrades.length ||
+          mergedClosed[0]?.id !== ctx.account.live.closedTrades[0]?.id
+        ) {
+          ctx.account.live.closedTrades = mergedClosed;
+          extraChanged = true;
+        }
+      }
+      if (
+        Number.isFinite(cloudBalanceAfterRaw) &&
+        cloudBalanceAfterRaw >= 0 &&
+        (cloudSettledApplied || settled.newlyClosedLive.length === 0)
+      ) {
+        const nextAvail = computeAvailableLiveBalance(
+          round2(cloudBalanceAfterRaw),
+          ctx.account.live.activeTrades
+        );
+        if (ctx.account.live.balance !== nextAvail) {
+          ctx.account.live.balance = nextAvail;
+          extraChanged = true;
+        }
+      }
+      const cloudCount =
+        (Number.isFinite(cloudWinsRaw) ? Math.max(0, Math.floor(cloudWinsRaw)) : 0) +
+        (Number.isFinite(cloudLossesRaw) ? Math.max(0, Math.floor(cloudLossesRaw)) : 0) +
+        ctx.account.live.activeTrades.length;
+      if (cloudCount > (ctx.account.cloudLiveTradesCount ?? 0)) {
+        ctx.account.cloudLiveTradesCount = cloudCount;
+        extraChanged = true;
+      }
+      if (Number.isFinite(cloudTurnoverRaw) && cloudTurnoverRaw > (ctx.account.cloudTotalTurnover ?? 0)) {
+        ctx.account.cloudTotalTurnover = round2(cloudTurnoverRaw);
+        extraChanged = true;
+      }
+      if (extraChanged) {
+        touchUserLedger(ctx.account);
+        ctx.persist();
+      }
+    }
     const fbAuthSettle = verifiedFirebaseRequestAuth.get(req);
     if (fbAuthSettle) userCloudHydrationCache.delete(fbAuthSettle.uid);
     if (settled.newlyClosedLive.length > 0) {

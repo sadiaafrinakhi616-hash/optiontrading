@@ -11,7 +11,7 @@ import type {
   OtcLiveExposure,
   PaymentMethodConfig,
 } from '../shared/trading';
-import type { AdminTraderSummary } from '../shared/auth';
+import { canonicalizeEmail, type AdminTraderSummary } from '../shared/auth';
 import type { EmailOutboxEntry, EmailTransportStatus, OtpSecuritySettings } from '../shared/emailAlerts';
 import type {
   AffiliateCommissionModel,
@@ -190,6 +190,7 @@ export function mergeTraderFromCloudEmail(
     activeMode?: 'DEMO' | 'LIVE';
     liveTradesCount?: number;
     totalTradesCount?: number;
+    ledgerUpdatedAt?: number;
   }>
 ): AdminTraderSummary[] {
   if (updates.length === 0) return existing;
@@ -197,15 +198,36 @@ export function mergeTraderFromCloudEmail(
   const orderedKeys: string[] = [];
 
   for (const t of existing) {
-    const key = t.email.trim().toLowerCase();
-    byEmail.set(key, { ...t });
-    orderedKeys.push(key);
+    const key = canonicalizeEmail(t.email);
+    if (!key) continue;
+    const prev = byEmail.get(key);
+    if (!prev) {
+      byEmail.set(key, { ...t });
+      orderedKeys.push(key);
+    } else {
+      const pickIncoming =
+        t.liveTradesCount > prev.liveTradesCount ||
+        (t.liveTradesCount === prev.liveTradesCount && t.liveBalance > prev.liveBalance);
+      const base = pickIncoming ? t : prev;
+      const other = pickIncoming ? prev : t;
+      byEmail.set(key, {
+        ...base,
+        kycStatus:
+          base.kycStatus === 'VERIFIED' || other.kycStatus === 'VERIFIED'
+            ? 'VERIFIED'
+            : base.kycStatus,
+        kycSubmission: base.kycSubmission ?? other.kycSubmission ?? null,
+        liveTradesCount: Math.max(base.liveTradesCount, other.liveTradesCount),
+        totalTradesCount: Math.max(base.totalTradesCount, other.totalTradesCount),
+      });
+    }
   }
 
   for (const u of updates) {
-    const email = typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
-    const matchById = !email && u.id ? existing.find((t) => t.id === u.id) : undefined;
-    const key = email || (matchById ? matchById.email.trim().toLowerCase() : '');
+    const rawEmail = typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+    const canonEmail = rawEmail ? canonicalizeEmail(rawEmail) : '';
+    const matchById = !canonEmail && u.id ? existing.find((t) => t.id === u.id) : undefined;
+    const key = canonEmail || (matchById ? canonicalizeEmail(matchById.email) : '');
     if (!key) continue;
 
     const prev = byEmail.get(key);
@@ -214,7 +236,7 @@ export function mergeTraderFromCloudEmail(
       byEmail.set(key, {
         id: u.id,
         fullName: u.fullName,
-        email: key,
+        email: rawEmail || key,
         country: u.country || 'BD',
         phone: u.phone ?? '',
         dateOfBirth: u.dateOfBirth ?? '',
@@ -222,7 +244,7 @@ export function mergeTraderFromCloudEmail(
         activeMode: u.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
         demoBalance: typeof u.demoBalance === 'number' ? u.demoBalance : 10000,
         liveBalance: typeof u.liveBalance === 'number' ? u.liveBalance : 0,
-        totalTradesCount: u.totalTradesCount ?? 0,
+        totalTradesCount: Math.max(u.totalTradesCount ?? 0, u.liveTradesCount ?? 0),
         liveTradesCount: u.liveTradesCount ?? 0,
         kycStatus: u.kycStatus ?? 'UNVERIFIED',
         kycSubmission: u.kycSubmission ?? null,
@@ -231,8 +253,11 @@ export function mergeTraderFromCloudEmail(
       continue;
     }
 
+    const incomingLacksTradeCountWhenPrevHasTrades =
+      prev.liveTradesCount > 0 && typeof u.liveTradesCount !== 'number';
     const incomingIsBehindOnTrades =
-      typeof u.liveTradesCount === 'number' && u.liveTradesCount < prev.liveTradesCount;
+      (typeof u.liveTradesCount === 'number' && u.liveTradesCount < prev.liveTradesCount) ||
+      incomingLacksTradeCountWhenPrevHasTrades;
     const nextLive =
       !incomingIsBehindOnTrades &&
       typeof u.liveBalance === 'number' &&
@@ -243,7 +268,10 @@ export function mergeTraderFromCloudEmail(
           : prev.liveBalance
         : prev.liveBalance;
     const nextDemo =
-      typeof u.demoBalance === 'number' && Number.isFinite(u.demoBalance) && u.demoBalance >= 0
+      !incomingIsBehindOnTrades &&
+      typeof u.demoBalance === 'number' &&
+      Number.isFinite(u.demoBalance) &&
+      u.demoBalance >= 0
         ? u.demoBalance
         : prev.demoBalance;
     const nextLiveTrades = Math.max(prev.liveTradesCount, u.liveTradesCount ?? 0);
@@ -259,7 +287,7 @@ export function mergeTraderFromCloudEmail(
       country: u.country || prev.country,
       phone: u.phone || prev.phone,
       dateOfBirth: u.dateOfBirth || prev.dateOfBirth,
-      activeMode: u.activeMode ?? prev.activeMode,
+      activeMode: incomingIsBehindOnTrades ? prev.activeMode : (u.activeMode ?? prev.activeMode),
       demoBalance: nextDemo,
       liveBalance: nextLive,
       liveTradesCount: nextLiveTrades,

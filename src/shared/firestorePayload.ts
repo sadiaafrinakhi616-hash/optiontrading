@@ -126,6 +126,8 @@ export interface AdminUserBackupInput {
   depositedMethodIds?: string[];
   /** Client/cloud-sync guard only; never written to Firestore document fields. */
   hasLiveDebitActivity?: boolean;
+  liveTradesCount?: number;
+  totalTurnover?: number;
 }
 
 export interface CloudAdminUserBackupPayload {
@@ -1642,6 +1644,10 @@ export interface CloudRestoredUserAccount {
   depositedMethodIds: string[];
   pendingLiveTradesJson?: string;
   pendingDemoTradesJson?: string;
+  liveTradesCount?: number;
+  wins?: number;
+  losses?: number;
+  totalTurnover?: number;
 }
 
 export function sanitizeUserAccountForCloud(

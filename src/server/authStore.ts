@@ -42,6 +42,8 @@ export interface UserAccountData {
   ledgerUpdatedAt?: number;
   demo: WalletLedger;
   live: WalletLedger;
+  cloudLiveTradesCount?: number;
+  cloudTotalTurnover?: number;
 }
 
 export interface StoredKycFiles {
@@ -617,6 +619,8 @@ export interface CloudTraderImportItem {
   activeMode?: AccountMode;
   ledgerUpdatedAt?: number;
   depositedMethodIds?: string[];
+  liveTradesCount?: number;
+  totalTurnover?: number;
 }
 
 export function restoreOrMergeCloudTraders(
@@ -633,8 +637,6 @@ export function restoreOrMergeCloudTraders(
       !/^[a-zA-Z0-9_-]{2,64}$/.test(cu.id) ||
       typeof cu.email !== 'string' ||
       !cu.email.includes('@') ||
-      typeof cu.passwordHash !== 'string' ||
-      cu.passwordHash.length < 10 ||
       typeof cu.fullName !== 'string' ||
       cu.fullName.trim().length < 2
     ) {
@@ -642,6 +644,12 @@ export function restoreOrMergeCloudTraders(
     }
 
     const existing = findUserById(cu.id) ?? findUserByEmail(cu.email);
+    if (
+      !existing &&
+      (typeof cu.passwordHash !== 'string' || cu.passwordHash.length < 10)
+    ) {
+      continue;
+    }
     const cloudKycStatus: KycStatus =
       cu.kycStatus === 'VERIFIED' || cu.kycStatus === 'PENDING_REVIEW'
         ? cu.kycStatus
@@ -681,6 +689,18 @@ export function restoreOrMergeCloudTraders(
       cu.ledgerUpdatedAt >= 0
         ? cu.ledgerUpdatedAt
         : 0;
+    const cloudLiveTradesCount =
+      typeof cu.liveTradesCount === 'number' &&
+      Number.isFinite(cu.liveTradesCount) &&
+      cu.liveTradesCount >= 0
+        ? Math.floor(cu.liveTradesCount)
+        : 0;
+    const cloudTotalTurnover =
+      typeof cu.totalTurnover === 'number' &&
+      Number.isFinite(cu.totalTurnover) &&
+      cu.totalTurnover >= 0
+        ? round2(cu.totalTurnover)
+        : 0;
 
     if (!existing) {
       const account = createDefaultAccountData();
@@ -694,6 +714,8 @@ export function restoreOrMergeCloudTraders(
         account.activeMode = cu.activeMode;
       }
       account.ledgerUpdatedAt = cloudLedgerAt > 0 ? cloudLedgerAt : 0;
+      if (cloudLiveTradesCount > 0) account.cloudLiveTradesCount = cloudLiveTradesCount;
+      if (cloudTotalTurnover > 0) account.cloudTotalTurnover = cloudTotalTurnover;
 
       usersCache.push({
         id: cu.id,
@@ -740,6 +762,10 @@ export function restoreOrMergeCloudTraders(
     const localLedgerAt = existing.account.ledgerUpdatedAt ?? 0;
     const localHasLiveDebit = hasRealLiveDebitOrTradeActivity(existing.account);
     const localZeroUntouchedLive = existing.account.live.balance === 0 && !localHasLiveDebit;
+    const localLiveTradesCount = Math.max(
+      existing.account.live.activeTrades.length + existing.account.live.closedTrades.length,
+      existing.account.cloudLiveTradesCount ?? 0
+    );
     const cloudLiveValid =
       typeof cu.liveBalance === 'number' && Number.isFinite(cu.liveBalance) && cu.liveBalance >= 0
         ? round2(cu.liveBalance)
@@ -749,9 +775,27 @@ export function restoreOrMergeCloudTraders(
         ? round2(cu.demoBalance)
         : null;
 
-    if (cloudLedgerAt > localLedgerAt) {
+    if (cloudLiveTradesCount > (existing.account.cloudLiveTradesCount ?? 0)) {
+      existing.account.cloudLiveTradesCount = cloudLiveTradesCount;
+      userModified = true;
+    }
+    if (cloudTotalTurnover > (existing.account.cloudTotalTurnover ?? 0)) {
+      existing.account.cloudTotalTurnover = cloudTotalTurnover;
+      userModified = true;
+    }
+
+    const cloudHasStrictlyMoreTrades = cloudLiveTradesCount > localLiveTradesCount;
+    const cloudIsAuthoritativelyNewer =
+      cloudHasStrictlyMoreTrades ||
+      (cloudLedgerAt > localLedgerAt &&
+        (typeof cu.liveTradesCount !== 'number' || cloudLiveTradesCount >= localLiveTradesCount));
+
+    if (cloudIsAuthoritativelyNewer) {
       const wouldDropNonZeroToZero =
-        existing.account.live.balance > 0 && cloudLiveValid === 0 && !localHasLiveDebit;
+        existing.account.live.balance > 0 &&
+        cloudLiveValid === 0 &&
+        !localHasLiveDebit &&
+        !cloudHasStrictlyMoreTrades;
       if (
         cloudLiveValid !== null &&
         existing.account.live.balance !== cloudLiveValid &&
@@ -768,8 +812,9 @@ export function restoreOrMergeCloudTraders(
         existing.account.activeMode = cu.activeMode;
         userModified = true;
       }
-      if (existing.account.ledgerUpdatedAt !== cloudLedgerAt && !wouldDropNonZeroToZero) {
-        existing.account.ledgerUpdatedAt = cloudLedgerAt;
+      const nextTs = Math.max(localLedgerAt, cloudLedgerAt);
+      if ((existing.account.ledgerUpdatedAt ?? 0) !== nextTs && !wouldDropNonZeroToZero) {
+        existing.account.ledgerUpdatedAt = nextTs;
         userModified = true;
       }
     } else if (localZeroUntouchedLive && cloudLiveValid !== null && cloudLiveValid > 0) {
@@ -808,6 +853,8 @@ export function mergeCloudUserAccountIntoLocal(
     ledgerUpdatedAt: number;
     pendingLiveTradesJson?: string;
     pendingDemoTradesJson?: string;
+    liveTradesCount?: number;
+    totalTurnover?: number;
   },
   options: { save?: boolean } = { save: true }
 ): boolean {
@@ -832,19 +879,51 @@ export function mergeCloudUserAccountIntoLocal(
       ? round2(cloudAccount.demoBalance)
       : 10000;
 
+  const localLiveTradesCount = Math.max(
+    user.account.live.activeTrades.length + user.account.live.closedTrades.length,
+    user.account.cloudLiveTradesCount ?? 0
+  );
+  const cloudLiveTradesCount =
+    typeof cloudAccount.liveTradesCount === 'number' &&
+    Number.isFinite(cloudAccount.liveTradesCount) &&
+    cloudAccount.liveTradesCount >= 0
+      ? Math.floor(cloudAccount.liveTradesCount)
+      : 0;
+  const cloudTurnover =
+    typeof cloudAccount.totalTurnover === 'number' &&
+    Number.isFinite(cloudAccount.totalTurnover) &&
+    cloudAccount.totalTurnover >= 0
+      ? round2(cloudAccount.totalTurnover)
+      : 0;
+
   const localHasLiveDebit = hasRealLiveDebitOrTradeActivity(user.account);
   const localZeroUntouched = user.account.live.balance === 0 && !localHasLiveDebit;
   let changed = false;
 
+  if (cloudLiveTradesCount > (user.account.cloudLiveTradesCount ?? 0)) {
+    user.account.cloudLiveTradesCount = cloudLiveTradesCount;
+    changed = true;
+  }
+  if (cloudTurnover > (user.account.cloudTotalTurnover ?? 0)) {
+    user.account.cloudTotalTurnover = cloudTurnover;
+    changed = true;
+  }
+
+  const cloudHasStrictlyMoreTrades = cloudLiveTradesCount > localLiveTradesCount;
+  const cloudIsAuthoritativelyNewer =
+    cloudHasStrictlyMoreTrades ||
+    (cloudUpdatedAt > localUpdatedAt &&
+      (typeof cloudAccount.liveTradesCount !== 'number' || cloudLiveTradesCount >= localLiveTradesCount));
+
   // Never allow a $0 cloud userAccount record to overwrite an existing non-zero live balance
-  // unless local already had real live debit/trade activity and the cloud timestamp is strictly newer.
+  // unless local already had real live debit/trade activity and the cloud timestamp/trade-count is newer.
   if (localZeroUntouched && cloudLive > 0) {
     user.account.live.balance = cloudLive;
     changed = true;
   } else if (
-    cloudUpdatedAt > localUpdatedAt &&
+    cloudIsAuthoritativelyNewer &&
     user.account.live.balance !== cloudLive &&
-    (cloudLive > 0 || localHasLiveDebit)
+    (cloudLive > 0 || localHasLiveDebit || cloudHasStrictlyMoreTrades)
   ) {
     user.account.live.balance = cloudLive;
     changed = true;
@@ -856,7 +935,7 @@ export function mergeCloudUserAccountIntoLocal(
     allowAdoptWhenLocalEmpty: boolean
   ) => {
     if (typeof rawPendingJson !== 'string') return;
-    if (cloudUpdatedAt <= localUpdatedAt && !allowAdoptWhenLocalEmpty) return;
+    if (!cloudIsAuthoritativelyNewer && !allowAdoptWhenLocalEmpty) return;
     const closedIds = new Set(ledger.closedTrades.map((t) => t.id));
     const decoded = decodePendingTradesJson(rawPendingJson)
       .filter((t) => !closedIds.has(t.id))
@@ -880,7 +959,7 @@ export function mergeCloudUserAccountIntoLocal(
     localUpdatedAt === 0 && user.account.demo.activeTrades.length === 0
   );
 
-  if (cloudUpdatedAt > localUpdatedAt) {
+  if (cloudIsAuthoritativelyNewer) {
     if (user.account.demo.balance !== cloudDemo) {
       user.account.demo.balance = cloudDemo;
       changed = true;
@@ -890,7 +969,7 @@ export function mergeCloudUserAccountIntoLocal(
       changed = true;
     }
     const nextTs = Math.max(localUpdatedAt, cloudUpdatedAt);
-    if (user.account.ledgerUpdatedAt !== nextTs) {
+    if ((user.account.ledgerUpdatedAt ?? 0) !== nextTs) {
       user.account.ledgerUpdatedAt = nextTs;
       changed = true;
     }
@@ -1011,40 +1090,63 @@ export function mergeQuotexUsersIntoLocal(
         : null;
     if (qBalance === null) continue;
 
-    const qWins = typeof q.wins === 'number' && Number.isFinite(q.wins) ? q.wins : 0;
-    const qLosses = typeof q.losses === 'number' && Number.isFinite(q.losses) ? q.losses : 0;
+    const qWins = typeof q.wins === 'number' && Number.isFinite(q.wins) ? Math.max(0, Math.floor(q.wins)) : 0;
+    const qLosses = typeof q.losses === 'number' && Number.isFinite(q.losses) ? Math.max(0, Math.floor(q.losses)) : 0;
+    const qTradesCount = qWins + qLosses;
     const qTurnover =
       typeof q.totalTurnover === 'number' && Number.isFinite(q.totalTurnover)
-        ? q.totalTurnover
+        ? round2(Math.max(0, q.totalTurnover))
         : 0;
     const qUpdatedAt =
       typeof q.updatedAtMs === 'number' && Number.isFinite(q.updatedAtMs) && q.updatedAtMs >= 0
         ? q.updatedAtMs
         : 0;
 
-    const qHasTrades = qWins + qLosses > 0 || qTurnover > 0;
+    const qHasTrades = qTradesCount > 0 || qTurnover > 0;
     const qHasActivity = qHasTrades || qBalance > 0;
     if (!qHasActivity) continue;
 
     const localLedgerAt = matched.account.ledgerUpdatedAt ?? 0;
     const localHasDebit = hasRealLiveDebitOrTradeActivity(matched.account);
     const localZeroUntouched = matched.account.live.balance === 0 && !localHasDebit;
+    const localLiveCount = Math.max(
+      matched.account.live.activeTrades.length + matched.account.live.closedTrades.length,
+      matched.account.cloudLiveTradesCount ?? 0
+    );
     const availableBalance = computeAvailableLiveBalance(
       qBalance,
       matched.account.live.activeTrades
     );
 
+    let rowChanged = false;
+    if (qTradesCount > (matched.account.cloudLiveTradesCount ?? 0)) {
+      matched.account.cloudLiveTradesCount = qTradesCount;
+      rowChanged = true;
+    }
+    if (qTurnover > (matched.account.cloudTotalTurnover ?? 0)) {
+      matched.account.cloudTotalTurnover = qTurnover;
+      rowChanged = true;
+    }
+
+    const qHasStrictlyMoreTrades = qTradesCount > localLiveCount;
+    const qIsAuthoritativelyNewer =
+      qHasStrictlyMoreTrades ||
+      (qUpdatedAt > localLedgerAt && qTradesCount >= localLiveCount);
+
     if (localZeroUntouched && availableBalance > 0) {
       matched.account.live.balance = availableBalance;
       matched.account.ledgerUpdatedAt = Math.max(localLedgerAt, qUpdatedAt);
-      updated += 1;
+      rowChanged = true;
     } else if (
-      qUpdatedAt > localLedgerAt &&
+      qIsAuthoritativelyNewer &&
       (availableBalance > 0 || qHasTrades || localHasDebit) &&
       matched.account.live.balance !== availableBalance
     ) {
       matched.account.live.balance = availableBalance;
       matched.account.ledgerUpdatedAt = Math.max(localLedgerAt, qUpdatedAt);
+      rowChanged = true;
+    }
+    if (rowChanged) {
       updated += 1;
     }
   }

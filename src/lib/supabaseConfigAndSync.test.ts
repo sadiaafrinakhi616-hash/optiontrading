@@ -10,7 +10,11 @@ import {
   getSupabaseConfig,
   setRuntimeSupabaseEnvFallback,
 } from './supabase.ts';
-import { extractAdminHashFromSettingsRow } from './supabaseStore.ts';
+import {
+  extractAdminHashFromSettingsRow,
+  profileRowToCloudRestoredUser,
+  profileRowToUserAccount,
+} from './supabaseStore.ts';
 import { extractAdminHashFromRestRow } from '../server/supabaseRest.ts';
 import { shouldBackfillUntradedCloudBalance } from '../shared/firestorePayload.ts';
 
@@ -283,5 +287,62 @@ test('getSupabaseConfig prioritizes localStorage > env > runtime env fallback re
     else process.env.VITE_SUPABASE_ANON_KEY = prevEnvKey;
   }
 });
+
+test('profileRowToUserAccount and profileRowToCloudRestoredUser populate liveTradesCount, wins, losses, and totalTurnover', () => {
+  const sampleRow = {
+    id: 'usr-8f9d-shifat',
+    email: 'shifatfx86@gmail.com',
+    display_name: 'shifatfx86',
+    country: 'Bangladesh',
+    demo_balance: 10001.84,
+    live_balance: 22564.76,
+    active_mode: 'LIVE',
+    ledger_updated_at: 1700000123000,
+    wins: 112,
+    losses: 121,
+    total_turnover: 39450.5,
+    pending_live_trades: [
+      {
+        id: 'tr-pend-1',
+        symbol: 'GBPUSD_OTC',
+        pair: 'GBP/USD (OTC)',
+        direction: 'UP',
+        amount: 100,
+        payoutPercent: 90,
+        entryPrice: 1.307,
+        openedAt: 1700000120000,
+        expiresAt: 1700000180000,
+        durationSeconds: 60,
+      },
+      {
+        id: 'tr-pend-2',
+        symbol: 'EURUSD_OTC',
+        pair: 'EUR/USD (OTC)',
+        direction: 'DOWN',
+        amount: 200,
+        payoutPercent: 92,
+        entryPrice: 1.09,
+        openedAt: 1700000121000,
+        expiresAt: 1700000181000,
+        durationSeconds: 60,
+      },
+    ],
+  };
+
+  const userAcc = profileRowToUserAccount(sampleRow);
+  assert.ok(userAcc);
+  assert.equal(userAcc.liveBalance, 22564.76);
+  assert.equal(userAcc.wins, 112);
+  assert.equal(userAcc.losses, 121);
+  assert.equal(userAcc.liveTradesCount, 235);
+  assert.equal(userAcc.totalTurnover, 39450.5);
+
+  const cloudUser = profileRowToCloudRestoredUser(sampleRow);
+  assert.ok(cloudUser);
+  assert.equal(cloudUser.liveBalance, 22564.76);
+  assert.equal(cloudUser.liveTradesCount, 235);
+  assert.equal(cloudUser.totalTurnover, 39450.5);
+});
+
 
 

@@ -77,6 +77,8 @@ export interface CloudRestoredUser {
   activeMode: AccountMode;
   ledgerUpdatedAt?: number;
   depositedMethodIds?: string[];
+  liveTradesCount?: number;
+  totalTurnover?: number;
 }
 
 export interface LoadedUserSubcollections {
@@ -287,6 +289,12 @@ export function profileRowToUserAccount(
     pendingLiveTradesJson = encodePendingTradesJson(decoded);
   }
 
+  const wins = Math.max(0, Math.floor(toNum(raw.wins, 0)));
+  const losses = Math.max(0, Math.floor(toNum(raw.losses, 0)));
+  const totalTurnover = roundUsd(Math.max(0, toNum(raw.total_turnover, 0)));
+  const decodedPending = pendingLiveTradesJson ? decodePendingTradesJson(pendingLiveTradesJson) : [];
+  const liveTradesCount = wins + losses + decodedPending.length;
+
   return {
     uid,
     email,
@@ -296,6 +304,10 @@ export function profileRowToUserAccount(
     activeMode,
     ledgerUpdatedAt,
     depositedMethodIds,
+    liveTradesCount,
+    wins,
+    losses,
+    totalTurnover,
     ...(pendingLiveTradesJson ? { pendingLiveTradesJson } : {}),
   };
 }
@@ -338,6 +350,11 @@ export function profileRowToCloudRestoredUser(
     ? raw.deposited_method_ids.filter((m): m is string => typeof m === 'string')
     : undefined;
 
+  const wins = Math.max(0, Math.floor(toNum(raw.wins, 0)));
+  const losses = Math.max(0, Math.floor(toNum(raw.losses, 0)));
+  const pendingCount = Array.isArray(raw.pending_live_trades) ? raw.pending_live_trades.length : 0;
+  const totalTurnover = roundUsd(Math.max(0, toNum(raw.total_turnover, 0)));
+
   return {
     id,
     fullName,
@@ -355,6 +372,8 @@ export function profileRowToCloudRestoredUser(
     activeMode: raw.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
     ledgerUpdatedAt: Math.max(0, Math.floor(toNum(raw.ledger_updated_at, 0))) || undefined,
     depositedMethodIds,
+    liveTradesCount: wins + losses + pendingCount,
+    totalTurnover,
   };
 }
 
@@ -2645,6 +2664,69 @@ export async function syncAllBonusCodesToSupabase(
 // Admin Users, Profiles, KYC & Wallet Requests
 // ============================================================================
 
+function consolidateProfileRowsByEmail(
+  rows: readonly Record<string, unknown>[]
+): Record<string, unknown>[] {
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const rawEmail = normalizeEmail(row.email as string | undefined);
+    const id = typeof row.id === 'string' ? row.id.trim() : '';
+    const key = rawEmail ? canonicalizeEmail(rawEmail) : id ? `id:${id}` : '';
+    if (!key) continue;
+    const list = groups.get(key);
+    if (list) {
+      list.push(row);
+    } else {
+      groups.set(key, [row]);
+    }
+  }
+
+  const consolidated: Record<string, unknown>[] = [];
+  for (const group of groups.values()) {
+    const primary = pickAuthoritativeProfileRow(group);
+    if (!primary) continue;
+    if (group.length === 1) {
+      consolidated.push(primary);
+      continue;
+    }
+
+    let bestVerifiedKyc = primary.kyc_status === 'VERIFIED' ? 'VERIFIED' : primary.kyc_status;
+    let bestKycSubmission = primary.kyc_submission;
+    let bestLedgerAt = Math.max(0, Math.floor(toNum(primary.ledger_updated_at, 0)));
+    const methodSet = new Set<string>(
+      Array.isArray(primary.deposited_method_ids)
+        ? primary.deposited_method_ids.filter((m): m is string => typeof m === 'string')
+        : []
+    );
+
+    for (const row of group) {
+      if (row.kyc_status === 'VERIFIED') {
+        bestVerifiedKyc = 'VERIFIED';
+      }
+      if (!bestKycSubmission && row.kyc_submission) {
+        bestKycSubmission = row.kyc_submission;
+      }
+      const rowLedgerAt = Math.max(0, Math.floor(toNum(row.ledger_updated_at, 0)));
+      if (rowLedgerAt > bestLedgerAt) bestLedgerAt = rowLedgerAt;
+      if (Array.isArray(row.deposited_method_ids)) {
+        for (const m of row.deposited_method_ids) {
+          if (typeof m === 'string' && m.trim()) methodSet.add(m.trim());
+        }
+      }
+    }
+
+    consolidated.push({
+      ...primary,
+      kyc_status: bestVerifiedKyc,
+      ...(bestKycSubmission ? { kyc_submission: bestKycSubmission } : {}),
+      ledger_updated_at: bestLedgerAt,
+      deposited_method_ids: Array.from(methodSet),
+    });
+  }
+  return consolidated;
+}
+
 export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]> {
   const client = getSupabaseClient();
   if (!client) return [];
@@ -2657,8 +2739,9 @@ export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]>
       .limit(250);
 
     if (error || !Array.isArray(data)) return [];
+    const consolidated = consolidateProfileRowsByEmail(data as Record<string, unknown>[]);
     const out: CloudRestoredUser[] = [];
-    for (const row of data as Record<string, unknown>[]) {
+    for (const row of consolidated) {
       const parsed = profileRowToCloudRestoredUser(row);
       if (parsed) out.push(parsed);
     }
@@ -2680,8 +2763,9 @@ export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserA
       .limit(250);
 
     if (error || !Array.isArray(data)) return [];
+    const consolidated = consolidateProfileRowsByEmail(data as Record<string, unknown>[]);
     const out: CloudRestoredUserAccount[] = [];
-    for (const row of data as Record<string, unknown>[]) {
+    for (const row of consolidated) {
       const parsed = profileRowToUserAccount(row);
       if (parsed) out.push(parsed);
     }
@@ -2703,8 +2787,9 @@ export async function loadAdminQuotexUsersFromSupabase(): Promise<QuotexUserDoc[
       .limit(250);
 
     if (error || !Array.isArray(data)) return [];
+    const consolidated = consolidateProfileRowsByEmail(data as Record<string, unknown>[]);
     const out: QuotexUserDoc[] = [];
-    for (const row of data as Record<string, unknown>[]) {
+    for (const row of consolidated) {
       const parsed = profileRowToQuotexUser(row);
       if (parsed) out.push(parsed);
     }
@@ -2727,8 +2812,24 @@ export async function syncAdminUsersToSupabase(
     const byEmail = new Map(existing.map((u) => [canonicalizeEmail(u.email), u]));
     const byExactEmail = new Map(existing.map((u) => [u.email.trim().toLowerCase(), u]));
 
+    const dedupedTraders = new Map<string, AdminUserBackupInput>();
+    for (const trader of traders) {
+      const cleanEmail = normalizeEmail(trader.email);
+      if (!cleanEmail) continue;
+      const canon = canonicalizeEmail(cleanEmail);
+      const prevInBatch = dedupedTraders.get(canon);
+      if (
+        !prevInBatch ||
+        (trader.liveTradesCount ?? 0) > (prevInBatch.liveTradesCount ?? 0) ||
+        ((trader.liveTradesCount ?? 0) === (prevInBatch.liveTradesCount ?? 0) &&
+          (trader.ledgerUpdatedAt ?? 0) > (prevInBatch.ledgerUpdatedAt ?? 0))
+      ) {
+        dedupedTraders.set(canon, trader);
+      }
+    }
+
     let syncedCount = 0;
-    for (const trader of traders.slice(0, 250)) {
+    for (const trader of Array.from(dedupedTraders.values()).slice(0, 250)) {
       const cleanEmail = normalizeEmail(trader.email);
       if (!cleanEmail) continue;
       const prev =
@@ -2738,9 +2839,14 @@ export async function syncAdminUsersToSupabase(
       const targetId = prev?.uid || trader.id;
       const prevLedgerAt = prev?.ledgerUpdatedAt ?? 0;
       const incomingLedgerAt = Math.floor(trader.ledgerUpdatedAt ?? 0);
+      const prevTrades = prev?.liveTradesCount ?? 0;
+      const incomingTrades = trader.liveTradesCount ?? 0;
 
-      // CRITICAL: Never let a stale admin/server cache snapshot overwrite a newer live_balance or active trade balance in Supabase!
-      const incomingIsStale = Boolean(prev && prevLedgerAt > incomingLedgerAt);
+      // CRITICAL: Never let a stale admin/server cache snapshot overwrite a newer live_balance or more-traded profile in Supabase!
+      const incomingFewerTrades = Boolean(prev && prevTrades > incomingTrades);
+      const incomingIsStale = Boolean(
+        prev && (incomingFewerTrades || (prevLedgerAt > incomingLedgerAt && incomingTrades <= prevTrades))
+      );
       const preserveExistingLive = Boolean(options?.skipLiveBalanceOverwrite && prev);
 
       let liveBalance = (incomingIsStale || preserveExistingLive) && prev

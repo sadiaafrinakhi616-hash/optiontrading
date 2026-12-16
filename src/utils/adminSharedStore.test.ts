@@ -85,3 +85,38 @@ test('mergeTraderFromCloudEmail ignores stale snapshot with strictly fewer liveT
   assert.equal(afterStaleServer[0]?.liveBalance, 684);
   assert.equal(afterStaleServer[0]?.liveTradesCount, 3);
 });
+
+test('mergeTraderFromCloudEmail deduplicates canonical Gmail dot variants and ignores undefined liveTradesCount downgrades', () => {
+  const dotted: AdminTraderSummary = {
+    ...baseTrader,
+    id: 'usr-dotted',
+    email: 'shifat.fx86@gmail.com',
+    liveBalance: 22564.76,
+    liveTradesCount: 235,
+    totalTradesCount: 235,
+  };
+  const undottedStale: AdminTraderSummary = {
+    ...baseTrader,
+    id: 'usr-undotted',
+    email: 'shifatfx86@gmail.com',
+    liveBalance: 11805.46,
+    liveTradesCount: 232,
+    totalTradesCount: 232,
+  };
+
+  // Consolidates duplicate rows for the same canonical Gmail address and keeps the higher liveTradesCount row
+  const consolidated = mergeTraderFromCloudEmail([dotted, undottedStale], [
+    {
+      id: 'usr-undotted',
+      email: 'shifatfx86@gmail.com',
+      liveBalance: 11805.46,
+      // undefined liveTradesCount from partial profile payload must NOT downgrade 235 -> 11805.46
+      ledgerUpdatedAt: 1797235280501,
+    },
+  ]);
+
+  assert.equal(consolidated.length, 1);
+  assert.equal(consolidated[0]?.liveBalance, 22564.76);
+  assert.equal(consolidated[0]?.liveTradesCount, 235);
+});
+

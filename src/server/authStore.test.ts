@@ -338,6 +338,116 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
     );
     assert.equal(newerActiveRes.updated, 1);
     assert.equal(qUser.account.live.balance, 2800);
+
+    // 8. restoreOrMergeCloudTraders merges existing user even when passwordHash is empty,
+    //    and cloud strictly-higher liveTradesCount overrides skewed future local ledgerUpdatedAt
+    const skewedUser = authStore.createUser({
+      fullName: 'Shifat Skewed',
+      email: 'shifatfx86@gmail.com',
+      password: 'Password123!',
+      country: 'Bangladesh',
+    });
+    skewedUser.account.live.balance = 11805.46;
+    skewedUser.account.live.closedTrades = Array.from({ length: 232 }, (_, idx) => ({
+      id: `tr-skew-${idx}`,
+      symbol: 'EURUSD_OTC' as const,
+      pair: 'EUR/USD (OTC)',
+      direction: 'UP' as const,
+      amount: 100,
+      payoutPercent: 90,
+      entryPrice: 1.09,
+      closePrice: 1.091,
+      openedAt: nowMs + idx * 1000,
+      expiresAt: nowMs + idx * 1000 + 30_000,
+      settledAt: nowMs + idx * 1000 + 30_000,
+      durationSeconds: 30 as const,
+      outcome: 'WON' as const,
+      profitLoss: 90,
+      totalReturn: 190,
+    }));
+    skewedUser.account.ledgerUpdatedAt = 1797235280501; // Future skewed timestamp
+
+    const restoreRes = authStore.restoreOrMergeCloudTraders([
+      {
+        id: skewedUser.id,
+        fullName: 'Shifat Skewed',
+        email: 'shifat.fx86@gmail.com', // Dotted canonical Gmail alias
+        passwordHash: '', // Supabase profile exports omit passwordHash
+        country: 'Bangladesh',
+        phone: '',
+        dateOfBirth: '',
+        createdAt: nowMs,
+        kycStatus: 'VERIFIED',
+        kycSubmission: null,
+        demoBalance: 10001.84,
+        liveBalance: 22564.76,
+        activeMode: 'LIVE',
+        ledgerUpdatedAt: 1700000100000, // Earlier wall-clock timestamp than skewed local
+        liveTradesCount: 235,
+        totalTurnover: 45000,
+      },
+    ]);
+    assert.equal(restoreRes.updated, 1);
+    assert.equal(skewedUser.account.live.balance, 22564.76);
+    assert.equal(skewedUser.account.cloudLiveTradesCount, 235);
+    assert.equal(skewedUser.account.cloudTotalTurnover, 45000);
+    assert.equal(skewedUser.kycStatus, 'VERIFIED');
+
+    // mergeCloudUserAccountIntoLocal & mergeQuotexUsersIntoLocal also honor strictly higher liveTradesCount despite skewed local timestamp
+    skewedUser.account.ledgerUpdatedAt = 1797235999999;
+    const accountMergeApplied = authStore.mergeCloudUserAccountIntoLocal(
+      skewedUser,
+      {
+        demoBalance: 10001.84,
+        liveBalance: 24664.76,
+        activeMode: 'LIVE',
+        ledgerUpdatedAt: 1700000200000,
+        liveTradesCount: 239,
+        totalTurnover: 45400,
+      },
+      { save: false }
+    );
+    assert.equal(accountMergeApplied, true);
+    assert.equal(skewedUser.account.live.balance, 24664.76);
+    assert.equal(skewedUser.account.cloudLiveTradesCount, 239);
+
+    skewedUser.account.ledgerUpdatedAt = 1797236999999;
+    uidMap.set('shifatfx86@gmail.com', 'fb-uid-shifat');
+    const qSkewRes = authStore.mergeQuotexUsersIntoLocal(
+      [
+        {
+          uid: 'fb-uid-shifat',
+          email: 'shifat.fx86@gmail.com',
+          balance: 25100.5,
+          wins: 120,
+          losses: 121, // 241 > 239
+          totalTurnover: 46000,
+          totalProfit: 12000,
+          updatedAtMs: 1700000300000,
+        },
+      ],
+      uidMap,
+      { save: false }
+    );
+    assert.equal(qSkewRes.updated, 1);
+    assert.equal(skewedUser.account.live.balance, 25100.5);
+    assert.equal(skewedUser.account.cloudLiveTradesCount, 241);
+
+    // platformStore computePlatformStats & getAdminRegisteredTraders reflect cloudLiveTradesCount & cloudTotalTurnover
+    const platformStore = await import('./platformStore');
+    const stats = platformStore.computePlatformStats({
+      activeMode: 'DEMO',
+      demo: { balance: 10000, activeTrades: [], closedTrades: [], transactions: [] },
+      live: { balance: 0, activeTrades: [], closedTrades: [], transactions: [] },
+    });
+    const shifatSummary = platformStore
+      .getAdminRegisteredTraders()
+      .find((t) => t.email.toLowerCase().includes('shifat'));
+    assert.ok(shifatSummary);
+    assert.equal(shifatSummary.liveBalance, 25100.5);
+    assert.equal(shifatSummary.liveTradesCount, 241);
+    assert.ok(stats.liveTradingVolume >= 46000);
+    assert.ok(stats.totalTradesCount >= 241);
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;
@@ -347,3 +457,4 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+

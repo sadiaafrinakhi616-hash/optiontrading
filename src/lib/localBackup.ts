@@ -11,9 +11,17 @@ import { canonicalizeEmail } from '../shared/auth';
 
 const LOCAL_STORAGE_PREFIX = 'ot_user_ledger_backup_v1:';
 const EMAIL_INDEX_PREFIX = 'ot_user_email_index_v1:';
+const PENDING_CLOUD_SYNC_PREFIX = 'ot_pending_cloud_trade_sync_v1:';
 const IDB_NAME = 'ot_trading_backup_db';
 const IDB_STORE = 'user_ledgers';
 const IDB_VERSION = 1;
+
+export interface PendingCloudTradeSyncItem {
+  trade: ClosedTrade;
+  stakeAlreadyDeducted: boolean;
+  seedInitialBalance: number;
+  queuedAt: number;
+}
 
 export interface UserLedgerBackup {
   userId: string;
@@ -227,4 +235,89 @@ export function buildQuotexUserFromBackup(backup: UserLedgerBackup): QuotexUserD
     createdAtMs: backup.savedAt,
     updatedAtMs: backup.ledgerUpdatedAt || backup.savedAt,
   };
+}
+
+export function loadPendingCloudTradeSync(params: {
+  userId?: string | null;
+  email?: string | null;
+}): PendingCloudTradeSyncItem[] {
+  if (typeof window === 'undefined') return [];
+  const keys = getBackupKeys(params.userId, params.email);
+  const byId = new Map<string, PendingCloudTradeSyncItem>();
+  for (const key of keys) {
+    try {
+      const raw = window.localStorage.getItem(`${PENDING_CLOUD_SYNC_PREFIX}${key}`);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue;
+        const item = entry as Partial<PendingCloudTradeSyncItem>;
+        if (!item.trade || typeof item.trade.id !== 'string' || !item.trade.id) continue;
+        const prev = byId.get(item.trade.id);
+        if (!prev || (item.queuedAt ?? 0) >= prev.queuedAt) {
+          byId.set(item.trade.id, {
+            trade: item.trade,
+            stakeAlreadyDeducted: Boolean(item.stakeAlreadyDeducted),
+            seedInitialBalance:
+              typeof item.seedInitialBalance === 'number' && Number.isFinite(item.seedInitialBalance)
+                ? item.seedInitialBalance
+                : 0,
+            queuedAt: typeof item.queuedAt === 'number' ? item.queuedAt : Date.now(),
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt queue entries
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.queuedAt - b.queuedAt);
+}
+
+export function enqueuePendingCloudTradeSync(params: {
+  userId?: string | null;
+  email?: string | null;
+  item: PendingCloudTradeSyncItem;
+}): void {
+  if (typeof window === 'undefined') return;
+  const keys = getBackupKeys(params.userId, params.email);
+  if (keys.length === 0) return;
+  const current = loadPendingCloudTradeSync({ userId: params.userId, email: params.email });
+  const byId = new Map(current.map((entry) => [entry.trade.id, entry]));
+  byId.set(params.item.trade.id, params.item);
+  const nextList = Array.from(byId.values())
+    .sort((a, b) => a.queuedAt - b.queuedAt)
+    .slice(-100);
+  const serialized = JSON.stringify(nextList);
+  for (const key of keys) {
+    try {
+      window.localStorage.setItem(`${PENDING_CLOUD_SYNC_PREFIX}${key}`, serialized);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+}
+
+export function removePendingCloudTradeSync(params: {
+  userId?: string | null;
+  email?: string | null;
+  tradeId: string;
+}): void {
+  if (typeof window === 'undefined') return;
+  const keys = getBackupKeys(params.userId, params.email);
+  if (keys.length === 0) return;
+  const current = loadPendingCloudTradeSync({ userId: params.userId, email: params.email }).filter(
+    (entry) => entry.trade.id !== params.tradeId
+  );
+  for (const key of keys) {
+    try {
+      if (current.length === 0) {
+        window.localStorage.removeItem(`${PENDING_CLOUD_SYNC_PREFIX}${key}`);
+      } else {
+        window.localStorage.setItem(`${PENDING_CLOUD_SYNC_PREFIX}${key}`, JSON.stringify(current));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
 }

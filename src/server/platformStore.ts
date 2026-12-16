@@ -1381,14 +1381,21 @@ export function computePlatformStats(guestAccount: UserAccountData): PlatformVol
   let totalTradesCount = 0;
 
   for (const acc of allAccounts) {
+    let accLiveVolume = 0;
+    let accLiveCount = 0;
     for (const tr of acc.live.activeTrades) {
-      liveTradingVolume += tr.amount;
-      totalTradesCount += 1;
+      accLiveVolume += tr.amount;
+      accLiveCount += 1;
     }
     for (const tr of acc.live.closedTrades) {
-      liveTradingVolume += tr.amount;
-      totalTradesCount += 1;
+      accLiveVolume += tr.amount;
+      accLiveCount += 1;
     }
+    const effectiveLiveCount = Math.max(accLiveCount, acc.cloudLiveTradesCount ?? 0);
+    const effectiveLiveVolume = Math.max(accLiveVolume, acc.cloudTotalTurnover ?? 0);
+    liveTradingVolume += effectiveLiveVolume;
+    totalTradesCount += effectiveLiveCount;
+
     for (const tr of acc.demo.activeTrades) {
       demoTradingVolume += tr.amount;
       totalTradesCount += 1;
@@ -1417,14 +1424,18 @@ export function computePlatformStats(guestAccount: UserAccountData): PlatformVol
     pendingDepositsAmount: round2(pendingDeposits.reduce((s, d) => s + d.amount, 0)),
     pendingWithdrawalsCount: pendingWithdrawals.length,
     pendingWithdrawalsAmount: round2(pendingWithdrawals.reduce((s, w) => s + w.amount, 0)),
-    registeredUsersCount: getAllUsers().length,
+    registeredUsersCount: getAdminRegisteredTraders().length,
   };
 }
 
 function toAdminTraderSummary(user: StoredUser): AdminTraderSummary {
   const round2 = (n: number) => Math.round(n * 100) / 100;
-  const liveTradesCount =
+  const localLiveTradesCount =
     user.account.live.activeTrades.length + user.account.live.closedTrades.length;
+  const liveTradesCount = Math.max(
+    localLiveTradesCount,
+    user.account.cloudLiveTradesCount ?? 0
+  );
   const demoTradesCount =
     user.account.demo.activeTrades.length + user.account.demo.closedTrades.length;
 
@@ -1447,9 +1458,32 @@ function toAdminTraderSummary(user: StoredUser): AdminTraderSummary {
 }
 
 export function getAdminRegisteredTraders(): AdminTraderSummary[] {
-  return [...getAllUsers()]
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .map(toAdminTraderSummary);
+  const byEmail = new Map<string, AdminTraderSummary>();
+  for (const user of getAllUsers()) {
+    const summary = toAdminTraderSummary(user);
+    const key = canonicalizeEmail(summary.email) || summary.id;
+    const prev = byEmail.get(key);
+    if (!prev) {
+      byEmail.set(key, summary);
+      continue;
+    }
+    const pickIncoming =
+      summary.liveTradesCount > prev.liveTradesCount ||
+      (summary.liveTradesCount === prev.liveTradesCount && summary.liveBalance > prev.liveBalance);
+    const base = pickIncoming ? summary : prev;
+    const other = pickIncoming ? prev : summary;
+    byEmail.set(key, {
+      ...base,
+      kycStatus:
+        base.kycStatus === 'VERIFIED' || other.kycStatus === 'VERIFIED'
+          ? 'VERIFIED'
+          : base.kycStatus,
+      kycSubmission: base.kycSubmission ?? other.kycSubmission ?? null,
+      liveTradesCount: Math.max(base.liveTradesCount, other.liveTradesCount),
+      totalTradesCount: Math.max(base.totalTradesCount, other.totalTradesCount),
+    });
+  }
+  return Array.from(byEmail.values()).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export function reviewTraderKyc(
@@ -1880,6 +1914,17 @@ export function getAdminCloudExportTraderById(userId: string): AdminUserBackupIn
       u.account.live.transactions
     ),
     hasLiveDebitActivity: hasRealLiveDebitOrTradeActivity(u.account),
+    liveTradesCount: Math.max(
+      u.account.live.activeTrades.length + u.account.live.closedTrades.length,
+      u.account.cloudLiveTradesCount ?? 0
+    ),
+    totalTurnover: round2(
+      Math.max(
+        u.account.live.activeTrades.reduce((s, t) => s + t.amount, 0) +
+          u.account.live.closedTrades.reduce((s, t) => s + t.amount, 0),
+        u.account.cloudTotalTurnover ?? 0
+      )
+    ),
   };
 }
 
@@ -1896,11 +1941,13 @@ export function getAdminCloudExportTraders(): AdminUserBackupInput[] {
     const uScore =
       (u.account.live.balance > 0 ? 10 : 0) +
       (u.kycStatus === 'VERIFIED' ? 4 : 0) +
-      (u.account.live.transactions.length > 0 ? 2 : 0);
+      (u.account.live.transactions.length > 0 ? 2 : 0) +
+      Math.max(u.account.live.closedTrades.length, u.account.cloudLiveTradesCount ?? 0);
     const prevScore =
       (prev.account.live.balance > 0 ? 10 : 0) +
       (prev.kycStatus === 'VERIFIED' ? 4 : 0) +
-      (prev.account.live.transactions.length > 0 ? 2 : 0);
+      (prev.account.live.transactions.length > 0 ? 2 : 0) +
+      Math.max(prev.account.live.closedTrades.length, prev.account.cloudLiveTradesCount ?? 0);
     if (uScore > prevScore || (uScore === prevScore && u.createdAt < prev.createdAt)) {
       byCanonicalEmail.set(key, u);
     }
@@ -1929,6 +1976,17 @@ export function getAdminCloudExportTraders(): AdminUserBackupInput[] {
         u.account.live.transactions
       ),
       hasLiveDebitActivity: hasRealLiveDebitOrTradeActivity(u.account),
+      liveTradesCount: Math.max(
+        u.account.live.activeTrades.length + u.account.live.closedTrades.length,
+        u.account.cloudLiveTradesCount ?? 0
+      ),
+      totalTurnover: round2(
+        Math.max(
+          u.account.live.activeTrades.reduce((s, t) => s + t.amount, 0) +
+            u.account.live.closedTrades.reduce((s, t) => s + t.amount, 0),
+          u.account.cloudTotalTurnover ?? 0
+        )
+      ),
     }));
 }
 

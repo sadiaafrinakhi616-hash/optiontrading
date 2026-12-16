@@ -1193,7 +1193,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           onOtcControlsUpdatedRef.current?.(importData.otcControls, importData.settingsUpdatedAt);
         }
         if (importData.traders) {
-          setTraders(importData.traders);
+          const incomingTraders = importData.traders;
+          setTraders((prev) =>
+            prev.length === 0 ? incomingTraders : mergeTraderFromCloudEmail(prev, incomingTraders)
+          );
         }
         if (importData.deposits) {
           setDeposits(importData.deposits);
@@ -1212,7 +1215,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           applyAffiliateOverview(importData.affiliates);
         }
         if (importData.volumeStats) {
-          setStats(importData.volumeStats);
+          const nextStats = importData.volumeStats;
+          setStats((prev) =>
+            prev && prev.totalTradesCount > nextStats.totalTradesCount
+              ? {
+                  ...nextStats,
+                  totalTradesCount: prev.totalTradesCount,
+                  liveTradingVolume: Math.max(prev.liveTradingVolume, nextStats.liveTradingVolume),
+                  totalPlatformVolume: Math.max(prev.totalPlatformVolume, nextStats.totalPlatformVolume),
+                }
+              : nextStats
+          );
         }
         const syncedNow = Date.now();
         setCloudLastSyncedAt(syncedNow);
