@@ -2917,47 +2917,76 @@ export async function syncAdminUsersToSupabase(
 }
 
 export async function saveKycRegistryToSupabase(params: {
+  userId?: string;
   email: string;
-  kycStatus: 'VERIFIED' | 'UNVERIFIED';
+  kycStatus: 'VERIFIED' | 'UNVERIFIED' | 'PENDING_REVIEW';
   documentType?: IdDocumentType;
   maskedDocumentNumber?: string;
   issuingCountry?: string;
   verifiedAt?: number;
-}): Promise<void> {
+  hasFrontPhoto?: boolean;
+  hasBackPhoto?: boolean;
+  hasDocumentFile?: boolean;
+  frontMime?: string;
+  backMime?: string;
+}): Promise<boolean> {
   const client = getSupabaseClient();
+  const cleanId = typeof params.userId === 'string' ? params.userId.trim() : '';
   const cleanEmail = normalizeEmail(params.email);
-  if (!client || !cleanEmail) return;
+  if (!client || (!cleanId && !cleanEmail)) return false;
 
   try {
-    const existing = await resolveProfileRow(client, { email: cleanEmail });
-    if (!existing) return;
+    const resolved = await resolveProfileRows(client, {
+      uid: cleanId || undefined,
+      email: cleanEmail || undefined,
+    });
+    if (!resolved.primary || resolved.allRows.length === 0) return false;
 
     const prevSub =
-      existing.kyc_submission && typeof existing.kyc_submission === 'object'
-        ? (existing.kyc_submission as Record<string, unknown>)
+      resolved.primary.kyc_submission && typeof resolved.primary.kyc_submission === 'object'
+        ? (resolved.primary.kyc_submission as Record<string, unknown>)
         : {};
 
-    await client
+    const nextSubmission = {
+      ...prevSub,
+      ...(params.documentType ? { documentType: params.documentType } : {}),
+      ...(params.maskedDocumentNumber
+        ? { maskedDocumentNumber: params.maskedDocumentNumber }
+        : {}),
+      ...(params.issuingCountry ? { issuingCountry: params.issuingCountry } : {}),
+      ...(typeof params.hasFrontPhoto === 'boolean' ? { hasFrontPhoto: params.hasFrontPhoto } : {}),
+      ...(typeof params.hasBackPhoto === 'boolean' ? { hasBackPhoto: params.hasBackPhoto } : {}),
+      ...(typeof params.hasDocumentFile === 'boolean'
+        ? { hasDocumentFile: params.hasDocumentFile }
+        : {}),
+      ...(params.frontMime ? { frontMime: params.frontMime } : {}),
+      ...(params.backMime ? { backMime: params.backMime } : {}),
+      submittedAt:
+        typeof prevSub.submittedAt === 'number'
+          ? prevSub.submittedAt
+          : params.verifiedAt ?? Date.now(),
+    };
+
+    const rowIds = Array.from(
+      new Set(
+        resolved.allRows
+          .map((r) => (typeof r.id === 'string' ? r.id.trim() : ''))
+          .filter(Boolean)
+      )
+    );
+    if (rowIds.length === 0) return false;
+
+    const { error } = await client
       .from('profiles')
       .update({
         kyc_status: params.kycStatus,
-        kyc_submission: {
-          ...prevSub,
-          ...(params.documentType ? { documentType: params.documentType } : {}),
-          ...(params.maskedDocumentNumber
-            ? { maskedDocumentNumber: params.maskedDocumentNumber }
-            : {}),
-          ...(params.issuingCountry ? { issuingCountry: params.issuingCountry } : {}),
-          submittedAt:
-            typeof prevSub.submittedAt === 'number'
-              ? prevSub.submittedAt
-              : params.verifiedAt ?? Date.now(),
-        },
+        kyc_submission: Object.keys(nextSubmission).length > 0 ? nextSubmission : null,
         updated_at: new Date().toISOString(),
       })
-      .eq('id', String(existing.id));
+      .in('id', rowIds);
+    return !error;
   } catch {
-    // Non-fatal
+    return false;
   }
 }
 

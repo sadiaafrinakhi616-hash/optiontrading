@@ -79,6 +79,7 @@ import {
   loadUserProfileSnapshotFromSupabase,
   loadUserSubcollectionsFromSupabase,
   openLiveTradeInSupabase,
+  saveKycRegistryToSupabase,
   settleTradeAtomicallyInSupabase,
   subscribeAdminAffiliateAttributionsFromSupabase,
   subscribeAdminAffiliatePayoutsFromSupabase,
@@ -4522,7 +4523,38 @@ export default function App() {
     if (!parsed.ok || !parsed.data?.user) {
       throw new Error(parsed.error ?? 'Failed to submit ID verification.');
     }
-    setUser(parsed.data.user);
+    const updatedUser = parsed.data.user;
+    setUser(updatedUser);
+    if (getSupabaseConfig().configured) {
+      await saveKycRegistryToSupabase({
+        userId: updatedUser.id,
+        email: updatedUser.email,
+        kycStatus: updatedUser.kycStatus,
+        documentType: updatedUser.kycSubmission?.documentType,
+        maskedDocumentNumber: updatedUser.kycSubmission?.maskedDocumentNumber,
+        issuingCountry: updatedUser.kycSubmission?.issuingCountry,
+        verifiedAt: updatedUser.kycSubmission?.submittedAt,
+        hasFrontPhoto: updatedUser.kycSubmission?.hasFrontPhoto,
+        hasBackPhoto: updatedUser.kycSubmission?.hasBackPhoto,
+        hasDocumentFile: updatedUser.kycSubmission?.hasDocumentFile,
+        frontMime: updatedUser.kycSubmission?.frontMime,
+        backMime: updatedUser.kycSubmission?.backMime,
+      }).catch(() => false);
+    }
+    setAdminTraders((prev) =>
+      mergeTraderFromCloudEmail(prev, [
+        {
+          id: updatedUser.id,
+          email: updatedUser.email,
+          fullName: updatedUser.fullName,
+          country: updatedUser.country,
+          phone: updatedUser.phone,
+          dateOfBirth: updatedUser.dateOfBirth,
+          kycStatus: updatedUser.kycStatus,
+          kycSubmission: updatedUser.kycSubmission,
+        },
+      ])
+    );
   };
 
   const handlePlaceTrade = useCallback(

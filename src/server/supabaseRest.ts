@@ -1,4 +1,8 @@
-import { canonicalizeEmail } from '../shared/auth.ts';
+import {
+  canonicalizeEmail,
+  type KycStatus,
+  type KycSubmissionSummary,
+} from '../shared/auth.ts';
 import {
   decodePendingTradesJson,
   encodePendingTradesJson,
@@ -1201,5 +1205,145 @@ export async function settleTradeAtomicInSupabaseRest(params: {
     };
   } catch {
     return { ok: false };
+  }
+}
+
+export async function fetchSingleProfileFromSupabaseRest(
+  userId?: string | null,
+  email?: string | null
+): Promise<Record<string, unknown> | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  const cleanId = typeof userId === 'string' ? userId.trim() : '';
+  const cleanEmail = normalizeEmail(email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+  if (!cleanId && !cleanEmail) return null;
+
+  try {
+    const queries: Promise<Response | null>[] = [];
+    if (cleanId) {
+      queries.push(
+        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=*&limit=5`)
+      );
+    }
+    if (cleanEmail) {
+      const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+      queries.push(
+        supabaseRestFetch(`profiles?email=in.(${encodeInFilter(candidates)})&select=*&limit=10`)
+      );
+    }
+    const responses = await Promise.all(queries);
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const res of responses) {
+      if (!res || !res.ok) continue;
+      const rows = (await res.json().catch(() => null)) as Record<string, unknown>[] | null;
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const id = typeof row.id === 'string' ? row.id.trim() : '';
+        if (id) byId.set(id, row);
+      }
+    }
+    if (byId.size === 0 && canonEmail && canonEmail.endsWith('@gmail.com')) {
+      const gmailRes = await supabaseRestFetch(
+        'profiles?email=ilike.*@gmail.com&select=*&limit=250'
+      );
+      if (gmailRes && gmailRes.ok) {
+        const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const rowEmail = normalizeEmail(row.email as string | undefined);
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+              byId.set(id, row);
+            }
+          }
+        }
+      }
+    }
+    const allRows = Array.from(byId.values());
+    return pickAuthoritativeProfileRowRest(allRows);
+  } catch {
+    return null;
+  }
+}
+
+export async function updateTraderKycInSupabaseRest(params: {
+  userId?: string | null;
+  email?: string | null;
+  kycStatus: KycStatus;
+  kycSubmission?: KycSubmissionSummary | null;
+}): Promise<boolean> {
+  if (!isServerSupabaseConfigured()) return false;
+  const cleanId = typeof params.userId === 'string' ? params.userId.trim() : '';
+  const cleanEmail = normalizeEmail(params.email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+  if (!cleanId && !cleanEmail) return false;
+
+  try {
+    const rowIds = new Set<string>();
+    const queries: Promise<Response | null>[] = [];
+    if (cleanId) {
+      rowIds.add(cleanId);
+      queries.push(
+        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email&limit=5`)
+      );
+    }
+    if (cleanEmail) {
+      const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+      queries.push(
+        supabaseRestFetch(
+          `profiles?email=in.(${encodeInFilter(candidates)})&select=id,email&limit=10`
+        )
+      );
+    }
+    const responses = await Promise.all(queries);
+    for (const res of responses) {
+      if (!res || !res.ok) continue;
+      const rows = (await res.json().catch(() => null)) as Record<string, unknown>[] | null;
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const id = typeof row.id === 'string' ? row.id.trim() : '';
+        if (id) rowIds.add(id);
+      }
+    }
+    if (canonEmail && canonEmail.endsWith('@gmail.com')) {
+      const gmailRes = await supabaseRestFetch(
+        'profiles?email=ilike.*@gmail.com&select=id,email&limit=250'
+      );
+      if (gmailRes && gmailRes.ok) {
+        const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const rowEmail = normalizeEmail(row.email as string | undefined);
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+              rowIds.add(id);
+            }
+          }
+        }
+      }
+    }
+
+    const idsToUpdate = Array.from(rowIds);
+    if (idsToUpdate.length === 0) return false;
+
+    const patchBody: Record<string, unknown> = {
+      kyc_status: params.kycStatus,
+      updated_at: new Date().toISOString(),
+    };
+    if (params.kycSubmission !== undefined && params.kycSubmission !== null) {
+      patchBody.kyc_submission = params.kycSubmission;
+    }
+
+    const patchRes = await supabaseRestFetch(
+      `profiles?id=in.(${encodeInFilter(idsToUpdate)})`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify(patchBody),
+      }
+    );
+    return Boolean(patchRes && patchRes.ok);
+  } catch {
+    return false;
   }
 }

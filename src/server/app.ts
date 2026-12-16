@@ -189,6 +189,7 @@ import {
   fetchAdminSecurityFromSupabaseRest,
   fetchDailyLeaderboardFromSupabaseRest,
   fetchPlatformSettingsFromSupabaseRest,
+  fetchSingleProfileFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
   getPublicSupabaseClientConfigServer,
   isServerSupabaseConfigured,
@@ -198,6 +199,7 @@ import {
   settleTradeAtomicInSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
+  updateTraderKycInSupabaseRest,
 } from './supabaseRest.ts';
 import {
   ADMIN_SESSION_IDLE_TTL_MS,
@@ -1754,6 +1756,10 @@ export async function createBrokerApp(
                     row.kyc_status === 'VERIFIED' || row.kyc_status === 'PENDING_REVIEW'
                       ? row.kyc_status
                       : 'UNVERIFIED',
+                  kycSubmission:
+                    row.kyc_submission && typeof row.kyc_submission === 'object'
+                      ? (row.kyc_submission as import('../shared/auth.ts').KycSubmissionSummary)
+                      : null,
                   demoBalance: Number(row.demo_balance ?? 10000),
                   liveBalance: Number(row.live_balance ?? 0),
                   activeMode: row.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
@@ -1766,7 +1772,8 @@ export async function createBrokerApp(
                     Math.max(0, Math.floor(Number(row.losses ?? 0) || 0)) +
                     (Array.isArray(row.pending_live_trades) ? row.pending_live_trades.length : 0),
                   totalTurnover: Math.max(0, Number(row.total_turnover ?? 0) || 0),
-                }))
+                })),
+              { allowMissingPasswordHash: true }
             );
           }
           if (sbAdminData.walletRequests.length > 0) {
@@ -2378,6 +2385,14 @@ export async function createBrokerApp(
         front: parsed.front,
         back: parsed.back,
       });
+      if (isServerSupabaseConfigured()) {
+        await updateTraderKycInSupabaseRest({
+          userId: user.id,
+          email: user.email,
+          kycStatus: 'PENDING_REVIEW',
+          kycSubmission: updatedUser.kycSubmission ?? null,
+        }).catch(() => false);
+      }
       res.status(201).json({ user: updatedUser });
     } catch {
       res.status(500).json({ error: 'Unable to save verification documents.' });
@@ -4516,20 +4531,77 @@ export async function createBrokerApp(
     });
   });
 
-  app.get('/api/admin/traders', requireAdmin, (_req, res) => {
+  app.get('/api/admin/traders', requireAdmin, async (_req, res) => {
+    await hydratePlatformFromCloud();
     res.json({ traders: getAdminRegisteredTraders() });
   });
 
-  app.post('/api/admin/traders/:id/kyc', requireAdmin, (req, res) => {
+  app.post('/api/admin/traders/:id/kyc', requireAdmin, async (req, res) => {
     const decision = req.body?.decision;
     if (decision !== 'VERIFIED' && decision !== 'UNVERIFIED') {
       res.status(400).json({ error: 'Decision must be VERIFIED or UNVERIFIED.' });
       return;
     }
-    const result = reviewTraderKyc(req.params.id, decision);
+    const emailHint = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const hasLocal =
+      Boolean(findUserById(req.params.id)) || Boolean(emailHint && findUserByEmail(emailHint));
+    if (!hasLocal) {
+      await hydratePlatformFromCloud(true);
+      const afterHydrate =
+        Boolean(findUserById(req.params.id)) || Boolean(emailHint && findUserByEmail(emailHint));
+      if (!afterHydrate && isServerSupabaseConfigured()) {
+        const sbRow = await fetchSingleProfileFromSupabaseRest(req.params.id, emailHint);
+        if (
+          sbRow &&
+          typeof sbRow.id === 'string' &&
+          typeof sbRow.email === 'string' &&
+          sbRow.email.includes('@')
+        ) {
+          restoreOrMergeCloudTraders(
+            [
+              {
+                id: String(sbRow.id),
+                email: String(sbRow.email),
+                passwordHash: '',
+                fullName:
+                  typeof sbRow.display_name === 'string' && sbRow.display_name.trim()
+                    ? sbRow.display_name
+                    : 'Trader',
+                country: typeof sbRow.country === 'string' ? sbRow.country : 'BD',
+                phone: typeof sbRow.phone === 'string' ? sbRow.phone : '',
+                dateOfBirth: typeof sbRow.date_of_birth === 'string' ? sbRow.date_of_birth : '',
+                kycStatus:
+                  sbRow.kyc_status === 'VERIFIED' || sbRow.kyc_status === 'PENDING_REVIEW'
+                    ? sbRow.kyc_status
+                    : 'UNVERIFIED',
+                kycSubmission:
+                  sbRow.kyc_submission && typeof sbRow.kyc_submission === 'object'
+                    ? (sbRow.kyc_submission as import('../shared/auth.ts').KycSubmissionSummary)
+                    : null,
+                demoBalance: Number(sbRow.demo_balance ?? 10000),
+                liveBalance: Number(sbRow.live_balance ?? 0),
+                activeMode: sbRow.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
+                ledgerUpdatedAt: Number(sbRow.ledger_updated_at ?? 0) || undefined,
+              },
+            ],
+            { allowMissingPasswordHash: true }
+          );
+        }
+      }
+    }
+
+    const result = reviewTraderKyc(req.params.id, decision, emailHint);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
+    }
+    if (isServerSupabaseConfigured()) {
+      await updateTraderKycInSupabaseRest({
+        userId: result.trader.id,
+        email: result.trader.email,
+        kycStatus: decision,
+        kycSubmission: result.trader.kycSubmission,
+      }).catch(() => false);
     }
     res.json({
       trader: result.trader,
@@ -4537,8 +4609,15 @@ export async function createBrokerApp(
     });
   });
 
-  app.get('/api/admin/traders/:id/kyc-file/:slot', requireAdmin, (req, res) => {
-    const targetUser = findUserById(req.params.id);
+  app.get('/api/admin/traders/:id/kyc-file/:slot', requireAdmin, async (req, res) => {
+    const emailHint = typeof req.query.email === 'string' ? req.query.email.trim() : '';
+    let targetUser =
+      findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
+    if (!targetUser) {
+      await hydratePlatformFromCloud();
+      targetUser =
+        findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
+    }
     if (!targetUser) {
       res.status(404).json({ error: 'Trader not found.' });
       return;

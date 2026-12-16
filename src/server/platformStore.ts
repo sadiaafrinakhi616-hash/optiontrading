@@ -1541,11 +1541,14 @@ export function getAdminRegisteredTraders(): AdminTraderSummary[] {
 
 export function reviewTraderKyc(
   userId: string,
-  decision: 'VERIFIED' | 'UNVERIFIED'
+  decision: 'VERIFIED' | 'UNVERIFIED',
+  emailHint?: string
 ):
   | { ok: true; trader: AdminTraderSummary; traders: AdminTraderSummary[] }
   | { ok: false; status: number; error: string } {
-  const user = findUserById(userId);
+  const user =
+    findUserById(userId) ??
+    (typeof emailHint === 'string' && emailHint.trim() ? findUserByEmail(emailHint) : undefined);
   if (!user) {
     return { ok: false, status: 404, error: 'Registered trader account not found.' };
   }

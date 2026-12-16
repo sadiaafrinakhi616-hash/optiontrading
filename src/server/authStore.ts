@@ -613,6 +613,11 @@ export interface CloudTraderImportItem {
     maskedDocumentNumber?: string;
     issuingCountry?: string;
     submittedAt?: number;
+    hasFrontPhoto?: boolean;
+    hasBackPhoto?: boolean;
+    hasDocumentFile?: boolean;
+    frontMime?: string;
+    backMime?: string;
   } | null;
   demoBalance?: number;
   liveBalance?: number;
@@ -624,7 +629,8 @@ export interface CloudTraderImportItem {
 }
 
 export function restoreOrMergeCloudTraders(
-  cloudUsers: CloudTraderImportItem[]
+  cloudUsers: CloudTraderImportItem[],
+  options: { allowMissingPasswordHash?: boolean } = {}
 ): { added: number; updated: number } {
   let added = 0;
   let updated = 0;
@@ -644,10 +650,9 @@ export function restoreOrMergeCloudTraders(
     }
 
     const existing = findUserById(cu.id) ?? findUserByEmail(cu.email);
-    if (
-      !existing &&
-      (typeof cu.passwordHash !== 'string' || cu.passwordHash.length < 10)
-    ) {
+    const hasValidPasswordHash =
+      typeof cu.passwordHash === 'string' && cu.passwordHash.length >= 10;
+    if (!existing && !options.allowMissingPasswordHash && !hasValidPasswordHash) {
       continue;
     }
     const cloudKycStatus: KycStatus =
@@ -673,11 +678,17 @@ export function restoreOrMergeCloudTraders(
             Number.isFinite(cu.kycSubmission.submittedAt)
               ? cu.kycSubmission.submittedAt
               : Date.now(),
-          hasFrontPhoto: false,
-          hasBackPhoto: false,
-          hasDocumentFile: false,
-          frontMime: 'image/jpeg',
-          backMime: 'image/jpeg',
+          hasFrontPhoto: Boolean(cu.kycSubmission.hasFrontPhoto),
+          hasBackPhoto: Boolean(cu.kycSubmission.hasBackPhoto),
+          hasDocumentFile: Boolean(cu.kycSubmission.hasDocumentFile),
+          frontMime:
+            typeof cu.kycSubmission.frontMime === 'string' && cu.kycSubmission.frontMime
+              ? cu.kycSubmission.frontMime
+              : 'image/jpeg',
+          backMime:
+            typeof cu.kycSubmission.backMime === 'string' && cu.kycSubmission.backMime
+              ? cu.kycSubmission.backMime
+              : 'image/jpeg',
         };
       }
       return null;
@@ -721,7 +732,7 @@ export function restoreOrMergeCloudTraders(
         id: cu.id,
         fullName: cu.fullName.trim().slice(0, 80),
         email: normalizeEmail(cu.email),
-        passwordHash: cu.passwordHash,
+        passwordHash: hasValidPasswordHash ? cu.passwordHash : '',
         country: (cu.country || 'United States').trim().slice(0, 60),
         phone: (cu.phone || '').trim().slice(0, 40),
         dateOfBirth: (cu.dateOfBirth || '').trim().slice(0, 20),
@@ -741,6 +752,9 @@ export function restoreOrMergeCloudTraders(
     let userModified = false;
     if (cloudKycStatus === 'VERIFIED' && existing.kycStatus !== 'VERIFIED') {
       existing.kycStatus = 'VERIFIED';
+      userModified = true;
+    } else if (cloudKycStatus === 'PENDING_REVIEW' && existing.kycStatus === 'UNVERIFIED') {
+      existing.kycStatus = 'PENDING_REVIEW';
       userModified = true;
     }
     if (!existing.kycSubmission) {

@@ -396,6 +396,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     front?: string;
     back?: string;
   }>({});
+  const [kycPreviewLoading, setKycPreviewLoading] = useState(false);
 
   // Payment methods draft state
   const [methodDrafts, setMethodDrafts] = useState<Record<string, MethodDraft>>(() => {
@@ -1919,53 +1920,120 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleReviewTraderKyc = async (
     traderId: string,
-    decision: 'VERIFIED' | 'UNVERIFIED'
+    decision: 'VERIFIED' | 'UNVERIFIED',
+    traderEmail?: string
   ) => {
     if (!adminToken) return;
     setActionBusyId(traderId);
     setActionMsg(null);
     setActionErr(null);
+    const matchedLocal =
+      traders.find((t) => t.id === traderId) ??
+      (traderEmail ? traders.find((t) => t.email.toLowerCase() === traderEmail.toLowerCase()) : undefined);
+    const effectiveEmail = traderEmail || matchedLocal?.email || '';
+    const hasSupabase = getSupabaseConfig().configured || isCloudAdmin;
+
     try {
-      const res = await adminFetch(`/api/admin/traders/${traderId}/kyc`, {
+      const res = await adminFetch(`/api/admin/traders/${encodeURIComponent(traderId)}/kyc`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
           'X-Requested-With': 'XMLHttpRequest',
         },
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({
+          decision,
+          ...(effectiveEmail ? { email: effectiveEmail } : {}),
+        }),
       });
-      const data = await readAdminJson<{
+      const parsed = await parseApiResponse<{
         error?: string;
         trader?: AdminTraderSummary;
         traders?: AdminTraderSummary[];
       }>(res, 'Failed to update KYC status.');
-      if (data.traders) setTraders(data.traders);
-      if (data.trader && inspectingTrader?.id === traderId) {
-        setInspectingTrader(data.trader);
-      }
-      if (isCloudAdmin && data.trader) {
-        await saveKycRegistryToSupabase({
-          email: data.trader.email,
-          kycStatus: decision,
-          documentType: data.trader.kycSubmission?.documentType,
-          maskedDocumentNumber: data.trader.kycSubmission?.maskedDocumentNumber,
-          issuingCountry: data.trader.kycSubmission?.issuingCountry,
+
+      if (parsed.ok && parsed.data) {
+        const data = parsed.data;
+        const resolvedTrader = data.trader ?? matchedLocal;
+        setTraders((prev) => {
+          const base =
+            prev.length > 0
+              ? mergeTraderFromCloudEmail(prev, data.traders ?? [])
+              : (data.traders ?? []);
+          return base.map((t) =>
+            t.id === traderId ||
+            (resolvedTrader && t.id === resolvedTrader.id) ||
+            (effectiveEmail && t.email.toLowerCase() === effectiveEmail.toLowerCase())
+              ? { ...t, kycStatus: decision }
+              : t
+          );
         });
-        const exported = await fetchServerCloudExport(adminToken);
-        const match = exported.traders.find((u) => u.id === traderId);
-        if (match) {
-          await syncAdminUsersToSupabase([match], { skipLiveBalanceOverwrite: true });
+        if (inspectingTrader?.id === traderId) {
+          setInspectingTrader((prev) => (prev ? { ...prev, kycStatus: decision } : prev));
         }
-        setCloudLastSyncedAt(Date.now());
+        if (hasSupabase && resolvedTrader) {
+          await saveKycRegistryToSupabase({
+            userId: resolvedTrader.id,
+            email: resolvedTrader.email,
+            kycStatus: decision,
+            documentType: resolvedTrader.kycSubmission?.documentType,
+            maskedDocumentNumber: resolvedTrader.kycSubmission?.maskedDocumentNumber,
+            issuingCountry: resolvedTrader.kycSubmission?.issuingCountry,
+          });
+          const exported = await fetchServerCloudExport(adminToken).catch(() => null);
+          const match = exported?.traders.find(
+            (u) =>
+              u.id === resolvedTrader.id ||
+              u.email.toLowerCase() === resolvedTrader.email.toLowerCase()
+          );
+          if (match) {
+            await syncAdminUsersToSupabase([match], { skipLiveBalanceOverwrite: true });
+          }
+          setCloudLastSyncedAt(Date.now());
+        }
+        setActionMsg(
+          decision === 'VERIFIED'
+            ? hasSupabase
+              ? 'Trader KYC verification approved & permanently backed up to Supabase.'
+              : 'Trader KYC approved locally. Connect Supabase Database to keep it across updates.'
+            : 'Trader KYC status reset to unverified.'
+        );
+        return;
       }
-      setActionMsg(
-        decision === 'VERIFIED'
-          ? isCloudAdmin
-            ? 'Trader KYC verification approved & permanently backed up to Supabase.'
-            : 'Trader KYC approved locally. Connect Supabase Database to keep it across updates.'
-          : 'Trader KYC status reset to unverified.'
-      );
+
+      // Cloud fallback when trader exists in Supabase profiles even if missing on local server disk
+      if (hasSupabase && (effectiveEmail || traderId)) {
+        const savedCloud = await saveKycRegistryToSupabase({
+          userId: traderId,
+          email: effectiveEmail,
+          kycStatus: decision,
+          documentType: matchedLocal?.kycSubmission?.documentType,
+          maskedDocumentNumber: matchedLocal?.kycSubmission?.maskedDocumentNumber,
+          issuingCountry: matchedLocal?.kycSubmission?.issuingCountry,
+        });
+        if (savedCloud) {
+          setTraders((prev) =>
+            prev.map((t) =>
+              t.id === traderId ||
+              (effectiveEmail && t.email.toLowerCase() === effectiveEmail.toLowerCase())
+                ? { ...t, kycStatus: decision }
+                : t
+            )
+          );
+          if (inspectingTrader?.id === traderId) {
+            setInspectingTrader((prev) => (prev ? { ...prev, kycStatus: decision } : prev));
+          }
+          setCloudLastSyncedAt(Date.now());
+          setActionMsg(
+            decision === 'VERIFIED'
+              ? 'Trader KYC verification approved & saved directly to Supabase.'
+              : 'Trader KYC status reset to unverified in Supabase.'
+          );
+          return;
+        }
+      }
+
+      throw new Error(parsed.error ?? 'Failed to update KYC status.');
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'KYC review failed.');
     } finally {
@@ -1979,6 +2047,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (prev.back) URL.revokeObjectURL(prev.back);
       return {};
     });
+    setKycPreviewLoading(false);
     setInspectingTrader(null);
   }, []);
 
@@ -1986,14 +2055,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     closeKycInspector();
     setInspectingTrader(trader);
     if (!adminToken || !trader.kycSubmission) return;
+    setKycPreviewLoading(true);
     try {
+      const emailParam = trader.email ? `?email=${encodeURIComponent(trader.email)}` : '';
       const loadSlot = async (slot: 'front' | 'back') => {
-        const res = await adminFetch(`/api/admin/traders/${trader.id}/kyc-file/${slot}`, {
-          headers: {
-            Authorization: `Bearer ${adminToken}`,
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-        });
+        const res = await adminFetch(
+          `/api/admin/traders/${encodeURIComponent(trader.id)}/kyc-file/${slot}${emailParam}`,
+          {
+            headers: {
+              Authorization: `Bearer ${adminToken}`,
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+          }
+        );
         if (!res.ok) return undefined;
         const blob = await res.blob();
         return URL.createObjectURL(blob);
@@ -2001,7 +2075,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const [front, back] = await Promise.all([loadSlot('front'), loadSlot('back')]);
       setKycPreviewUrls({ front, back });
     } catch {
-      // Preview load failure leaves image placeholder
+      // Preview load failure shows fallback notice
+    } finally {
+      setKycPreviewLoading(false);
     }
   };
 
@@ -5594,7 +5670,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         disabled={busy}
                                         data-testid={`verify-trader-kyc-${trader.id}`}
                                         onClick={() =>
-                                          void handleReviewTraderKyc(trader.id, 'VERIFIED')
+                                          void handleReviewTraderKyc(trader.id, 'VERIFIED', trader.email)
                                         }
                                         className="px-2.5 py-1.5 rounded-lg bg-[#00c853] hover:bg-[#00e676] disabled:opacity-50 text-[#04140a] font-bold cursor-pointer"
                                       >
@@ -5605,7 +5681,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         disabled={busy}
                                         data-testid={`reject-trader-kyc-${trader.id}`}
                                         onClick={() =>
-                                          void handleReviewTraderKyc(trader.id, 'UNVERIFIED')
+                                          void handleReviewTraderKyc(trader.id, 'UNVERIFIED', trader.email)
                                         }
                                         className="px-2.5 py-1.5 rounded-lg bg-[#ff1744]/18 hover:bg-[#ff1744]/30 border border-[#ff1744]/40 disabled:opacity-50 text-[#ff6b81] font-semibold cursor-pointer"
                                       >
@@ -7149,8 +7225,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       className="w-full h-44 object-contain rounded-lg bg-black/40"
                     />
                   ) : (
-                    <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-500">
-                      Loading front ID photo...
+                    <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-500 text-center px-3">
+                      {kycPreviewLoading
+                        ? 'Loading front ID photo...'
+                        : 'Front ID image unavailable on local disk (submitted from cloud session).'}
                     </div>
                   )}
                 </div>
@@ -7163,8 +7241,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       className="w-full h-44 object-contain rounded-lg bg-black/40"
                     />
                   ) : (
-                    <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-500">
-                      Loading back ID photo...
+                    <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-500 text-center px-3">
+                      {kycPreviewLoading
+                        ? 'Loading back ID photo...'
+                        : 'Back ID image unavailable on local disk (submitted from cloud session).'}
                     </div>
                   )}
                 </div>
@@ -7175,7 +7255,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {inspectingTrader.kycStatus !== 'VERIFIED' && (
                 <button
                   type="button"
-                  onClick={() => void handleReviewTraderKyc(inspectingTrader.id, 'VERIFIED')}
+                  onClick={() =>
+                    void handleReviewTraderKyc(inspectingTrader.id, 'VERIFIED', inspectingTrader.email)
+                  }
                   className="px-4 py-2 rounded-xl bg-[#00c853] hover:bg-[#00db5b] text-[#04140a] text-xs font-bold cursor-pointer"
                 >
                   Approve KYC Verification
@@ -7184,7 +7266,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {inspectingTrader.kycStatus !== 'UNVERIFIED' && (
                 <button
                   type="button"
-                  onClick={() => void handleReviewTraderKyc(inspectingTrader.id, 'UNVERIFIED')}
+                  onClick={() =>
+                    void handleReviewTraderKyc(inspectingTrader.id, 'UNVERIFIED', inspectingTrader.email)
+                  }
                   className="px-4 py-2 rounded-xl bg-[#ff1744]/18 hover:bg-[#ff1744]/30 border border-[#ff1744]/40 text-[#ff6b81] text-xs font-semibold cursor-pointer"
                 >
                   Set Unverified
