@@ -7,6 +7,7 @@ import {
   SUPABASE_SETUP_SQL,
   getSupabaseConfig,
 } from './supabase.ts';
+import { shouldBackfillUntradedCloudBalance } from '../shared/firestorePayload.ts';
 
 test('DEFAULT_SUPABASE_URL points to the configured project and getSupabaseConfig handles default fallback cleanly', () => {
   assert.equal(DEFAULT_SUPABASE_URL, 'https://syzsbptsqwsjvbkmqmkm.supabase.co');
@@ -30,8 +31,118 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
     'p_idempotency_key text DEFAULT NULL',
     'CREATE OR REPLACE FUNCTION public.sync_user_session_state_atomic(',
     'ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;',
+    'AND jsonb_array_length(coalesce(v_profile.opened_trade_ids, \'[]\'::jsonb)) = 0',
+    'AND NOT EXISTS (SELECT 1 FROM public.trades t WHERE t.user_id = v_target_user_id)',
   ];
   for (const token of requiredTokens) {
     assert.ok(fileSql.includes(token), `Missing expected SQL token: ${token}`);
   }
 });
+
+test('shouldBackfillUntradedCloudBalance returns true when migrating a positive Express live balance to an untraded $0 Supabase profile', () => {
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 0,
+      cloudLosses: 0,
+      cloudTotalTurnover: 0,
+      cloudClosedTradesCount: 0,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+    }),
+    true
+  );
+});
+
+test('shouldBackfillUntradedCloudBalance refuses to overwrite or revive balance when cloud has real trade or withdrawal history or pending mutations', () => {
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 0,
+      cloudLosses: 1,
+      cloudTotalTurnover: 100,
+      cloudClosedTradesCount: 1,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 0,
+      cloudLosses: 0,
+      cloudTotalTurnover: 0,
+      cloudClosedTradesCount: 0,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: true,
+      authoritativeLocalLiveBalance: 11805.46,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 500,
+      cloudWins: 0,
+      cloudLosses: 0,
+      cloudTotalTurnover: 0,
+      cloudClosedTradesCount: 0,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 0,
+      cloudLosses: 0,
+      cloudTotalTurnover: 0,
+      cloudClosedTradesCount: 0,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+      hasPendingLocalMutations: true,
+    }),
+    false
+  );
+
+  // Incomplete legacy migration (e.g. 230 closed trades on Express vs 3 test trades & $0 in Supabase) reconciles cleanly
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 1,
+      cloudLosses: 2,
+      cloudTotalTurnover: 300,
+      cloudClosedTradesCount: 3,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+      localClosedTradesCount: 230,
+    }),
+    true
+  );
+
+  // Equal trade counts (all trades already in Supabase) never re-credit losses
+  assert.equal(
+    shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: 0,
+      cloudWins: 1,
+      cloudLosses: 2,
+      cloudTotalTurnover: 300,
+      cloudClosedTradesCount: 230,
+      cloudPendingLiveTradesCount: 0,
+      hasActiveCloudWithdrawals: false,
+      authoritativeLocalLiveBalance: 11805.46,
+      localClosedTradesCount: 230,
+    }),
+    false
+  );
+});
+

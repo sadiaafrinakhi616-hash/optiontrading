@@ -77,6 +77,7 @@ import {
 } from './authStore.ts';
 import {
   getUtcDayKey,
+  shouldBackfillUntradedCloudBalance,
   toWalletRequestBackupInputs,
   type CloudRestoredUserAccount,
   type CloudRestoredWalletRequest,
@@ -1401,7 +1402,20 @@ export async function createBrokerApp(
     const allClosedIds = new Set(user.account.live.closedTrades.map((t) => t.id));
     const sbUpdatedAt = sbSnapshot.account.ledgerUpdatedAt ?? 0;
     const localUpdatedAt = user.account.ledgerUpdatedAt ?? 0;
-    const shouldAdoptSbState = localUpdatedAt === 0 || sbUpdatedAt >= localUpdatedAt;
+    const hasActiveSbWithdrawals = sbSnapshot.withdrawals.some((w) => w.status !== 'REJECTED');
+    const isUntradedZeroSbSnapshot = shouldBackfillUntradedCloudBalance({
+      cloudLiveBalance: sbSnapshot.account.liveBalance,
+      cloudWins: sbSnapshot.wins,
+      cloudLosses: sbSnapshot.losses,
+      cloudTotalTurnover: sbSnapshot.totalTurnover,
+      cloudClosedTradesCount: sbSnapshot.liveClosedTrades.length,
+      cloudPendingLiveTradesCount: sbSnapshot.pendingLiveTrades.length,
+      hasActiveCloudWithdrawals: hasActiveSbWithdrawals,
+      authoritativeLocalLiveBalance: user.account.live.balance,
+      localClosedTradesCount: user.account.live.closedTrades.length,
+    });
+    const shouldAdoptSbState =
+      !isUntradedZeroSbSnapshot && (localUpdatedAt === 0 || sbUpdatedAt >= localUpdatedAt);
 
     if (shouldAdoptSbState) {
       const activeById = new Map<string, ActiveTrade>();

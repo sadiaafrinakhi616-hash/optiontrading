@@ -39,6 +39,7 @@ import {
   decodePendingTradesJson,
   encodePendingTradesJson,
   getUtcDayKey,
+  shouldBackfillUntradedCloudBalance,
 } from './shared/firestorePayload';
 import {
   buildLiveDailyLeaderboard,
@@ -1016,12 +1017,14 @@ export default function App() {
             ? quotexTradesRef.current.map(quotexTradeDocToClosedTrade)
             : [];
         const hasAuthoritativeCloudHistory =
-          quotexClosedTrades.length > 0 ||
+          (quotexClosedTrades.length > 0 && quotexClosedTrades.length >= data.closedTrades.length) ||
           Boolean(
             activeQuotexUser &&
               (activeQuotexUser.wins + activeQuotexUser.losses > 0 ||
                 activeQuotexUser.totalTurnover > 0 ||
-                activeQuotexUser.balance > 0)
+                activeQuotexUser.balance > 0) &&
+              (data.closedTrades.length === 0 ||
+                quotexClosedTrades.length >= data.closedTrades.length)
           );
 
         if (data.accountMode === 'LIVE') {
@@ -1372,7 +1375,15 @@ export default function App() {
   }, [apiFetch, hydratePublicSupabaseFallback]);
 
   const hydrateUserFromSupabase = useCallback(
-    async (profile: UserProfile) => {
+    async (
+      profile: UserProfile,
+      seedHint?: {
+        liveBalance?: number;
+        demoBalance?: number;
+        accountMode?: AccountMode;
+        closedTradesCount?: number;
+      }
+    ) => {
       if (!profile.id || !profile.email) {
         switchDemoLedgerOwner(null);
         hasHydratedUserAccountRef.current = true;
@@ -1380,6 +1391,13 @@ export default function App() {
       }
       switchDemoLedgerOwner(profile.id);
       const userHadLocalDemo = hasLocalDemoLedger(profile.id);
+      const seededLiveHint = roundUsd(
+        Math.max(0, Number(seedHint?.liveBalance ?? accountRef.current.liveBalance) || 0)
+      );
+      const localClosedCountHint = Math.max(
+        0,
+        Math.floor(seedHint?.closedTradesCount ?? accountRef.current.closedTrades.length)
+      );
       try {
         let [snapshot, cloudSubs] = await Promise.all([
           loadUserProfileSnapshotFromSupabase(profile.id, profile.email).catch(() => ({
@@ -1398,7 +1416,7 @@ export default function App() {
           return;
         }
 
-        // Guarantee brand-new users have an atomic Supabase profile row with demo_balance=10000 & live_balance=0
+        // Guarantee brand-new users have an atomic Supabase profile row with demo_balance=10000 & authoritative live_balance
         if (!snapshot.account && getSupabaseConfig().configured) {
           await ensureSupabaseUserInitialized({
             uid: profile.id,
@@ -1406,8 +1424,11 @@ export default function App() {
             emailVerified: true,
             displayName: profile.fullName,
             country: profile.country,
-            seedInitialBalance: 0,
-            seedDemoBalance: demoLedgerRef.current.demoBalance,
+            seedInitialBalance: seededLiveHint,
+            seedDemoBalance:
+              typeof seedHint?.demoBalance === 'number' && Number.isFinite(seedHint.demoBalance)
+                ? seedHint.demoBalance
+                : demoLedgerRef.current.demoBalance,
           }).catch(() => null);
           if (currentUserRef.current?.id !== profile.id) {
             return;
@@ -1418,11 +1439,72 @@ export default function App() {
           if (currentUserRef.current?.id !== profile.id) {
             return;
           }
+          if (!snapshot.account && seededLiveHint > 0) {
+            await syncAuthoritativeBalanceToSupabaseUser({
+              targetUid: profile.id,
+              email: profile.email,
+              balance: seededLiveHint,
+              knownCloudBalance: 0,
+              displayName: profile.fullName,
+              country: profile.country,
+              activeMode: seedHint?.accountMode,
+            }).catch(() => false);
+          }
         }
 
         const cloudProfile = snapshot.profile;
         const cloudAccount = snapshot.account;
         const cloudQuotexUser = snapshot.quotexUser;
+
+        const precheckClosed = cloudSubs?.liveClosedTrades ?? [];
+        const precheckPending = cloudAccount
+          ? decodePendingTradesJson(cloudAccount.pendingLiveTradesJson)
+          : [];
+        const hasActiveCloudWithdrawals = Boolean(
+          cloudSubs?.withdrawals.some((w) => w.status !== 'REJECTED')
+        );
+        if (
+          cloudAccount &&
+          shouldBackfillUntradedCloudBalance({
+            cloudLiveBalance: cloudAccount.liveBalance,
+            cloudWins: cloudQuotexUser?.wins ?? 0,
+            cloudLosses: cloudQuotexUser?.losses ?? 0,
+            cloudTotalTurnover: cloudQuotexUser?.totalTurnover ?? 0,
+            cloudClosedTradesCount: precheckClosed.length,
+            cloudPendingLiveTradesCount: precheckPending.length,
+            hasActiveCloudWithdrawals,
+            authoritativeLocalLiveBalance: seededLiveHint,
+            localClosedTradesCount: localClosedCountHint,
+            hasPendingLocalMutations:
+              pendingCloudOpenIdsRef.current.size > 0 ||
+              pendingCloudSettlementIdsRef.current.size > 0,
+          })
+        ) {
+          const synced = await syncAuthoritativeBalanceToSupabaseUser({
+            targetUid: cloudAccount.uid || profile.id,
+            email: profile.email,
+            balance: seededLiveHint,
+            knownCloudBalance: cloudAccount.liveBalance,
+            displayName: profile.fullName,
+            country: profile.country,
+            activeMode: seedHint?.accountMode,
+          }).catch(() => false);
+          if (currentUserRef.current?.id !== profile.id) {
+            return;
+          }
+          if (synced) {
+            const syncNow = Date.now();
+            cloudAccount.liveBalance = seededLiveHint;
+            cloudAccount.ledgerUpdatedAt = Math.max(cloudAccount.ledgerUpdatedAt ?? 0, syncNow);
+            if (seedHint?.accountMode === 'LIVE' || seedHint?.accountMode === 'DEMO') {
+              cloudAccount.activeMode = seedHint.accountMode;
+            }
+            if (cloudQuotexUser) {
+              cloudQuotexUser.balance = seededLiveHint;
+              cloudQuotexUser.updatedAtMs = Math.max(cloudQuotexUser.updatedAtMs ?? 0, syncNow);
+            }
+          }
+        }
 
         if (cloudProfile && cloudProfile.kycStatus === 'VERIFIED' && currentUserRef.current.kycStatus !== 'VERIFIED') {
           const upgraded: UserProfile = {
@@ -1670,7 +1752,12 @@ export default function App() {
             if (authData.authenticated && authData.user) {
               currentUserRef.current = authData.user;
               setUser(authData.user);
-              await hydrateUserFromSupabase(authData.user);
+              await hydrateUserFromSupabase(authData.user, {
+                liveBalance: authData.state?.liveBalance,
+                demoBalance: authData.state?.demoBalance,
+                accountMode: authData.state?.accountMode,
+                closedTradesCount: authData.state?.closedTrades?.length,
+              });
               applyAccountState(authData.state);
             } else {
               await waitForFirebaseAuthReady();
@@ -1696,7 +1783,12 @@ export default function App() {
                     authTokenRef.current = googleParsed.data.token;
                     currentUserRef.current = googleParsed.data.user;
                     setUser(googleParsed.data.user);
-                    await hydrateUserFromSupabase(googleParsed.data.user);
+                    await hydrateUserFromSupabase(googleParsed.data.user, {
+                      liveBalance: googleParsed.data.state?.liveBalance,
+                      demoBalance: googleParsed.data.state?.demoBalance,
+                      accountMode: googleParsed.data.state?.accountMode,
+                      closedTradesCount: googleParsed.data.state?.closedTrades?.length,
+                    });
                     if (googleParsed.data.state) {
                       applyAccountState(googleParsed.data.state);
                     }
@@ -2446,24 +2538,46 @@ export default function App() {
     const convertedClosed = quotexTrades.map(quotexTradeDocToClosedTrade);
 
     // If user had a live balance while `profiles` row is un-traded at $0, preserve & backfill once
+    const hasActiveCloudWithdrawals = recentWithdrawals.some((w) => w.status !== 'REJECTED');
     if (
-      quotexUser.balance === 0 &&
-      quotexTrades.length === 0 &&
-      quotexUser.wins === 0 &&
-      quotexUser.losses === 0 &&
-      (quotexUser.updatedAtMs ?? 0) === 0 &&
-      accountRef.current.liveBalance > 0 &&
-      accountRef.current.activeTrades.length === 0 &&
-      accountRef.current.closedTrades.length === 0 &&
-      lastLocalLiveOpenAtRef.current === 0 &&
-      lastLocalLiveSettleAtRef.current === 0 &&
-      recentDeposits.some((d) => d.status === 'APPROVED') &&
-      !recentWithdrawals.some((w) => w.status !== 'REJECTED')
+      shouldBackfillUntradedCloudBalance({
+        cloudLiveBalance: quotexUser.balance,
+        cloudWins: quotexUser.wins,
+        cloudLosses: quotexUser.losses,
+        cloudTotalTurnover: quotexUser.totalTurnover,
+        cloudClosedTradesCount: quotexTrades.length,
+        cloudPendingLiveTradesCount: 0,
+        hasActiveCloudWithdrawals,
+        authoritativeLocalLiveBalance: accountRef.current.liveBalance,
+        localClosedTradesCount: accountRef.current.closedTrades.length,
+        hasPendingLocalMutations:
+          lastLocalLiveOpenAtRef.current > 0 ||
+          lastLocalLiveSettleAtRef.current > 0 ||
+          accountRef.current.activeTrades.length > 0,
+      })
     ) {
+      const authoritativeBalance = accountRef.current.liveBalance;
       void syncAuthoritativeBalanceToSupabaseUser({
         targetUid: quotexUser.uid,
         email: user?.email ?? quotexUser.email,
-        balance: accountRef.current.liveBalance,
+        balance: authoritativeBalance,
+        knownCloudBalance: quotexUser.balance,
+        displayName: user?.fullName || quotexUser.displayName,
+        country: user?.country || quotexUser.country,
+        activeMode: accountRef.current.accountMode,
+      }).then((ok) => {
+        if (!ok) return;
+        const syncNow = Date.now();
+        setQuotexUser((prev) => {
+          if (!prev || prev.uid !== quotexUser.uid || prev.balance >= authoritativeBalance) return prev;
+          const updatedQ: QuotexUserDoc = {
+            ...prev,
+            balance: authoritativeBalance,
+            updatedAtMs: Math.max(prev.updatedAtMs ?? 0, syncNow),
+          };
+          quotexUserRef.current = updatedQ;
+          return updatedQ;
+        });
       });
       return;
     }
@@ -2546,7 +2660,7 @@ export default function App() {
       accountRef.current = updated;
       return updated;
     });
-  }, [firebaseActiveUser?.uid, quotexTrades, quotexUser, recentDeposits, recentWithdrawals, user?.email, user?.id]);
+  }, [account.liveBalance, firebaseActiveUser?.uid, quotexTrades, quotexUser, recentWithdrawals, user?.country, user?.email, user?.fullName, user?.id]);
 
   useEffect(() => {
     if (!leaderboardOpen || activeTab !== 'trade') return;
@@ -3579,7 +3693,12 @@ export default function App() {
       currentUserRef.current = json.user;
       setUser(json.user);
       saveAccountIfRemembered(json.user, rememberMe);
-      await hydrateUserFromSupabase(json.user);
+      await hydrateUserFromSupabase(json.user, {
+        liveBalance: json.state?.liveBalance,
+        demoBalance: json.state?.demoBalance,
+        accountMode: json.state?.accountMode,
+        closedTradesCount: json.state?.closedTrades?.length,
+      });
       if (json.state) applyAccountState(json.state);
       const redirectToProfile = Boolean(authNotice);
       setAuthNotice(null);
@@ -3639,7 +3758,12 @@ export default function App() {
     currentUserRef.current = json.user;
     setUser(json.user);
     saveAccountIfRemembered(json.user, pendingLoginRememberMeRef.current);
-    await hydrateUserFromSupabase(json.user);
+    await hydrateUserFromSupabase(json.user, {
+      liveBalance: json.state?.liveBalance,
+      demoBalance: json.state?.demoBalance,
+      accountMode: json.state?.accountMode,
+      closedTradesCount: json.state?.closedTrades?.length,
+    });
     if (json.state) applyAccountState(json.state);
     const redirectToProfile = Boolean(authNotice);
     setAuthNotice(null);
@@ -3742,7 +3866,12 @@ export default function App() {
       seedInitialBalance: 0,
       seedDemoBalance: scopedDemo.demoBalance,
     }).catch(() => null);
-    await hydrateUserFromSupabase(json.user);
+    await hydrateUserFromSupabase(json.user, {
+      liveBalance: json.state?.liveBalance,
+      demoBalance: json.state?.demoBalance,
+      accountMode: json.state?.accountMode,
+      closedTradesCount: json.state?.closedTrades?.length,
+    });
     if (json.state) applyAccountState(json.state);
     setAuthNotice(null);
     setActiveTab('profile');
@@ -3842,7 +3971,12 @@ export default function App() {
     saveAccountIfRemembered(json.user, rememberMe);
     saveStoredReferralAttribution(null);
     setReferralAttribution(null);
-    await hydrateUserFromSupabase(json.user);
+    await hydrateUserFromSupabase(json.user, {
+      liveBalance: json.state?.liveBalance,
+      demoBalance: json.state?.demoBalance,
+      accountMode: json.state?.accountMode,
+      closedTradesCount: json.state?.closedTrades?.length,
+    });
     if (json.state) applyAccountState(json.state);
     setAuthNotice(null);
     setActiveTab('trade');
@@ -4074,16 +4208,60 @@ export default function App() {
 
           if (effectiveCloudUid) {
             try {
-              const openRes = await openLiveTradeInSupabase({
+              const tradeEmail = currentUserRef.current?.email || activeFb?.email || undefined;
+              const tradeDisplayName = currentUserRef.current?.fullName || activeFb?.displayName || 'Trader';
+              const tradeCountry = currentUserRef.current?.country || 'BD';
+              let openRes = await openLiveTradeInSupabase({
                 uid: effectiveCloudUid,
                 amount: localTrade.amount,
-                displayName: currentUserRef.current?.fullName || activeFb?.displayName || 'Trader',
-                country: currentUserRef.current?.country || 'BD',
-                email: currentUserRef.current?.email || activeFb?.email || undefined,
+                displayName: tradeDisplayName,
+                country: tradeCountry,
+                email: tradeEmail,
                 emailVerified: true,
                 seedInitialBalance: snapshotAccount.liveBalance,
                 tradeId: localTrade.id,
               });
+              if (
+                !openRes.ok &&
+                openRes.reason === 'INSUFFICIENT_BALANCE' &&
+                openRes.currentBalance < localTrade.amount &&
+                snapshotAccount.liveBalance >= localTrade.amount &&
+                shouldBackfillUntradedCloudBalance({
+                  cloudLiveBalance: openRes.currentBalance,
+                  cloudWins: quotexUserRef.current?.wins ?? 0,
+                  cloudLosses: quotexUserRef.current?.losses ?? 0,
+                  cloudTotalTurnover: quotexUserRef.current?.totalTurnover ?? 0,
+                  cloudClosedTradesCount: quotexTradesRef.current.length,
+                  cloudPendingLiveTradesCount: 0,
+                  hasActiveCloudWithdrawals: recentWithdrawalsRef.current.some(
+                    (w) => w.status !== 'REJECTED'
+                  ),
+                  authoritativeLocalLiveBalance: snapshotAccount.liveBalance,
+                  localClosedTradesCount: snapshotAccount.closedTrades.length,
+                })
+              ) {
+                const synced = await syncAuthoritativeBalanceToSupabaseUser({
+                  targetUid: effectiveCloudUid,
+                  email: tradeEmail,
+                  balance: snapshotAccount.liveBalance,
+                  knownCloudBalance: openRes.currentBalance,
+                  displayName: tradeDisplayName,
+                  country: tradeCountry,
+                  activeMode: 'LIVE',
+                }).catch(() => false);
+                if (synced) {
+                  openRes = await openLiveTradeInSupabase({
+                    uid: effectiveCloudUid,
+                    amount: localTrade.amount,
+                    displayName: tradeDisplayName,
+                    country: tradeCountry,
+                    email: tradeEmail,
+                    emailVerified: true,
+                    seedInitialBalance: snapshotAccount.liveBalance,
+                    tradeId: localTrade.id,
+                  });
+                }
+              }
               if (openRes.ok) {
                 cloudOpenSucceeded = true;
                 cloudOpenBalanceAfter = openRes.newBalance;
@@ -4128,7 +4306,7 @@ export default function App() {
                 });
                 void syncPendingLiveTradesToSupabase({
                   uid: effectiveCloudUid,
-                  email: currentUserRef.current?.email || activeFb?.email || undefined,
+                  email: tradeEmail,
                   activeTrades: accountRef.current.activeTrades,
                   excludeTradeIds: Array.from(settledTradeIdsRef.current),
                 }).catch(() => false);

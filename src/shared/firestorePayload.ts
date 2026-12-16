@@ -2445,5 +2445,51 @@ export function cloudLeaderboardDailyDocToItem(
   };
 }
 
+export interface UntradedCloudBackfillCheck {
+  cloudLiveBalance: number;
+  cloudWins: number;
+  cloudLosses: number;
+  cloudTotalTurnover: number;
+  cloudClosedTradesCount: number;
+  cloudPendingLiveTradesCount: number;
+  hasActiveCloudWithdrawals: boolean;
+  authoritativeLocalLiveBalance: number;
+  localClosedTradesCount?: number;
+  hasPendingLocalMutations?: boolean;
+}
 
-
+export function shouldBackfillUntradedCloudBalance(params: UntradedCloudBackfillCheck): boolean {
+  if (params.hasPendingLocalMutations) return false;
+  if (!Number.isFinite(params.authoritativeLocalLiveBalance) || params.authoritativeLocalLiveBalance <= 0) {
+    return false;
+  }
+  if (params.hasActiveCloudWithdrawals) {
+    return false;
+  }
+  if (params.cloudPendingLiveTradesCount > 0) {
+    return false;
+  }
+  const safeCloudBalance = Number.isFinite(params.cloudLiveBalance)
+    ? Math.max(0, params.cloudLiveBalance)
+    : 0;
+  const isPureUntradedCloud =
+    safeCloudBalance === 0 &&
+    params.cloudWins === 0 &&
+    params.cloudLosses === 0 &&
+    params.cloudTotalTurnover === 0 &&
+    params.cloudClosedTradesCount === 0;
+  if (isPureUntradedCloud) {
+    return true;
+  }
+  // If local Express ledger clearly contains an older/larger migrated trading history (e.g. 230 closed trades)
+  // that Supabase has not yet received and Supabase turnover has not drained the balance, reconcile up cleanly.
+  const localClosed = Math.max(0, Math.floor(params.localClosedTradesCount ?? 0));
+  if (
+    localClosed > params.cloudClosedTradesCount &&
+    safeCloudBalance < params.authoritativeLocalLiveBalance &&
+    params.cloudTotalTurnover < params.authoritativeLocalLiveBalance
+  ) {
+    return true;
+  }
+  return false;
+}

@@ -360,11 +360,13 @@ BEGIN
   IF v_was_inserted THEN
     v_current_balance := round(greatest(0, coalesce(v_profile.live_balance, p_seed_balance, 0))::numeric, 2);
   ELSIF coalesce(v_profile.live_balance, 0) = 0
-     AND coalesce(v_profile.ledger_updated_at, 0) = 0
      AND coalesce(v_profile.wins, 0) = 0
      AND coalesce(v_profile.losses, 0) = 0
      AND coalesce(v_profile.total_turnover, 0) = 0
      AND jsonb_array_length(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) = 0
+     AND jsonb_array_length(coalesce(v_profile.opened_trade_ids, '[]'::jsonb)) = 0
+     AND jsonb_array_length(coalesce(v_profile.applied_wallet_keys, '[]'::jsonb)) = 0
+     AND NOT EXISTS (SELECT 1 FROM public.trades t WHERE t.user_id = v_target_user_id)
      AND coalesce(p_seed_balance, 0) > 0 THEN
     v_current_balance := round(p_seed_balance::numeric, 2);
   ELSE

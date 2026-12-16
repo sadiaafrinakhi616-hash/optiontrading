@@ -1044,23 +1044,83 @@ export async function syncAuthoritativeBalanceToSupabaseUser(params: {
   targetUid: string;
   email?: string;
   balance: number;
+  knownCloudBalance?: number;
+  displayName?: string;
+  country?: string;
+  activeMode?: AccountMode;
+  idempotencyKey?: string;
 }): Promise<boolean> {
   const client = getSupabaseClient();
-  if (!client) return false;
+  if (!client || !params.targetUid.trim()) return false;
   try {
-    const existing = await resolveProfileRow(client, { uid: params.targetUid, email: params.email });
-    if (!existing) return false;
-
     const nextBalance = roundUsd(Math.max(0, Number(params.balance) || 0));
-    const { error } = await client
-      .from('profiles')
-      .update({
+    const existing = await resolveProfileRow(client, { uid: params.targetUid, email: params.email });
+
+    if (existing) {
+      const existingBalance = roundUsd(Math.max(0, toNum(existing.live_balance, 0)));
+      if (existingBalance >= nextBalance && nextBalance > 0) {
+        return true;
+      }
+      const patch: Record<string, unknown> = {
         live_balance: nextBalance,
         ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), Date.now()),
         updated_at: new Date().toISOString(),
-      })
-      .eq('id', String(existing.id));
-    return !error;
+      };
+      if (params.activeMode === 'LIVE' || params.activeMode === 'DEMO') {
+        patch.active_mode = params.activeMode;
+      }
+
+      const { data: updatedRow, error } = await client
+        .from('profiles')
+        .update(patch)
+        .eq('id', String(existing.id))
+        .select('id, live_balance')
+        .maybeSingle();
+
+      if (
+        !error &&
+        updatedRow &&
+        roundUsd(Math.max(0, toNum((updatedRow as { live_balance?: unknown }).live_balance, -1))) ===
+          nextBalance
+      ) {
+        return true;
+      }
+    }
+
+    // Fallback (also handles RLS-protected profiles tables because apply_wallet_delta_atomic is SECURITY DEFINER):
+    const baselineBalance =
+      typeof params.knownCloudBalance === 'number' && Number.isFinite(params.knownCloudBalance)
+        ? roundUsd(Math.max(0, params.knownCloudBalance))
+        : existing
+          ? roundUsd(Math.max(0, toNum(existing.live_balance, 0)))
+          : 0;
+    const deltaNeeded = roundUsd(nextBalance - baselineBalance);
+    if (deltaNeeded <= 0) {
+      if (!existing) {
+        const created = await ensureSupabaseUserInitialized({
+          uid: params.targetUid,
+          email: params.email,
+          emailVerified: true,
+          displayName: params.displayName || 'Trader',
+          country: params.country || 'BD',
+          seedInitialBalance: nextBalance,
+        });
+        return Boolean(created);
+      }
+      return false;
+    }
+
+    const applied = await applyWalletDeltaToSupabaseUser({
+      uid: existing?.id ? String(existing.id) : params.targetUid,
+      email: params.email,
+      deltaUsd: deltaNeeded,
+      displayName: params.displayName,
+      country: params.country,
+      idempotencyKey:
+        params.idempotencyKey ||
+        `sync_bal_${params.targetUid.trim()}_${Math.round(baselineBalance * 100)}_to_${Math.round(nextBalance * 100)}`,
+    });
+    return applied !== null && roundUsd(applied) >= nextBalance;
   } catch {
     return false;
   }
