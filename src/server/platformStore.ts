@@ -873,7 +873,9 @@ export function updateOtcControl(
 
   const curveChanged =
     next.controlMode !== current.controlMode ||
+    next.biasStrength !== current.biasStrength ||
     next.marketPattern !== current.marketPattern ||
+    next.smoothnessMode !== current.smoothnessMode ||
     next.candleSizeMode !== current.candleSizeMode ||
     Boolean(next.srtrMode) !== Boolean(current.srtrMode) ||
     (next.enabled !== current.enabled && next.enabled === false) ||

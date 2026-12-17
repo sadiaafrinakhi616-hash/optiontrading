@@ -40,12 +40,12 @@ export function getSmoothnessParams(mode: OtcSmoothnessMode | undefined): {
 } {
   switch (mode) {
     case 'NORMAL':
-      return { speedScale: 0.65, emaKeep: 0.75, emaBlend: 0.25 };
+      return { speedScale: 0.72, emaKeep: 0.72, emaBlend: 0.28 };
     case 'SMOOTH':
-      return { speedScale: 0.34, emaKeep: 0.86, emaBlend: 0.14 };
+      return { speedScale: 0.48, emaKeep: 0.84, emaBlend: 0.16 };
     case 'ULTRA_SLOW':
     default:
-      return { speedScale: 0.16, emaKeep: 0.935, emaBlend: 0.065 };
+      return { speedScale: 0.28, emaKeep: 0.92, emaBlend: 0.08 };
   }
 }
 
@@ -56,12 +56,12 @@ export function getCandleSizeConfig(mode: OtcCandleSizeMode | undefined): {
 } {
   switch (mode) {
     case 'SMALL':
-      return { bodyScale: 0.50, maxBarMultiplier: 0.68, rareChance: 0.01 };
+      return { bodyScale: 0.52, maxBarMultiplier: 0.74, rareChance: 0.01 };
     case 'REALISTIC':
-      return { bodyScale: 0.80, maxBarMultiplier: 1.05, rareChance: 0.03 };
+      return { bodyScale: 0.96, maxBarMultiplier: 1.24, rareChance: 0.03 };
     case 'MEDIUM':
     default:
-      return { bodyScale: 0.62, maxBarMultiplier: 0.84, rareChance: 0.015 };
+      return { bodyScale: 0.74, maxBarMultiplier: 0.98, rareChance: 0.02 };
   }
 }
 
@@ -732,7 +732,7 @@ function getBase6hNodePrice(symbol: AssetSymbol, node6hIdx: number): number {
   const hNext = hashUnit(symSeed, 101, node6hIdx + 1) * 2 - 1;
   const slowWave = hashUnit(symSeed, 202, Math.floor(node6hIdx / 4)) * 2 - 1;
   const smoothed = 0.22 * hPrev + 0.44 * hCurr + 0.22 * hNext + 0.12 * slowWave;
-  return asset.basePrice * (1 + smoothed * 0.0042);
+  return asset.basePrice * (1 + smoothed * 0.0085);
 }
 
 const cache15mBlock = new Map<string, Float64Array>();
@@ -749,7 +749,7 @@ function setBoundedCache(map: Map<string, Float64Array>, key: string, value: Flo
 }
 
 function get15mNodesFor6hBlock(symbol: AssetSymbol, block6hIdx: number): Float64Array {
-  const cacheKey = `${symbol}:6h:${block6hIdx}`;
+  const cacheKey = `${symbol}:6h:v3:${block6hIdx}`;
   const cached = cache15mBlock.get(cacheKey);
   if (cached) return cached;
 
@@ -757,15 +757,20 @@ function get15mNodesFor6hBlock(symbol: AssetSymbol, block6hIdx: number): Float64
   const symSeed = getDeterministicSymbolSeed(symbol);
   const startPrice = getBase6hNodePrice(symbol, block6hIdx);
   const endPrice = getBase6hNodePrice(symbol, block6hIdx + 1);
-  const stepAmp = asset.basePrice * 0.00055;
+  const stepAmp = asset.basePrice * 0.00145;
 
   const cum = new Float64Array(STEPS_15M_PER_6H + 1);
   cum[0] = 0;
+  let mom = 0;
   for (let i = 1; i <= STEPS_15M_PER_6H; i += 1) {
-    const n1 = hashUnit(symSeed, 303, block6hIdx * 31 + i) * 2 - 1;
-    const n2 = hashUnit(symSeed, 404, block6hIdx * 31 + i * 7) * 2 - 1;
-    const harmonic = Math.sin((block6hIdx * STEPS_15M_PER_6H + i) * 0.65) * 0.35;
-    cum[i] = cum[i - 1] + (n1 * 0.55 + n2 * 0.25 + harmonic * 0.2) * stepAmp;
+    const g = block6hIdx * STEPS_15M_PER_6H + i;
+    const n1 = hashUnit(symSeed, 303, g * 31 + i) * 2 - 1;
+    const n2 = hashUnit(symSeed, 404, g * 19 + 7) * 2 - 1;
+    const harmonic = Math.sin(g * 0.46) * 0.36;
+    const drive = n1 * 0.50 + n2 * 0.22 + harmonic * 0.28;
+    mom = mom * 0.48 + drive * 0.52;
+    const clampedStep = Math.max(-1.12, Math.min(1.12, mom)) * stepAmp;
+    cum[i] = cum[i - 1] + clampedStep;
   }
 
   const totalBridgeErr = cum[STEPS_15M_PER_6H];
@@ -787,8 +792,40 @@ function getBase15mNodePrice(symbol: AssetSymbol, node15mIdx: number): number {
   return nodes[localIdx];
 }
 
+function getRegimeClusterIntensity(symSeed: number, global15sIdx: number): {
+  vol: number;
+  legBias: number;
+} {
+  // Smooth multi-minute market regimes: calm consolidation shelves alternating with 3-6m swing legs
+  const clusterLen = 20; // 5-minute structural phase
+  const c0 = Math.floor(global15sIdx / clusterLen);
+  const t = (global15sIdx - c0 * clusterLen) / clusterLen;
+  const sampleAt = (cIdx: number): { vol: number; bias: number } => {
+    const r = hashUnit(symSeed, 511, cIdx);
+    const sub = hashUnit(symSeed, 523, cIdx * 7 + 3);
+    const dirHash = hashUnit(symSeed, 541, cIdx * 11 + 5) * 2 - 1;
+    if (r < 0.34) {
+      // Quiet consolidation shelf (compact bodies & spinning tops)
+      return { vol: 0.56 + sub * 0.16, bias: dirHash * 0.10 };
+    }
+    if (r < 0.78) {
+      // Balanced multi-candle directional leg with pullbacks
+      return { vol: 0.80 + sub * 0.18, bias: (dirHash >= 0 ? 1 : -1) * (0.32 + sub * 0.16) };
+    }
+    // Clean directional swing (capped so no big outlier bars form)
+    return { vol: 0.94 + sub * 0.12, bias: (dirHash >= 0 ? 1 : -1) * (0.44 + sub * 0.14) };
+  };
+  const s0 = sampleAt(c0);
+  const s1 = sampleAt(c0 + 1);
+  const mu = (1 - Math.cos(t * Math.PI)) * 0.5;
+  return {
+    vol: s0.vol + (s1.vol - s0.vol) * mu,
+    legBias: s0.bias + (s1.bias - s0.bias) * mu,
+  };
+}
+
 function get15sBlockBridgeOffsets(symbol: AssetSymbol, block15mIdx: number): Float64Array {
-  const cacheKey = `${symbol}:15m:${block15mIdx}`;
+  const cacheKey = `${symbol}:15m:v6:${block15mIdx}`;
   const cached = cache15sBlock.get(cacheKey);
   if (cached) return cached;
 
@@ -797,21 +834,26 @@ function get15sBlockBridgeOffsets(symbol: AssetSymbol, block15mIdx: number): Flo
   const startPrice = getBase15mNodePrice(symbol, block15mIdx);
   const endPrice = getBase15mNodePrice(symbol, block15mIdx + 1);
   const tickSize = Math.pow(10, -asset.decimals);
-  const barAmp = Math.max(tickSize * 3.5, asset.basePrice * 0.000072);
+  const barAmp = Math.max(tickSize * 7.5, asset.basePrice * 0.00020);
 
-  // Build realistic alternating impulse/pullback 15s deltas within each 15m bridge
+  // Build organic multi-minute swing legs + quiet consolidation shelves (zero barcode chop, zero spikes)
   const cum = new Float64Array(STEPS_15S_PER_15M + 1);
   cum[0] = 0;
   let sameSignRun = 0;
   let prevSign = 1;
+  let momentum = (hashUnit(symSeed, 501, block15mIdx) * 2 - 1) * 0.34;
 
   for (let j = 1; j <= STEPS_15S_PER_15M; j += 1) {
     const globalIdx = block15mIdx * STEPS_15S_PER_15M + j;
     const h1 = hashUnit(symSeed, 505, globalIdx) * 2 - 1;
     const h2 = hashUnit(symSeed, 606, globalIdx * 3 + 17) * 2 - 1;
     const hMag = hashUnit(symSeed, 707, globalIdx * 5 + 31);
-    const regimeWave = Math.sin(globalIdx * 0.42) * 0.45 + Math.cos(globalIdx * 1.15) * 0.28;
-    let delta = (h1 * 0.48 + h2 * 0.24 + regimeWave * 0.28) * barAmp * (0.55 + hMag * 0.85);
+    const { vol: clusterVol, legBias } = getRegimeClusterIntensity(symSeed, globalIdx);
+
+    const drive = legBias * 0.56 + h1 * 0.30 + h2 * 0.14;
+    momentum = momentum * 0.54 + drive * 0.46;
+
+    let delta = momentum * barAmp * clusterVol * (0.78 + hMag * 0.38);
 
     const sign = delta >= 0 ? 1 : -1;
     if (sign === prevSign) {
@@ -819,19 +861,23 @@ function get15sBlockBridgeOffsets(symbol: AssetSymbol, block15mIdx: number): Flo
     } else {
       sameSignRun = 1;
     }
-    // Natural counter-bar pullbacks every 3-4 bars
-    if (sameSignRun >= 4 || (sameSignRun === 3 && Math.abs(h2) > 0.32)) {
-      delta = -prevSign * barAmp * (0.42 + hMag * 0.55);
+
+    // Natural brief 1-bar pause pullback inside extended runs (keeps 1m legs realistic, prevents 5x mega-bars)
+    if (sameSignRun >= 8 || (sameSignRun >= 5 && Math.abs(h2) > 0.56)) {
+      delta = -prevSign * barAmp * clusterVol * (0.34 + hMag * 0.24);
+      momentum *= 0.38;
       sameSignRun = 1;
       prevSign = -prevSign;
     } else {
       prevSign = sign;
     }
+
+    const maxStep = barAmp * 0.78;
+    delta = Math.max(-maxStep, Math.min(maxStep, delta));
     cum[j] = cum[j - 1] + delta;
   }
 
   const totalErr = cum[STEPS_15S_PER_15M];
-  // Store [0..60] as pairs or values? Store full price array of 61 elements!
   const prices = new Float64Array(STEPS_15S_PER_15M + 1);
   for (let j = 0; j <= STEPS_15S_PER_15M; j += 1) {
     const frac = j / STEPS_15S_PER_15M;
@@ -843,15 +889,43 @@ function get15sBlockBridgeOffsets(symbol: AssetSymbol, block15mIdx: number): Flo
   return prices;
 }
 
+function getRawUnscaled15sPrice(symbol: AssetSymbol, bar15sIdx: number): number {
+  const block15mIdx = Math.floor(bar15sIdx / STEPS_15S_PER_15M);
+  const localIdx = bar15sIdx - block15mIdx * STEPS_15S_PER_15M;
+  return get15sBlockBridgeOffsets(symbol, block15mIdx)[localIdx];
+}
+
 function getEffectiveSizeScale(
   mode: OtcCandleSizeMode | undefined,
   barStartMs: number,
   controlUpdatedAt: number
 ): number {
-  if (!mode || mode === 'MEDIUM' || (controlUpdatedAt > 0 && barStartMs < controlUpdatedAt)) {
-    return 1.0;
+  const baseScale = 0.84;
+  const targetScale =
+    mode === 'SMALL' ? 0.56 : mode === 'REALISTIC' ? 1.04 : baseScale;
+  if (controlUpdatedAt > 0) {
+    if (barStartMs < controlUpdatedAt) return baseScale;
+    const ramp = Math.min(1, (barStartMs - controlUpdatedAt) / 16_000);
+    return baseScale + (targetScale - baseScale) * ramp;
   }
-  return mode === 'SMALL' ? 0.58 : 1.42;
+  return targetScale;
+}
+
+function getSmoothnessEndpointWeights(mode: OtcSmoothnessMode | undefined): {
+  ampScale: number;
+  w0: number;
+  w1: number;
+  w2: number;
+} {
+  switch (mode) {
+    case 'NORMAL':
+      return { ampScale: 1.0, w0: 0.84, w1: 0.08, w2: 0 };
+    case 'SMOOTH':
+      return { ampScale: 0.88, w0: 0.68, w1: 0.16, w2: 0 };
+    case 'ULTRA_SLOW':
+    default:
+      return { ampScale: 0.72, w0: 0.54, w1: 0.18, w2: 0.05 };
+  }
 }
 
 function computeForwardControlDelta(
@@ -892,27 +966,32 @@ function computeForwardControlDelta(
   const tickSize = Math.pow(10, -asset.decimals);
   const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
   const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
+  const smoothScale =
+    control.smoothnessMode === 'NORMAL' ? 1.0 : control.smoothnessMode === 'SMOOTH' ? 0.82 : 0.64;
 
-  const rampIn = Math.min(1, dtSec / 18);
+  const rampIn = Math.min(1, dtSec / 24);
+  const barsElapsed = dtSec / 15;
+  const organicSwing =
+    Math.sin(dtSec * 0.014) * 0.58 +
+    Math.sin(dtSec * 0.036) * 0.28 +
+    Math.cos(dtSec * 0.068) * 0.14;
 
   if (control.marketPattern === 'UPTREND') {
-    const channelBars = Math.min(dtSec / 15, 72);
-    offset += unitVol * (0.48 * channelBars + 1.8 * Math.sin(dtSec * 0.08) * rampIn);
+    offset += unitVol * smoothScale * (0.17 * barsElapsed + 1.45 * organicSwing * rampIn);
   } else if (control.marketPattern === 'DOWNTREND') {
-    const channelBars = Math.min(dtSec / 15, 72);
-    offset -= unitVol * (0.48 * channelBars + 1.8 * Math.sin(dtSec * 0.08) * rampIn);
+    offset -= unitVol * smoothScale * (0.17 * barsElapsed + 1.45 * organicSwing * rampIn);
   } else if (control.marketPattern === 'RANGING') {
-    offset += unitVol * 4.5 * Math.sin(dtSec * 0.055) * rampIn;
+    offset += unitVol * smoothScale * 2.8 * organicSwing * rampIn;
   } else if (control.marketPattern === 'SIDEWAYS') {
-    offset -= unitVol * 1.4 * Math.sin(dtSec * 0.09) * rampIn;
+    offset += unitVol * smoothScale * 0.85 * Math.sin(dtSec * 0.022) * rampIn;
   }
 
   if (control.controlMode === 'FORCE_UP') {
-    const biasBars = Math.min(dtSec / 12, 160);
-    offset += unitVol * (0.55 + strength * 0.25) * biasBars * rampIn + unitVol * 0.45 * Math.sin(dtSec * 0.14) * rampIn;
+    const slopePerBar = unitVol * smoothScale * (0.13 + strength * 0.072);
+    offset += slopePerBar * barsElapsed * rampIn + unitVol * smoothScale * 0.55 * Math.sin(dtSec * 0.044) * rampIn;
   } else if (control.controlMode === 'FORCE_DOWN') {
-    const biasBars = Math.min(dtSec / 12, 160);
-    offset -= unitVol * (0.55 + strength * 0.25) * biasBars * rampIn + unitVol * 0.45 * Math.sin(dtSec * 0.14) * rampIn;
+    const slopePerBar = unitVol * smoothScale * (0.13 + strength * 0.072);
+    offset -= slopePerBar * barsElapsed * rampIn + unitVol * smoothScale * 0.55 * Math.sin(dtSec * 0.044) * rampIn;
   }
 
   return offset;
@@ -1056,40 +1135,63 @@ function getRawAdjusted15sEndpoint(
   const block15mIdx = Math.floor(bar15sIdx / STEPS_15S_PER_15M);
   const localIdx = bar15sIdx - block15mIdx * STEPS_15S_PER_15M;
   const blockPrices = get15sBlockBridgeOffsets(symbol, block15mIdx);
-  const rawPrice = blockPrices[localIdx];
+  const start15m = blockPrices[0];
+  const end15m = blockPrices[STEPS_15S_PER_15M];
+  const frac = localIdx / STEPS_15S_PER_15M;
+  const linear15m = start15m + (end15m - start15m) * frac;
 
   const t0 =
     typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
       ? control.controlUpdatedAt
       : 0;
   const barMs = bar15sIdx * SEC_15S * 1000;
-  const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
 
-  let adjusted = rawPrice;
-  if (sizeScale !== 1.0) {
-    const start15m = blockPrices[0];
-    const end15m = blockPrices[STEPS_15S_PER_15M];
-    const frac = localIdx / STEPS_15S_PER_15M;
-    const linear15m = start15m + (end15m - start15m) * frac;
-    // Scale zero-endpoint 15s bridge fluctuations forward from T0 without disrupting 15m anchor continuity
-    adjusted = linear15m + (rawPrice - linear15m) * sizeScale;
+  // Apply endpoint temporal smoothing & smoothness speed scaling around linear 15m slope
+  const smoothWeights = getSmoothnessEndpointWeights(control.smoothnessMode);
+  const c0 = getRawUnscaled15sPrice(symbol, bar15sIdx);
+  let smoothedRaw = c0;
+  if (smoothWeights.w1 > 0 || smoothWeights.w2 > 0) {
+    const cm1 = getRawUnscaled15sPrice(symbol, bar15sIdx - 1);
+    const cp1 = getRawUnscaled15sPrice(symbol, bar15sIdx + 1);
+    smoothedRaw = c0 * smoothWeights.w0 + (cm1 + cp1) * smoothWeights.w1;
+    if (smoothWeights.w2 > 0) {
+      const cm2 = getRawUnscaled15sPrice(symbol, bar15sIdx - 2);
+      const cp2 = getRawUnscaled15sPrice(symbol, bar15sIdx + 2);
+      smoothedRaw += (cm2 + cp2) * smoothWeights.w2;
+    }
+  }
+
+  const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
+  const patternAmp =
+    control.marketPattern === 'SIDEWAYS' && (t0 === 0 || barMs >= t0)
+      ? 0.56
+      : control.marketPattern === 'RANGING' && (t0 === 0 || barMs >= t0)
+        ? 0.86
+        : 1.0;
+
+  // Combine smoothness speed scale, candle size scale, and pattern tightness cleanly around 15m bridge
+  const effectiveWaveScale = sizeScale * smoothWeights.ampScale * patternAmp;
+  let adjusted = linear15m + (smoothedRaw - linear15m) * effectiveWaveScale;
+
+  // Keep RANGING and SIDEWAYS anchored gently around horizontal channel when active after t0
+  if (
+    t0 > 0 &&
+    barMs > t0 &&
+    (control.marketPattern === 'SIDEWAYS' || control.marketPattern === 'RANGING')
+  ) {
+    const t015s = t0 / (SEC_15S * 1000);
+    const idx0 = Math.floor(t015s);
+    const f0 = t015s - idx0;
+    const pStart =
+      getRawUnscaled15sPrice(symbol, idx0) * (1 - f0) +
+      getRawUnscaled15sPrice(symbol, idx0 + 1) * f0;
+    const dampStrength = control.marketPattern === 'SIDEWAYS' ? 0.58 : 0.34;
+    const ramp = Math.min(1, (barMs - t0) / 30_000);
+    adjusted = adjusted + (pStart - adjusted) * (dampStrength * ramp * 0.45);
   }
 
   adjusted += computeForwardControlDelta(symbol, barMs, control);
   return adjusted;
-}
-
-function getInterpolatedRawAtMs(
-  symbol: AssetSymbol,
-  ms: number,
-  control: OtcMarketControl
-): number {
-  const barIdx = Math.floor(ms / (SEC_15S * 1000));
-  const startMs = barIdx * SEC_15S * 1000;
-  const frac = Math.max(0, Math.min(1, (ms - startMs) / (SEC_15S * 1000)));
-  const p0 = getRawAdjusted15sEndpoint(symbol, barIdx, control);
-  const p1 = getRawAdjusted15sEndpoint(symbol, barIdx + 1, control);
-  return p0 + (p1 - p0) * frac;
 }
 
 function getBase15sEndpointWithControl(
@@ -1107,26 +1209,57 @@ function getBase15sEndpointWithControl(
       ? control.controlUpdatedAt
       : 0;
   const barMs = bar15sIdx * SEC_15S * 1000;
-
-  if (t0 > 0) {
-    if (barMs < t0) {
-      return rawAdjusted;
-    }
-    const anchorAtT0 = getInterpolatedRawAtMs(symbol, t0, control);
-    const dtMs = Math.max(0, barMs - t0);
-    const ramp = Math.min(1, dtMs / 8000);
-    const macroWeight = 1 - 0.72 * ramp;
-    const dampedRaw = anchorAtT0 + (rawAdjusted - anchorAtT0) * macroWeight;
-    const srtrDelta =
-      (inspectSrtrStructureAtMs(symbol, barMs).offset -
-        inspectSrtrStructureAtMs(symbol, t0).offset) *
-      ramp;
-    return dampedRaw + srtrDelta;
+  if (t0 > 0 && barMs <= t0) {
+    return rawAdjusted;
   }
 
-  const basePrice = ASSET_MAP[symbol].basePrice;
-  const dampedRaw = basePrice + (rawAdjusted - basePrice) * 0.35;
-  return dampedRaw + inspectSrtrStructureAtMs(symbol, barMs).offset;
+  // When SR/TR is ON, keep the market moving in its active natural pattern/speed/size,
+  // layering smooth Support/Resistance & Trendline bounces around the active trend trajectory.
+  const srtr = inspectSrtrStructureAtMs(symbol, barMs);
+  const smoothWeights = getSmoothnessEndpointWeights(control.smoothnessMode);
+  const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
+  const ramp = t0 > 0 ? Math.min(1, (barMs - t0) / 24_000) : 1;
+
+  // Interpolate local 15m anchor + active forward trend delta smoothly so S/R rides along UPTREND/DOWNTREND
+  const block15mIdx = Math.floor(bar15sIdx / STEPS_15S_PER_15M);
+  const localIdx = bar15sIdx - block15mIdx * STEPS_15S_PER_15M;
+  const start15m = getBase15mNodePrice(symbol, block15mIdx);
+  const end15m = getBase15mNodePrice(symbol, block15mIdx + 1);
+  const linear15m = start15m + (end15m - start15m) * (localIdx / STEPS_15S_PER_15M);
+  const trendAnchor = linear15m + computeForwardControlDelta(symbol, barMs, control);
+  const waveDev = rawAdjusted - trendAnchor;
+
+  // Smooth C^1 fade-in/out of channel containment inside the pre-breakout touch phase
+  const preBreakFrac = !srtr.inBreakoutPhase ? srtr.cycleProgress / SRTR_BREAK_U : 0;
+  const rawContain =
+    !srtr.inBreakoutPhase
+      ? Math.max(0, Math.min(1, Math.min(preBreakFrac / 0.16, (1 - preBreakFrac) / 0.16)))
+      : 0;
+  const containWeight = (1 - Math.cos(rawContain * Math.PI)) * 0.5;
+
+  let shaped = rawAdjusted;
+  if (containWeight > 0) {
+    const channelScale = 1.05 * sizeScale;
+    const supBound = srtr.supportLevel * channelScale;
+    const resBound = srtr.resistanceLevel * channelScale;
+    const clampedDev = Math.max(supBound, Math.min(resBound, waveDev));
+    const softContainedDev = clampedDev + (waveDev - clampedDev) * 0.28;
+    shaped = rawAdjusted + (softContainedDev - waveDev) * (containWeight * 0.65 * ramp);
+  }
+
+  // Average SR/TR structural wave across a wide window so breakout legs transition smoothly without spikes
+  const sampleSmoothedSrtr = (ms: number) => {
+    const s0 = inspectSrtrStructureAtMs(symbol, ms).offset;
+    const sm1 = inspectSrtrStructureAtMs(symbol, ms - 45_000).offset;
+    const sp1 = inspectSrtrStructureAtMs(symbol, ms + 45_000).offset;
+    const sm2 = inspectSrtrStructureAtMs(symbol, ms - 90_000).offset;
+    const sp2 = inspectSrtrStructureAtMs(symbol, ms + 90_000).offset;
+    return s0 * 0.36 + (sm1 + sp1) * 0.22 + (sm2 + sp2) * 0.10;
+  };
+  const srtrMix = 0.12 * sizeScale * (0.72 + 0.28 * smoothWeights.ampScale);
+  const srtrBaseOffset = t0 > 0 ? sampleSmoothedSrtr(t0) : 0;
+  const srtrDelta = (sampleSmoothedSrtr(barMs) - srtrBaseOffset) * srtrMix * ramp;
+  return shaped + srtrDelta;
 }
 
 function getIntrabarSubPoints15s(
@@ -1146,10 +1279,10 @@ function getIntrabarSubPoints15s(
       : 0;
   const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
   const wickAmp =
-    Math.max(tickSize * 1.5, Math.abs(close - open) * 0.34, asset.basePrice * 0.000024) * sizeScale;
+    Math.max(tickSize * 1.4, Math.abs(close - open) * 0.28, asset.basePrice * 0.000018) * sizeScale;
 
   const smoothScale =
-    control.smoothnessMode === 'NORMAL' ? 1.15 : control.smoothnessMode === 'SMOOTH' ? 0.92 : 0.72;
+    control.smoothnessMode === 'NORMAL' ? 0.96 : control.smoothnessMode === 'SMOOTH' ? 0.78 : 0.60;
 
   const pts = new Float64Array(SUBTICKS_PER_15S + 1);
   pts[0] = open;
@@ -1209,11 +1342,18 @@ export function computeDeterministicOtcPrice(params: {
       const dirSign = exposure.effectiveBias === 'UP' ? 1 : -1;
       const dist = (exposure.targetBoundaryPrice - price) * dirSign;
       if (dist > 0) {
+        const symTrades = activeTrades.filter((t) => t.symbol === symbol);
+        const latestOpenedAt = symTrades.reduce((max, t) => Math.max(max, t.openedAt), 0);
+        const entryRamp = latestOpenedAt > 0 ? Math.min(1, Math.max(0.08, (evalMs - latestOpenedAt) / 4_000)) : 1;
         const msLeft =
           exposure.soonestExpiryMs !== null ? Math.max(400, exposure.soonestExpiryMs - evalMs) : 15000;
         const progress = 1 - Math.max(0, Math.min(1, msLeft / 20_000));
-        const urgency = 0.22 + 0.63 * Math.pow(progress, 1.35);
-        price = price + dirSign * dist * urgency;
+        const urgency = (0.20 + 0.58 * Math.pow(progress, 1.35)) * entryRamp;
+        const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
+        const { normalCandleBody } = getQuotexTickBounds(decimals, price);
+        const maxSteerOffset = normalCandleBody * (0.62 + strength * 0.14);
+        const steerDelta = Math.min(dist * urgency, maxSteerOffset);
+        price = price + dirSign * steerDelta;
       }
     }
   }
@@ -1237,6 +1377,8 @@ function buildSingle15sCandle(
 
   const open = roundToDecimals(Math.max(tickSize * 10, pts[0]), decimals);
   const isForming = evalMs >= barStartMs && evalMs < barEndMs;
+  const { normalCandleBody } = getQuotexTickBounds(decimals, open);
+  const wickVol = Math.max(tickSize * 2, normalCandleBody * 0.78);
 
   if (!isForming) {
     const close = roundToDecimals(Math.max(tickSize * 10, pts[SUBTICKS_PER_15S]), decimals);
@@ -1246,13 +1388,12 @@ function buildSingle15sCandle(
       if (pts[s] > rawHigh) rawHigh = pts[s];
       if (pts[s] < rawLow) rawLow = pts[s];
     }
-    const { normalCandleBody } = getQuotexTickBounds(decimals, open);
     const clamped = clampCandleWicks({
       open,
       close,
       rawHigh,
       rawLow,
-      vol: Math.max(tickSize * 2, normalCandleBody * 0.85),
+      vol: wickVol,
       tickSize,
     });
     return {
@@ -1265,7 +1406,7 @@ function buildSingle15sCandle(
     };
   }
 
-  // Currently forming bar: evaluate up to evalMs identically to live 250ms ticks
+  // Currently forming bar: evaluate up to evalMs identically to live 250ms ticks with bounded wicks
   const frac = Math.max(0, Math.min(0.9999, (evalMs - barStartMs) / (SEC_15S * 1000)));
   const maxSub = Math.min(SUBTICKS_PER_15S - 1, Math.floor(frac * SUBTICKS_PER_15S));
   const currentLive = computeDeterministicOtcPrice({
@@ -1281,12 +1422,20 @@ function buildSingle15sCandle(
     if (pts[s] > rawHigh) rawHigh = pts[s];
     if (pts[s] < rawLow) rawLow = pts[s];
   }
+  const clamped = clampCandleWicks({
+    open,
+    close: currentLive,
+    rawHigh,
+    rawLow,
+    vol: wickVol,
+    tickSize,
+  });
 
   return {
     time: bar15sIdx * SEC_15S,
     open,
-    high: Math.max(open, currentLive, roundToDecimals(rawHigh, decimals)),
-    low: Math.min(open, currentLive, roundToDecimals(Math.max(tickSize * 10, rawLow), decimals)),
+    high: Math.max(open, currentLive, roundToDecimals(clamped.high, decimals)),
+    low: Math.min(open, currentLive, roundToDecimals(Math.max(tickSize * 10, clamped.low), decimals)),
     close: currentLive,
     volume: Math.round(45 + hashUnit(getDeterministicSymbolSeed(symbol), 909, bar15sIdx) * 130),
   };

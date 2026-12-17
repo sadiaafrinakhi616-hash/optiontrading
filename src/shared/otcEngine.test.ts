@@ -644,7 +644,127 @@ test('SR/TR mode respects Support/Resistance and Trendlines with 3-4 touches bef
     control: ctrlOn,
   });
   assert.deepEqual(candlesA, candlesB);
+
+  // Turning SR/TR ON must preserve the active market cadence rather than turning into oversized vertical sawtooth swings
+  const offBars = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 80,
+    nowMs: t0 + 3_600_000,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      smoothnessMode: 'NORMAL',
+      candleSizeMode: 'REALISTIC',
+      srtrMode: false,
+      controlUpdatedAt: t0,
+    },
+  });
+  const onBars = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 80,
+    nowMs: t0 + 3_600_000,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      smoothnessMode: 'NORMAL',
+      candleSizeMode: 'REALISTIC',
+      srtrMode: true,
+      controlUpdatedAt: t0,
+    },
+  });
+  const avgRange = (bars: typeof offBars) =>
+    bars.reduce((s, b) => s + (b.high - b.low), 0) / Math.max(1, bars.length);
+  const ratio = avgRange(onBars) / Math.max(1e-9, avgRange(offBars));
+  assert.ok(ratio >= 0.72 && ratio <= 1.38, `Expected SR/TR ON average candle range ratio ~1.0, got ${ratio.toFixed(2)}`);
 });
+
+test('all Admin OTC modes (patterns, speed, candle size, trade steering) stay free of sudden big spike candles', () => {
+  const t0 = 1_775_990_000_000;
+  const nowMs = t0 + 3_600_000;
+
+  const patterns = ['AUTO_MIXED', 'UPTREND', 'DOWNTREND', 'RANGING', 'SIDEWAYS'] as const;
+  for (const marketPattern of patterns) {
+    const bars = buildDeterministicOtcCandles({
+      symbol: 'EURUSD_OTC',
+      timeframe: '1m',
+      count: 90,
+      nowMs,
+      control: {
+        ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+        marketPattern,
+        smoothnessMode: 'SMOOTH',
+        candleSizeMode: 'REALISTIC',
+        srtrMode: true,
+        controlUpdatedAt: t0,
+      },
+    });
+    const ranges = bars.map((b) => b.high - b.low).sort((a, b) => a - b);
+    const med = ranges[Math.floor(ranges.length / 2)] || 1e-5;
+    const max = ranges[ranges.length - 1];
+    assert.ok(
+      max <= med * 4.8 && max <= 0.00045,
+      `Expected no sudden outlier spike candle in ${marketPattern}: max=${max}, med=${med}`
+    );
+    for (let i = 1; i < bars.length; i += 1) {
+      assert.equal(bars[i].open, bars[i - 1].close);
+    }
+  }
+
+  // Smoothness and Candle Size controls measurably govern pace and body size forward from t0
+  const postSlice = (smoothnessMode: 'ULTRA_SLOW' | 'SMOOTH' | 'NORMAL', candleSizeMode: 'SMALL' | 'MEDIUM' | 'REALISTIC') =>
+    buildDeterministicOtcCandles({
+      symbol: 'EURUSD_OTC',
+      timeframe: '1m',
+      count: 60,
+      nowMs: t0 + 3_600_000,
+      control: {
+        ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+        smoothnessMode,
+        candleSizeMode,
+        controlUpdatedAt: t0,
+      },
+    });
+  const avgBody = (bars: ReturnType<typeof postSlice>) =>
+    bars.reduce((s, b) => s + Math.abs(b.close - b.open), 0) / bars.length;
+
+  const bUltra = avgBody(postSlice('ULTRA_SLOW', 'MEDIUM'));
+  const bSmooth = avgBody(postSlice('SMOOTH', 'MEDIUM'));
+  const bNormal = avgBody(postSlice('NORMAL', 'MEDIUM'));
+  assert.ok(bUltra < bSmooth && bSmooth < bNormal, `Expected ULTRA_SLOW(${bUltra}) < SMOOTH(${bSmooth}) < NORMAL(${bNormal})`);
+
+  const sSmall = avgBody(postSlice('NORMAL', 'SMALL'));
+  const sMed = avgBody(postSlice('NORMAL', 'MEDIUM'));
+  const sReal = avgBody(postSlice('NORMAL', 'REALISTIC'));
+  assert.ok(sSmall < sMed && sMed < sReal, `Expected SMALL(${sSmall}) < MEDIUM(${sMed}) < REALISTIC(${sReal})`);
+
+  // Sudden large imbalanced live trade must NOT create an instant huge jump spike on the forming candle
+  const liveCtrl = {
+    ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+    controlMode: 'AUTO_MINOR_SIDE' as const,
+    biasStrength: 4,
+    controlUpdatedAt: t0,
+  };
+  const basePrice = computeDeterministicOtcPrice({ symbol: 'EURUSD_OTC', nowMs, control: liveCtrl });
+  const farEntryTrade = makeOtcTrade({
+    id: 'far-spike-test',
+    direction: 'UP',
+    amount: 1000,
+    entryPrice: basePrice + 0.0025, // 25 pips away
+    openedAt: nowMs - 200,
+    expiresAt: nowMs + 30_000,
+  });
+  const steeredImmediate = computeDeterministicOtcPrice({
+    symbol: 'EURUSD_OTC',
+    nowMs,
+    control: liveCtrl,
+    activeTrades: [farEntryTrade],
+  });
+  assert.ok(
+    Math.abs(steeredImmediate - basePrice) <= 0.00018,
+    `Expected bounded smooth trade steering without giant sudden spike: delta=${Math.abs(steeredImmediate - basePrice)}`
+  );
+});
+
 
 
 

@@ -232,13 +232,19 @@ export function stepClientFallbackCandle(params: {
     isOtcSymbol(symbol) &&
     !(typeof targetPrice === 'number' && Number.isFinite(targetPrice) && targetPrice > 0)
   ) {
-    return computeDeterministicOtcLiveBar({
+    const candidateBar = computeDeterministicOtcLiveBar({
       symbol,
       timeframe,
       nowMs,
       control,
       activeTrades,
     });
+    const isSameOrNextOnCurve =
+      (prevBar.time === candidateBar.time && Math.abs(prevBar.open - candidateBar.open) <= tickSize * 6) ||
+      (prevBar.time < candidateBar.time && Math.abs(prevBar.close - candidateBar.open) <= tickSize * 6);
+    if (isSameOrNextOnCurve) {
+      return candidateBar;
+    }
   }
 
   const bucket = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
