@@ -1,6 +1,46 @@
-import type { ClosedTrade, LeaderboardEntry } from './trading.ts';
+import {
+  DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
+  MAX_ADMIN_LEADERBOARD_ENTRIES,
+  type AdminLeaderboardCustomEntry,
+  type AdminLeaderboardSettings,
+  type ClosedTrade,
+  type LeaderboardEntry,
+} from './trading.ts';
 
 export const LEADERBOARD_PERIOD_MS = 24 * 60 * 60 * 1000;
+
+export interface LeaderboardCountryOption {
+  code: string;
+  name: string;
+}
+
+export const LEADERBOARD_COUNTRY_OPTIONS: readonly LeaderboardCountryOption[] = [
+  { code: 'BD', name: 'Bangladesh' },
+  { code: 'IN', name: 'India' },
+  { code: 'PK', name: 'Pakistan' },
+  { code: 'AE', name: 'United Arab Emirates' },
+  { code: 'ID', name: 'Indonesia' },
+  { code: 'MY', name: 'Malaysia' },
+  { code: 'TR', name: 'Turkey' },
+  { code: 'SA', name: 'Saudi Arabia' },
+  { code: 'EG', name: 'Egypt' },
+  { code: 'NG', name: 'Nigeria' },
+  { code: 'PH', name: 'Philippines' },
+  { code: 'VN', name: 'Vietnam' },
+  { code: 'US', name: 'United States' },
+  { code: 'GB', name: 'United Kingdom' },
+  { code: 'DE', name: 'Germany' },
+  { code: 'FR', name: 'France' },
+  { code: 'BR', name: 'Brazil' },
+  { code: 'CO', name: 'Colombia' },
+  { code: 'VE', name: 'Venezuela' },
+  { code: 'SY', name: 'Syria' },
+  { code: 'ZA', name: 'South Africa' },
+  { code: 'RU', name: 'Russia' },
+  { code: 'JP', name: 'Japan' },
+  { code: 'KR', name: 'South Korea' },
+  { code: 'CN', name: 'China' },
+] as const;
 
 interface BaseTraderTemplate {
   traderName: string;
@@ -11,8 +51,8 @@ interface BaseTraderTemplate {
 }
 
 const DAILY_TRADER_TEMPLATES: readonly BaseTraderTemplate[] = [
-  { traderName: '#93349294', country: 'PK', baseWinRate: 85.4, baseTrades: 422, baseProfit: 30000 },
-  { traderName: 'Perfect Trader', country: 'PK', baseWinRate: 83.1, baseTrades: 374, baseProfit: 30000 },
+  { traderName: '#93349294', country: 'PK', baseWinRate: 85.4, baseTrades: 422, baseProfit: 34820.5 },
+  { traderName: 'Perfect Trader', country: 'PK', baseWinRate: 83.1, baseTrades: 374, baseProfit: 31450.0 },
   { traderName: 'Manirul Islam', country: 'BD', baseWinRate: 80.2, baseTrades: 318, baseProfit: 28351.94 },
   { traderName: '#85239715', country: 'IN', baseWinRate: 77.6, baseTrades: 294, baseProfit: 19560.0 },
   { traderName: 'Stone shooter', country: 'BD', baseWinRate: 76.8, baseTrades: 286, baseProfit: 19440.0 },
@@ -23,6 +63,14 @@ const DAILY_TRADER_TEMPLATES: readonly BaseTraderTemplate[] = [
   { traderName: '#87468904', country: 'CO', baseWinRate: 70.3, baseTrades: 198, baseProfit: 14330.0 },
   { traderName: 'AlveeFX VIP Sukkur', country: 'BD', baseWinRate: 69.6, baseTrades: 190, baseProfit: 14141.0 },
   { traderName: 'SSP TRADER', country: 'PK', baseWinRate: 68.4, baseTrades: 176, baseProfit: 12979.73 },
+  { traderName: 'Arif FX Dhaka', country: 'BD', baseWinRate: 67.8, baseTrades: 164, baseProfit: 11840.25 },
+  { traderName: 'Sultan Dubai FX', country: 'AE', baseWinRate: 67.1, baseTrades: 152, baseProfit: 10920.0 },
+  { traderName: 'Rizky Pro ID', country: 'ID', baseWinRate: 66.4, baseTrades: 148, baseProfit: 9845.6 },
+  { traderName: 'Istanbul Pip', country: 'TR', baseWinRate: 65.8, baseTrades: 139, baseProfit: 8910.0 },
+  { traderName: 'Lucas Silva BR', country: 'BR', baseWinRate: 65.0, baseTrades: 131, baseProfit: 7860.4 },
+  { traderName: '#74192058', country: 'MY', baseWinRate: 64.2, baseTrades: 122, baseProfit: 6940.0 },
+  { traderName: 'London Scalp UK', country: 'GB', baseWinRate: 63.5, baseTrades: 115, baseProfit: 5980.0 },
+  { traderName: 'Nadia Cairo FX', country: 'EG', baseWinRate: 62.9, baseTrades: 108, baseProfit: 5120.5 },
 ] as const;
 
 export interface LeaderboardWindowBounds {
@@ -68,6 +116,37 @@ const LEADERBOARD_COUNTRY_ALIASES: Record<string, string> = {
   br: 'BR',
   indonesia: 'ID',
   id: 'ID',
+  malaysia: 'MY',
+  my: 'MY',
+  turkey: 'TR',
+  turkiye: 'TR',
+  tr: 'TR',
+  'saudi arabia': 'SA',
+  ksa: 'SA',
+  sa: 'SA',
+  egypt: 'EG',
+  eg: 'EG',
+  nigeria: 'NG',
+  ng: 'NG',
+  philippines: 'PH',
+  ph: 'PH',
+  vietnam: 'VN',
+  vn: 'VN',
+  germany: 'DE',
+  de: 'DE',
+  france: 'FR',
+  fr: 'FR',
+  'south africa': 'ZA',
+  za: 'ZA',
+  russia: 'RU',
+  ru: 'RU',
+  japan: 'JP',
+  jp: 'JP',
+  'south korea': 'KR',
+  korea: 'KR',
+  kr: 'KR',
+  china: 'CN',
+  cn: 'CN',
   global: 'GLOBAL',
 };
 
@@ -79,6 +158,162 @@ export function normalizeLeaderboardCountryCode(country?: string | null): string
   if (mapped) return mapped;
   const upper = trimmed.toUpperCase();
   return upper.length === 2 ? upper : upper.slice(0, 16);
+}
+
+function roundProfit2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export function getSampleTop20LeaderboardEntries(): AdminLeaderboardCustomEntry[] {
+  return DAILY_TRADER_TEMPLATES.slice(0, MAX_ADMIN_LEADERBOARD_ENTRIES).map((tpl, idx) => ({
+    id: `lb-preset-${idx + 1}`,
+    traderName: tpl.traderName,
+    country: tpl.country,
+    netProfit: roundProfit2(tpl.baseProfit),
+    tradesCount: tpl.baseTrades,
+    winRate: tpl.baseWinRate,
+  }));
+}
+
+export function normalizeAdminLeaderboardSettings(raw: unknown): AdminLeaderboardSettings {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
+      customEntries: [],
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawEntries = Array.isArray(obj.customEntries) ? obj.customEntries : [];
+  const seenIds = new Set<string>();
+  const customEntries: AdminLeaderboardCustomEntry[] = [];
+
+  for (let idx = 0; idx < rawEntries.length && customEntries.length < MAX_ADMIN_LEADERBOARD_ENTRIES; idx += 1) {
+    const item = rawEntries[idx];
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const rawName = typeof row.traderName === 'string' ? row.traderName.trim().replace(/\s+/g, ' ') : '';
+    if (!rawName) continue;
+    const traderName = rawName.slice(0, 40);
+    const parsedProfit = Number(row.netProfit);
+    const netProfit = Number.isFinite(parsedProfit)
+      ? Math.max(0, Math.min(9_999_999.99, roundProfit2(parsedProfit)))
+      : 0;
+    const rawId =
+      typeof row.id === 'string' && /^[a-zA-Z0-9_-]{2,64}$/.test(row.id.trim())
+        ? row.id.trim()
+        : `lb-${idx + 1}`;
+    const uniqueId = seenIds.has(rawId) ? `${rawId}-${customEntries.length + 1}` : rawId;
+    seenIds.add(uniqueId);
+
+    const parsedTrades = Number(row.tradesCount);
+    const tradesCount =
+      Number.isFinite(parsedTrades) && parsedTrades >= 1
+        ? Math.min(99999, Math.round(parsedTrades))
+        : undefined;
+    const parsedWinRate = Number(row.winRate);
+    const winRate =
+      Number.isFinite(parsedWinRate) && parsedWinRate >= 0 && parsedWinRate <= 100
+        ? Math.round(parsedWinRate * 10) / 10
+        : undefined;
+
+    customEntries.push({
+      id: uniqueId,
+      traderName,
+      country: normalizeLeaderboardCountryCode(typeof row.country === 'string' ? row.country : 'BD'),
+      netProfit,
+      ...(tradesCount !== undefined ? { tradesCount } : {}),
+      ...(winRate !== undefined ? { winRate } : {}),
+    });
+  }
+
+  return {
+    enabled: obj.enabled === true,
+    mergeWithAutomatic: obj.mergeWithAutomatic !== false,
+    customEntries,
+    updatedAt:
+      typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+        ? Math.floor(obj.updatedAt)
+        : 0,
+  };
+}
+
+export function validateAdminLeaderboardSettingsInput(raw: unknown):
+  | { ok: true; settings: AdminLeaderboardSettings }
+  | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Invalid leaderboard payload.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.customEntries !== undefined && !Array.isArray(obj.customEntries)) {
+    return { ok: false, error: 'Leaderboard entries must be an array.' };
+  }
+  const list = Array.isArray(obj.customEntries) ? obj.customEntries : [];
+  if (list.length > MAX_ADMIN_LEADERBOARD_ENTRIES) {
+    return {
+      ok: false,
+      error: `Maximum ${MAX_ADMIN_LEADERBOARD_ENTRIES} custom leaderboard traders allowed.`,
+    };
+  }
+  const sanitizedEntries: AdminLeaderboardCustomEntry[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: `Row #${i + 1} is invalid.` };
+    }
+    const row = item as Record<string, unknown>;
+    const name = typeof row.traderName === 'string' ? row.traderName.trim().replace(/\s+/g, ' ') : '';
+    if (name.length < 2 || name.length > 40) {
+      return {
+        ok: false,
+        error: `Row #${i + 1}: Trader name must be 2 to 40 characters.`,
+      };
+    }
+    const profit = Number(row.netProfit);
+    if (!Number.isFinite(profit) || profit < 0 || profit > 9_999_999.99) {
+      return {
+        ok: false,
+        error: `Row #${i + 1}: Profit balance must be between $0 and $9,999,999.99.`,
+      };
+    }
+    const rawId =
+      typeof row.id === 'string' && /^[a-zA-Z0-9_-]{2,64}$/.test(row.id.trim())
+        ? row.id.trim()
+        : `lb-${i + 1}`;
+    const id = seenIds.has(rawId) ? `${rawId}-${i + 1}` : rawId;
+    seenIds.add(id);
+
+    const tradesNum = row.tradesCount !== undefined ? Number(row.tradesCount) : undefined;
+    const winRateNum = row.winRate !== undefined ? Number(row.winRate) : undefined;
+
+    sanitizedEntries.push({
+      id,
+      traderName: name,
+      country: normalizeLeaderboardCountryCode(typeof row.country === 'string' ? row.country : 'BD'),
+      netProfit: roundProfit2(profit),
+      ...(tradesNum !== undefined && Number.isFinite(tradesNum) && tradesNum >= 1
+        ? { tradesCount: Math.min(99999, Math.round(tradesNum)) }
+        : {}),
+      ...(winRateNum !== undefined && Number.isFinite(winRateNum) && winRateNum >= 0 && winRateNum <= 100
+        ? { winRate: Math.round(winRateNum * 10) / 10 }
+        : {}),
+    });
+  }
+
+  sanitizedEntries.sort((a, b) => b.netProfit - a.netProfit);
+
+  return {
+    ok: true,
+    settings: {
+      enabled: obj.enabled === true,
+      mergeWithAutomatic: obj.mergeWithAutomatic !== false,
+      customEntries: sanitizedEntries,
+      updatedAt:
+        typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+          ? Math.floor(obj.updatedAt)
+          : 0,
+    },
+  };
 }
 
 export function getLeaderboardWindowBounds(nowMs: number = Date.now()): LeaderboardWindowBounds {
@@ -207,17 +442,58 @@ function sortAndRankLeaderboardSummaries(
   }));
 }
 
+function adminCustomEntriesToSummaries(
+  settings: AdminLeaderboardSettings
+): Omit<LeaderboardEntry, 'rank'>[] {
+  return settings.customEntries
+    .slice(0, MAX_ADMIN_LEADERBOARD_ENTRIES)
+    .filter((entry) => entry.traderName.trim().length > 0 && entry.netProfit > 0)
+    .map((entry) => ({
+      traderName: entry.traderName.trim(),
+      country: normalizeLeaderboardCountryCode(entry.country),
+      winRate: entry.winRate ?? 78.5,
+      tradesCount: Math.max(1, entry.tradesCount ?? 45),
+      netProfit: roundProfit2(entry.netProfit),
+      grossProfit24h: roundProfit2(entry.netProfit),
+      grossLoss24h: 0,
+      isCurrentUser: false,
+    }));
+}
+
+export function applyAdminLeaderboardSettingsToSummaries(
+  automaticSummaries: Omit<LeaderboardEntry, 'rank'>[],
+  adminLeaderboardSettings?: AdminLeaderboardSettings | null
+): Omit<LeaderboardEntry, 'rank'>[] {
+  if (!adminLeaderboardSettings || !adminLeaderboardSettings.enabled) {
+    return automaticSummaries;
+  }
+  const normalized = normalizeAdminLeaderboardSettings(adminLeaderboardSettings);
+  const customSummaries = adminCustomEntriesToSummaries(normalized);
+  if (customSummaries.length === 0) {
+    return normalized.mergeWithAutomatic ? automaticSummaries : automaticSummaries.filter((s) => s.isCurrentUser);
+  }
+
+  const customNames = new Set(customSummaries.map((c) => c.traderName.trim().toLowerCase()));
+  if (!normalized.mergeWithAutomatic) {
+    const currentUser = automaticSummaries.find((s) => s.isCurrentUser);
+    return currentUser ? [...customSummaries, currentUser] : customSummaries;
+  }
+
+  const filteredAuto = automaticSummaries.filter(
+    (s) => s.isCurrentUser || !customNames.has(s.traderName.trim().toLowerCase())
+  );
+  return [...customSummaries, ...filteredAuto];
+}
+
 /**
- * Builds the 24-hour UTC Daily Leaderboard exclusively from LIVE Real Account closed trades.
- * - Starts every 24h cycle from $0.00.
- * - Demo account wins/losses are strictly excluded.
- * - Real live accounts with highest positive net daily profit rank #1, #2, #3, ... descending.
- * - Real live accounts with net losses remain recorded with negative netProfit below profitable ranks.
+ * Builds the 24-hour UTC Daily Leaderboard exclusively from LIVE Real Account closed trades,
+ * optionally merged with Admin-configured custom Top 20 entries when enabled.
  */
 export function buildLiveDailyLeaderboard(
   participants: readonly LiveTraderParticipant[],
   nowMs: number = Date.now(),
-  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = []
+  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = [],
+  adminLeaderboardSettings?: AdminLeaderboardSettings | null
 ): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number; dayKey: string } {
   const bounds = getLeaderboardWindowBounds(nowMs);
   const currentDayKey = getLeaderboardUtcDayKey(bounds.periodStartMs);
@@ -268,8 +544,10 @@ export function buildLiveDailyLeaderboard(
     });
   }
 
+  const combined = applyAdminLeaderboardSettingsToSummaries(realSummaries, adminLeaderboardSettings);
+
   return {
-    entries: sortAndRankLeaderboardSummaries(realSummaries),
+    entries: sortAndRankLeaderboardSummaries(combined),
     resetAtMs: bounds.nextResetAtMs,
     periodStartMs: bounds.periodStartMs,
     dayKey: currentDayKey,
@@ -287,6 +565,7 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   country?: string;
   liveClosedTrades: readonly ClosedTrade[];
   nowMs?: number;
+  adminLeaderboardSettings?: AdminLeaderboardSettings | null;
 }): LeaderboardEntry[] {
   const nowMs = params.nowMs ?? Date.now();
   const bounds = getLeaderboardWindowBounds(nowMs);
@@ -317,7 +596,11 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
     otherEntries.push(rest);
   }
 
-  return sortAndRankLeaderboardSummaries([currentSummary, ...otherEntries]);
+  const merged = applyAdminLeaderboardSettingsToSummaries(
+    [currentSummary, ...otherEntries],
+    params.adminLeaderboardSettings
+  );
+  return sortAndRankLeaderboardSummaries(merged);
 }
 
 /** Convenience single-user live leaderboard wrapper preserving existing test ergonomics. */
@@ -326,7 +609,8 @@ export function buildDailyLeaderboard(
   currentUserLabel = 'You (Active Trader)',
   nowMs: number = Date.now(),
   country = 'BD',
-  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = []
+  cloudDailyEntries: readonly CloudDailyLeaderboardRow[] = [],
+  adminLeaderboardSettings?: AdminLeaderboardSettings | null
 ): { entries: LeaderboardEntry[]; resetAtMs: number; periodStartMs: number; dayKey: string } {
   return buildLiveDailyLeaderboard(
     [
@@ -339,7 +623,8 @@ export function buildDailyLeaderboard(
       },
     ],
     nowMs,
-    cloudDailyEntries
+    cloudDailyEntries,
+    adminLeaderboardSettings
   );
 }
 

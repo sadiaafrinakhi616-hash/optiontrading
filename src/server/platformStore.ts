@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {
   ASSET_MAP,
   DEFAULT_ASSET_PAYOUTS,
+  DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
   DEFAULT_OTC_CONTROLS,
   DEFAULT_PAYMENT_METHODS,
   OTC_SYMBOLS,
@@ -26,6 +27,7 @@ import {
   validateAdminNotificationInput,
   validateBonusCodeInput,
   type AdminBroadcastNotification,
+  type AdminLeaderboardSettings,
   type AssetPayoutMap,
   type AssetSymbol,
   type BonusPromoCode,
@@ -38,6 +40,10 @@ import {
   type PaymentMethodConfig,
   type PaymentMethodKind,
 } from '../shared/trading.ts';
+import {
+  normalizeAdminLeaderboardSettings,
+  validateAdminLeaderboardSettingsInput,
+} from '../shared/leaderboard.ts';
 import {
   canonicalizeEmail,
   parseBase64DataUrl,
@@ -102,6 +108,7 @@ export interface PlatformData {
   bonusCodes?: BonusPromoCode[];
   deletedBonusCodeIds?: string[];
   otpSettings?: OtpSecuritySettings;
+  leaderboardSettings?: AdminLeaderboardSettings;
   hasLocalPaymentEdits?: boolean;
   hasLocalSettingsEdits?: boolean;
   settingsUpdatedAt?: number;
@@ -457,6 +464,7 @@ function loadPlatformData(): PlatformData {
               .slice(-150)
           : [],
         otpSettings: normalizeOtpSettings(raw.otpSettings),
+        leaderboardSettings: normalizeAdminLeaderboardSettings(raw.leaderboardSettings),
         hasLocalPaymentEdits: Boolean(raw.hasLocalPaymentEdits),
         hasLocalSettingsEdits: Boolean(raw.hasLocalSettingsEdits),
         settingsUpdatedAt:
@@ -492,6 +500,7 @@ function loadPlatformData(): PlatformData {
     bonusCodes: [],
     deletedBonusCodeIds: [],
     otpSettings: { ...DEFAULT_OTP_SECURITY_SETTINGS },
+    leaderboardSettings: { ...DEFAULT_ADMIN_LEADERBOARD_SETTINGS, customEntries: [] },
     hasLocalPaymentEdits: false,
     hasLocalSettingsEdits: false,
     settingsUpdatedAt: 0,
@@ -706,6 +715,35 @@ export function updateOtpSecuritySettings(
   platformCache.otpSettings = next;
   savePlatformData();
   return { ...next };
+}
+
+export function getAdminLeaderboardSettings(): AdminLeaderboardSettings {
+  return normalizeAdminLeaderboardSettings(platformCache.leaderboardSettings);
+}
+
+export function updateAdminLeaderboardSettings(
+  input: unknown
+):
+  | { ok: true; leaderboardSettings: AdminLeaderboardSettings; settingsUpdatedAt: number }
+  | { ok: false; status: number; error: string } {
+  const validated = validateAdminLeaderboardSettingsInput(input);
+  if (!validated.ok) {
+    return { ok: false, status: 400, error: validated.error };
+  }
+  const now = Math.max(Date.now(), (platformCache.settingsUpdatedAt ?? 0) + 1);
+  const nextSettings: AdminLeaderboardSettings = {
+    ...validated.settings,
+    updatedAt: now,
+  };
+  platformCache.leaderboardSettings = nextSettings;
+  platformCache.hasLocalSettingsEdits = true;
+  platformCache.settingsUpdatedAt = now;
+  savePlatformData();
+  return {
+    ok: true,
+    leaderboardSettings: normalizeAdminLeaderboardSettings(nextSettings),
+    settingsUpdatedAt: now,
+  };
 }
 
 export function getSettingsUpdatedAt(): number {
@@ -1613,6 +1651,7 @@ export function applyCloudPlatformSettings(
   cloudSettings: {
     payouts?: unknown;
     otcControls?: unknown;
+    leaderboardSettings?: unknown;
     settingsUpdatedAt?: unknown;
   } | null,
   options: { forceCloudOverwrite?: boolean } = {}
@@ -1637,7 +1676,12 @@ export function applyCloudPlatformSettings(
     cloudSettings.settingsUpdatedAt >= 0
       ? Math.floor(cloudSettings.settingsUpdatedAt)
       : 0;
-  const cloudUpdatedAt = Math.max(rawSettingsTs, maxCtrlTs);
+  const nextLeaderboard =
+    cloudSettings.leaderboardSettings && typeof cloudSettings.leaderboardSettings === 'object'
+      ? normalizeAdminLeaderboardSettings(cloudSettings.leaderboardSettings)
+      : null;
+  const lbTs = nextLeaderboard?.updatedAt ?? 0;
+  const cloudUpdatedAt = Math.max(rawSettingsTs, maxCtrlTs, lbTs);
   const localUpdatedAt = platformCache.settingsUpdatedAt ?? 0;
 
   if (!options.forceCloudOverwrite) {
@@ -1659,6 +1703,13 @@ export function applyCloudPlatformSettings(
   }
   if (nextOtc && JSON.stringify(nextOtc) !== JSON.stringify(platformCache.otcControls)) {
     platformCache.otcControls = nextOtc;
+    changed = true;
+  }
+  if (
+    nextLeaderboard &&
+    JSON.stringify(nextLeaderboard) !== JSON.stringify(getAdminLeaderboardSettings())
+  ) {
+    platformCache.leaderboardSettings = nextLeaderboard;
     changed = true;
   }
   if (cloudUpdatedAt > localUpdatedAt) {

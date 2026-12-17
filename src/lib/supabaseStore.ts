@@ -28,7 +28,10 @@ import {
   type CloudRestoredWalletRequest,
   type UserAccountCloudInput,
 } from '../shared/firestorePayload';
-import { getLeaderboardWindowBounds } from '../shared/leaderboard';
+import {
+  getLeaderboardWindowBounds,
+  normalizeAdminLeaderboardSettings,
+} from '../shared/leaderboard';
 import {
   computeAtomicQuotexSettlement,
   getUtcDateKey,
@@ -50,6 +53,7 @@ import {
   type AccountMode,
   type ActiveTrade,
   type AdminBroadcastNotification,
+  type AdminLeaderboardSettings,
   type AssetPayoutMap,
   type BonusPromoCode,
   type ClosedTrade,
@@ -2096,10 +2100,40 @@ export async function loadDailyLeaderboardFromSupabase(
 // Platform Settings & Admin Passcode Security
 // ============================================================================
 
+export function extractLeaderboardSettingsFromRow(
+  raw: Record<string, unknown> | null | undefined
+): AdminLeaderboardSettings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const colVal = raw.leaderboard_settings;
+  if (
+    colVal &&
+    typeof colVal === 'object' &&
+    ('enabled' in colVal || 'customEntries' in colVal || 'mergeWithAutomatic' in colVal)
+  ) {
+    return normalizeAdminLeaderboardSettings(colVal);
+  }
+  const otpObj = raw.otp_settings;
+  if (otpObj && typeof otpObj === 'object') {
+    const nested = (otpObj as Record<string, unknown>)._leaderboardSettings;
+    if (nested && typeof nested === 'object') {
+      return normalizeAdminLeaderboardSettings(nested);
+    }
+  }
+  const otcObj = raw.otc_controls;
+  if (otcObj && typeof otcObj === 'object') {
+    const nested = (otcObj as Record<string, unknown>)._leaderboardSettings;
+    if (nested && typeof nested === 'object') {
+      return normalizeAdminLeaderboardSettings(nested);
+    }
+  }
+  return undefined;
+}
+
 export async function loadPlatformSettingsFromSupabase(): Promise<{
   payouts?: AssetPayoutMap;
   otcControls?: OtcControlMap;
   otpSettings?: OtpSecuritySettings;
+  leaderboardSettings?: AdminLeaderboardSettings;
   settingsUpdatedAt?: number;
 } | null> {
   const client = getSupabaseClient();
@@ -2158,8 +2192,93 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
             withdrawOtpEnabled: rawOtp?.withdrawOtpEnabled === true,
           }
         : undefined,
+      leaderboardSettings: extractLeaderboardSettingsFromRow(raw),
       settingsUpdatedAt: toNum(raw.settings_updated_at, 0) || undefined,
     };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLeaderboardSettingsToSupabase(
+  leaderboardSettings: AdminLeaderboardSettings,
+  settingsUpdatedAt?: number,
+  options?: { force?: boolean }
+): Promise<number | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const clean = normalizeAdminLeaderboardSettings(leaderboardSettings);
+
+  try {
+    const { data: existingRow, error: readErr } = await client
+      .from('platform_settings')
+      .select('*')
+      .eq('id', 'default')
+      .maybeSingle();
+    if (readErr) return null;
+
+    const rowObj =
+      existingRow && typeof existingRow === 'object'
+        ? (existingRow as Record<string, unknown>)
+        : null;
+    const existingUpdatedAt = toNum(rowObj?.settings_updated_at, 0);
+    const requestedAt = Math.floor(settingsUpdatedAt ?? Date.now());
+    if (!options?.force && existingUpdatedAt > 0 && requestedAt > 0 && existingUpdatedAt > requestedAt) {
+      return existingUpdatedAt;
+    }
+    const nextUpdatedAt = options?.force
+      ? Math.max(requestedAt, existingUpdatedAt + 1)
+      : requestedAt;
+    const withTs: AdminLeaderboardSettings = { ...clean, updatedAt: nextUpdatedAt };
+    const nowIso = new Date().toISOString();
+
+    if (rowObj) {
+      const { error: directErr } = await client
+        .from('platform_settings')
+        .update({
+          leaderboard_settings: withTs,
+          settings_updated_at: nextUpdatedAt,
+          updated_at: nowIso,
+        })
+        .eq('id', 'default');
+      if (!directErr) return nextUpdatedAt;
+
+      const prevOtp =
+        rowObj.otp_settings && typeof rowObj.otp_settings === 'object'
+          ? (rowObj.otp_settings as Record<string, unknown>)
+          : {};
+      const { error: otpFallbackErr } = await client
+        .from('platform_settings')
+        .update({
+          otp_settings: { ...prevOtp, _leaderboardSettings: withTs },
+          settings_updated_at: nextUpdatedAt,
+          updated_at: nowIso,
+        })
+        .eq('id', 'default');
+      return otpFallbackErr ? null : nextUpdatedAt;
+    }
+
+    const { error: insertErr } = await client.from('platform_settings').upsert(
+      {
+        id: 'default',
+        leaderboard_settings: withTs,
+        settings_updated_at: nextUpdatedAt,
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    if (!insertErr) return nextUpdatedAt;
+
+    const { error: otpInsertErr } = await client.from('platform_settings').upsert(
+      {
+        id: 'default',
+        otp_settings: { _leaderboardSettings: withTs },
+        settings_updated_at: nextUpdatedAt,
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    return otpInsertErr ? null : nextUpdatedAt;
   } catch {
     return null;
   }
@@ -2169,7 +2288,7 @@ export async function savePlatformSettingsToSupabase(
   payouts: AssetPayoutMap,
   otcControls: OtcControlMap,
   settingsUpdatedAt?: number,
-  options?: { force?: boolean }
+  options?: { force?: boolean; leaderboardSettings?: AdminLeaderboardSettings }
 ): Promise<number | null> {
   const client = getSupabaseClient();
   if (!client) return null;
@@ -2214,6 +2333,11 @@ export async function savePlatformSettingsToSupabase(
         },
         { onConflict: 'id' }
       );
+    }
+    if (options?.leaderboardSettings) {
+      await saveLeaderboardSettingsToSupabase(options.leaderboardSettings, nextUpdatedAt, {
+        force: options?.force,
+      });
     }
     return nextUpdatedAt;
   } catch {
@@ -3648,6 +3772,7 @@ export function subscribePlatformSettingsFromSupabase(
   onData: (data: {
     payouts?: AssetPayoutMap;
     otcControls?: OtcControlMap;
+    leaderboardSettings?: AdminLeaderboardSettings;
     settingsUpdatedAt?: number;
   }) => void
 ): () => void {

@@ -23,8 +23,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": -0.00821000000000005
     },
     "GBPUSD_OTC": {
       "symbol": "GBPUSD_OTC",
@@ -32,8 +35,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797498557736,
+      "carryOffset": 0.00955000000000017
     },
     "USDJPY_OTC": {
       "symbol": "USDJPY_OTC",
@@ -41,8 +47,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": 0.0049999999999954525
     },
     "EURJPY_OTC": {
       "symbol": "EURJPY_OTC",
@@ -50,8 +59,10 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679
     },
     "CADJPY_OTC": {
       "symbol": "CADJPY_OTC",
@@ -59,8 +70,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": 0.0040000000000048885
     },
     "USDCAD_OTC": {
       "symbol": "USDCAD_OTC",
@@ -68,8 +82,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": -0.000040000000000040004
     },
     "EURCAD_OTC": {
       "symbol": "EURCAD_OTC",
@@ -77,8 +94,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": -0.00001999999999990898
     },
     "USDBRL_OTC": {
       "symbol": "USDBRL_OTC",
@@ -86,8 +106,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": -0.00020000000000042206
     },
     "USDMXN_OTC": {
       "symbol": "USDMXN_OTC",
@@ -95,8 +118,11 @@
       "controlMode": "NEUTRAL",
       "biasStrength": 2,
       "marketPattern": "AUTO_MIXED",
-      "smoothnessMode": "NORMAL",
-      "candleSizeMode": "REALISTIC"
+      "smoothnessMode": "SMOOTH",
+      "candleSizeMode": "REALISTIC",
+      "srtrMode": true,
+      "controlUpdatedAt": 1797446915679,
+      "carryOffset": -0.0002999999999993008
     }
   },
   "otcControlVersion": 2,
@@ -602,6 +628,34 @@
   "scannerFiles": {},
   "depositRequests": [
     {
+      "id": "dep-76b0437f-d111-4187-a4b9-5e20849bf9b0",
+      "userId": "usr-3c857deb-030f-4481-9d7f-13995972a24d",
+      "userName": "Shifatfx",
+      "userEmail": "shifatfx2@gmail.com",
+      "methodId": "trc20",
+      "network": "TRC20",
+      "walletAddress": "TEjYSzqbswZ27JajuznBXwvHoUhBK7P1en",
+      "amount": 1000,
+      "txHash": "469465517133479935",
+      "status": "APPROVED",
+      "createdAt": 1797433915493,
+      "reviewedAt": 1797434317078
+    },
+    {
+      "id": "dep-50b02948-1a29-4c0a-ae06-3c3964baf36d",
+      "userId": "guest",
+      "userName": "Guest Trader",
+      "userEmail": "guest@optiontrading.app",
+      "methodId": "trc20",
+      "network": "TRC20",
+      "walletAddress": "TEjYSzqbswZ27JajuznBXwvHoUhBK7P1en",
+      "amount": 1000,
+      "txHash": "469465517133479932",
+      "status": "APPROVED",
+      "createdAt": 1797433752089,
+      "reviewedAt": 1797433804483
+    },
+    {
       "id": "dep-2cc279f5-843b-48d3-a2ed-7ced21286458",
       "userId": "usr-8f9da9c9-a00f-4d57-b1f5-c1caea496fe4",
       "userName": "shifatfx86",
@@ -635,6 +689,11 @@
   "deletedNotificationIds": [],
   "bonusCodes": [],
   "deletedBonusCodeIds": [],
+  "otpSettings": {
+    "loginOtpEnabled": false,
+    "withdrawOtpEnabled": false
+  },
   "hasLocalPaymentEdits": false,
-  "hasLocalSettingsEdits": false
+  "hasLocalSettingsEdits": false,
+  "settingsUpdatedAt": 1797498557736
 }

@@ -387,4 +387,141 @@ test('reconcileCurrentUserLeaderboardEntries eliminates stale -1000 poll flicker
   assert.equal(reconciled[1].rank, 2);
 });
 
+import {
+  getSampleTop20LeaderboardEntries,
+  normalizeAdminLeaderboardSettings,
+  validateAdminLeaderboardSettingsInput,
+} from './leaderboard';
+
+test('validateAdminLeaderboardSettingsInput enforces max 20 traders, valid names/profits, and sorts descending', () => {
+  const sample20 = getSampleTop20LeaderboardEntries();
+  assert.equal(sample20.length, 20);
+
+  const tooMany = validateAdminLeaderboardSettingsInput({
+    enabled: true,
+    mergeWithAutomatic: true,
+    customEntries: [
+      ...sample20,
+      { id: 'extra-21', traderName: 'Extra 21', country: 'BD', netProfit: 100 },
+    ],
+  });
+  assert.equal(tooMany.ok, false);
+
+  const badName = validateAdminLeaderboardSettingsInput({
+    enabled: true,
+    customEntries: [{ id: 'row-1', traderName: 'A', country: 'BD', netProfit: 500 }],
+  });
+  assert.equal(badName.ok, false);
+
+  const valid = validateAdminLeaderboardSettingsInput({
+    enabled: true,
+    mergeWithAutomatic: true,
+    customEntries: [
+      { id: 'low', traderName: 'Lower Profit', country: 'India', netProfit: 1200.456 },
+      { id: 'high', traderName: 'Top King', country: 'Bangladesh', netProfit: 25400.5 },
+    ],
+  });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.settings.enabled, true);
+    assert.equal(valid.settings.mergeWithAutomatic, true);
+    assert.equal(valid.settings.customEntries[0].traderName, 'Top King');
+    assert.equal(valid.settings.customEntries[0].country, 'BD');
+    assert.equal(valid.settings.customEntries[1].country, 'IN');
+    assert.equal(valid.settings.customEntries[1].netProfit, 1200.46);
+  }
+
+  const normalized = normalizeAdminLeaderboardSettings({
+    enabled: true,
+    mergeWithAutomatic: false,
+    customEntries: sample20,
+  });
+  assert.equal(normalized.customEntries.length, 20);
+  assert.equal(normalized.mergeWithAutomatic, false);
+});
+
+test('buildLiveDailyLeaderboard & reconcileCurrentUserLeaderboardEntries merge Admin Top 20 with automatic live system', () => {
+  const now = Date.UTC(2026, 11, 16, 12, 0, 0);
+  const adminSettings = {
+    enabled: true,
+    mergeWithAutomatic: true,
+    customEntries: [
+      { id: 'c1', traderName: 'VIP Legend', country: 'AE', netProfit: 25000 },
+      { id: 'c2', traderName: 'Dhaka Whale', country: 'BD', netProfit: 18000 },
+    ],
+    updatedAt: now,
+  };
+
+  // With mergeWithAutomatic ON: custom entries + automatic live participants both rank together
+  const merged = buildLiveDailyLeaderboard(
+    [
+      {
+        id: 'u-live-1',
+        traderName: 'Real Live Earner',
+        country: 'PK',
+        liveClosedTrades: [makeClosedTrade({ id: 'live-1', settledAt: now - 3000, profitLoss: 20500 })],
+      },
+      {
+        id: 'me',
+        traderName: 'Current Trader',
+        country: 'BD',
+        liveClosedTrades: [makeClosedTrade({ id: 'me-1', settledAt: now - 2000, profitLoss: 450 })],
+        isCurrentUser: true,
+      },
+    ],
+    now,
+    [],
+    adminSettings
+  );
+
+  assert.equal(merged.entries.length, 4);
+  assert.equal(merged.entries[0].traderName, 'VIP Legend');
+  assert.equal(merged.entries[0].country, 'AE');
+  assert.equal(merged.entries[1].traderName, 'Real Live Earner');
+  assert.equal(merged.entries[2].traderName, 'Dhaka Whale');
+  assert.equal(merged.entries[3].traderName, 'Current Trader');
+  assert.equal(merged.entries[3].isCurrentUser, true);
+
+  // With mergeWithAutomatic OFF: custom entries + current user card only
+  const customOnly = buildLiveDailyLeaderboard(
+    [
+      {
+        id: 'u-live-1',
+        traderName: 'Real Live Earner',
+        country: 'PK',
+        liveClosedTrades: [makeClosedTrade({ id: 'live-1', settledAt: now - 3000, profitLoss: 20500 })],
+      },
+      {
+        id: 'me',
+        traderName: 'Current Trader',
+        country: 'BD',
+        liveClosedTrades: [makeClosedTrade({ id: 'me-1', settledAt: now - 2000, profitLoss: 450 })],
+        isCurrentUser: true,
+      },
+    ],
+    now,
+    [],
+    { ...adminSettings, mergeWithAutomatic: false }
+  );
+  assert.equal(customOnly.entries.length, 3);
+  assert.equal(customOnly.entries.find((e) => e.traderName === 'Real Live Earner'), undefined);
+  assert.ok(customOnly.entries.find((e) => e.isCurrentUser));
+
+  // Client reconciliation injects admin Top 20 consistently even if poll skipped custom rows
+  const reconciled = reconcileCurrentUserLeaderboardEntries({
+    entries: [{ rank: 1, traderName: 'Real Live Earner', country: 'PK', winRate: 100, tradesCount: 1, netProfit: 20500 }],
+    userId: 'me',
+    traderName: 'Current Trader',
+    country: 'BD',
+    liveClosedTrades: [makeClosedTrade({ id: 'me-2', settledAt: now - 1000, profitLoss: 920 })],
+    nowMs: now,
+    adminLeaderboardSettings: adminSettings,
+  });
+  assert.equal(reconciled[0].traderName, 'VIP Legend');
+  assert.equal(reconciled[1].traderName, 'Real Live Earner');
+  assert.equal(reconciled[2].traderName, 'Dhaka Whale');
+  assert.equal(reconciled[3].isCurrentUser, true);
+});
+
+
 

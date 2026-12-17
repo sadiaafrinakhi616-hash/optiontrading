@@ -42,6 +42,7 @@ import {
   Sliders,
   Tag,
   Trash2,
+  Trophy,
   Users,
   X,
   XCircle,
@@ -49,13 +50,17 @@ import {
 import {
   ASSETS,
   ASSET_MAP,
+  DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
   DEFAULT_ASSET_PAYOUTS,
   DEFAULT_OTC_CONTROLS,
+  MAX_ADMIN_LEADERBOARD_ENTRIES,
   OTC_SYMBOLS,
   formatAssetPrice,
   formatCurrency,
   inferPaymentMethodCategory,
   type AdminBroadcastNotification,
+  type AdminLeaderboardCustomEntry,
+  type AdminLeaderboardSettings,
   type AssetPayoutMap,
   type AssetSymbol,
   type BonusPromoCode,
@@ -72,6 +77,11 @@ import {
   type PaymentMethodCategory,
   type PaymentMethodConfig,
 } from '../shared/trading';
+import {
+  LEADERBOARD_COUNTRY_OPTIONS,
+  getSampleTop20LeaderboardEntries,
+  normalizeAdminLeaderboardSettings,
+} from '../shared/leaderboard';
 import {
   DOCUMENT_TYPE_LABELS,
   filterAdminTraders,
@@ -137,6 +147,7 @@ import {
   saveAdminSecurityToSupabase,
   saveBonusCodeToSupabase,
   saveKycRegistryToSupabase,
+  saveLeaderboardSettingsToSupabase,
   saveNotificationToSupabase,
   savePaymentMethodToSupabase,
   savePlatformSettingsToSupabase,
@@ -162,6 +173,7 @@ import {
 } from '../utils/adminSharedStore';
 import { Logo } from './Logo';
 import { CurrencyPairBadge } from './CurrencyPairBadge';
+import { CountryFlagCircle } from './LeaderboardView';
 import { hasExternalApiBase, parseApiResponse, resolveApiUrl } from '../utils/apiClient';
 
 export { ADMIN_PERSISTED_SNAPSHOT_KEY };
@@ -172,6 +184,10 @@ interface AdminDashboardProps {
   onBackToTrade: () => void;
   onPayoutsUpdated: (payouts: AssetPayoutMap, settingsUpdatedAt?: number) => void;
   onOtcControlsUpdated?: (controls: OtcControlMap, settingsUpdatedAt?: number) => void;
+  onLeaderboardSettingsUpdated?: (
+    settings: AdminLeaderboardSettings,
+    settingsUpdatedAt?: number
+  ) => void;
   onPaymentMethodsUpdated: (methods: PaymentMethodConfig[]) => void;
   onNotificationsUpdated?: (notifications: AdminBroadcastNotification[]) => void;
   onOtpSettingsUpdated?: (settings: OtpSecuritySettings) => void;
@@ -280,6 +296,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onBackToTrade,
   onPayoutsUpdated,
   onOtcControlsUpdated,
+  onLeaderboardSettingsUpdated,
   onPaymentMethodsUpdated,
   onNotificationsUpdated,
   onOtpSettingsUpdated,
@@ -311,6 +328,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEmailOutbox,
     otpSettings,
     setOtpSettings,
+    leaderboardSettings,
+    setLeaderboardSettings,
     affiliateData,
     setAffiliateData,
     affiliateSettings,
@@ -437,6 +456,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [bulkPayout, setBulkPayout] = useState('88');
   const [savingPayouts, setSavingPayouts] = useState(false);
 
+  // Admin Top 20 Leaderboard Editor draft state
+  const [lbDraft, setLbDraft] = useState<AdminLeaderboardSettings>(() =>
+    normalizeAdminLeaderboardSettings(leaderboardSettings)
+  );
+  const [lbDirty, setLbDirty] = useState(false);
+  const lbDirtyRef = useRef(false);
+  lbDirtyRef.current = lbDirty;
+  const [savingLeaderboard, setSavingLeaderboard] = useState(false);
+
   // OTC market busy state
   const [otcBusySymbol, setOtcBusySymbol] = useState<OtcSymbol | null>(null);
 
@@ -517,6 +545,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onPayoutsUpdatedRef.current = onPayoutsUpdated;
   const onOtcControlsUpdatedRef = useRef(onOtcControlsUpdated);
   onOtcControlsUpdatedRef.current = onOtcControlsUpdated;
+  const onLeaderboardSettingsUpdatedRef = useRef(onLeaderboardSettingsUpdated);
+  onLeaderboardSettingsUpdatedRef.current = onLeaderboardSettingsUpdated;
   const onPaymentMethodsUpdatedRef = useRef(onPaymentMethodsUpdated);
   onPaymentMethodsUpdatedRef.current = onPaymentMethodsUpdated;
   const onNotificationsUpdatedRef = useRef(onNotificationsUpdated);
@@ -622,6 +652,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEmailStatus(null);
     setEmailOutbox([]);
     setOtpSettings({ ...DEFAULT_OTP_SECURITY_SETTINGS });
+    setLeaderboardSettings({ ...DEFAULT_ADMIN_LEADERBOARD_SETTINGS, customEntries: [] });
+    setLbDraft({ ...DEFAULT_ADMIN_LEADERBOARD_SETTINGS, customEntries: [] });
+    setLbDirty(false);
     setAffiliateData(null);
     setStats(null);
   }, [
@@ -631,6 +664,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDeposits,
     setEmailOutbox,
     setEmailStatus,
+    setLeaderboardSettings,
     setNotifications,
     setOtpSettings,
     setStats,
@@ -638,12 +672,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setWithdrawals,
   ]);
 
-  // Keep draft inputs aligned with shared root state updates pushed by root Firestore listeners.
+  // Keep draft inputs aligned with shared root state updates pushed by root listeners.
   useEffect(() => {
     if (!savingPayouts) {
       syncPayoutInputs(payouts);
     }
   }, [payouts, savingPayouts, syncPayoutInputs]);
+
+  useEffect(() => {
+    if (!savingLeaderboard && !lbDirty) {
+      setLbDraft(normalizeAdminLeaderboardSettings(leaderboardSettings));
+    }
+  }, [leaderboardSettings, savingLeaderboard, lbDirty]);
 
   useEffect(() => {
     syncMethodDraftsOnly(paymentMethods);
@@ -883,6 +923,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           emailStatus?: EmailTransportStatus;
           emailOutbox?: EmailOutboxEntry[];
           otpSettings?: OtpSecuritySettings;
+          leaderboardSettings?: AdminLeaderboardSettings;
         }>(res, 'Failed to load admin overview.');
         if (data.volumeStats) {
           const nextStats = data.volumeStats;
@@ -942,6 +983,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             setOtcControls(data.otcControls);
             onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
           }
+          if (data.leaderboardSettings) {
+            const normalizedLb = normalizeAdminLeaderboardSettings(data.leaderboardSettings);
+            setLeaderboardSettings(normalizedLb);
+            if (!lbDirtyRef.current) {
+              setLbDraft(normalizedLb);
+            }
+            onLeaderboardSettingsUpdatedRef.current?.(normalizedLb, data.settingsUpdatedAt);
+          }
         }
         if (data.otcExposures) {
           setOtcExposures(data.otcExposures);
@@ -956,7 +1005,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setLoadingData(false);
       }
     },
-    [applyAffiliateOverview, clearAllOnUnauthorized, lockSessionPreservingData, syncMethodDrafts, syncPayoutInputs]
+    [
+      applyAffiliateOverview,
+      clearAllOnUnauthorized,
+      lockSessionPreservingData,
+      setLeaderboardSettings,
+      syncMethodDrafts,
+      syncPayoutInputs,
+    ]
   );
 
   const handleRefreshEmailOutbox = useCallback(async () => {
@@ -1064,6 +1120,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       paymentMethods: PaymentMethodConfig[];
       payouts: AssetPayoutMap;
       otcControls: OtcControlMap;
+      leaderboardSettings?: AdminLeaderboardSettings;
       settingsUpdatedAt?: number;
       traders: AdminUserBackupInput[];
       walletRequests: AdminWalletRequestBackupInput[];
@@ -1135,6 +1192,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             paymentMethods: cloudMethods,
             payouts: cloudSettings?.payouts,
             otcControls: cloudSettings?.otcControls,
+            leaderboardSettings: cloudSettings?.leaderboardSettings,
             settingsUpdatedAt: cloudSettings?.settingsUpdatedAt,
             traders: cloudTraders,
             userAccounts: cloudUserAccounts,
@@ -1152,6 +1210,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           paymentMethods?: PaymentMethodConfig[];
           payouts?: AssetPayoutMap;
           otcControls?: OtcControlMap;
+          leaderboardSettings?: AdminLeaderboardSettings;
           settingsUpdatedAt?: number;
           traders?: AdminTraderSummary[];
           deposits?: CryptoDepositRequest[];
@@ -1168,7 +1227,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           savePlatformSettingsToSupabase(
             exported.payouts,
             exported.otcControls,
-            exported.settingsUpdatedAt
+            exported.settingsUpdatedAt,
+            { leaderboardSettings: exported.leaderboardSettings }
           ),
           ...(exported.adminPasscodeHash
             ? [saveAdminSecurityToSupabase(exported.adminPasscodeHash)]
@@ -1225,6 +1285,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           if (importData.otcControls) {
             setOtcControls(importData.otcControls);
             onOtcControlsUpdatedRef.current?.(importData.otcControls, importData.settingsUpdatedAt);
+          }
+          if (importData.leaderboardSettings) {
+            const normalizedLb = normalizeAdminLeaderboardSettings(importData.leaderboardSettings);
+            setLeaderboardSettings(normalizedLb);
+            if (!lbDirtyRef.current) {
+              setLbDraft(normalizedLb);
+            }
+            onLeaderboardSettingsUpdatedRef.current?.(normalizedLb, importData.settingsUpdatedAt);
           }
         }
         if (importData.traders) {
@@ -1296,6 +1364,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setBonusCodes,
       setCloudLastSyncedAt,
       setDeposits,
+      setLeaderboardSettings,
       setNotifications,
       setOtcControls,
       setStats,
@@ -3109,6 +3178,179 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleAddLeaderboardRow = () => {
+    setActionMsg(null);
+    setActionErr(null);
+    setLbDraft((prev) => {
+      if (prev.customEntries.length >= MAX_ADMIN_LEADERBOARD_ENTRIES) {
+        return prev;
+      }
+      const nextIndex = prev.customEntries.length + 1;
+      const newRow: AdminLeaderboardCustomEntry = {
+        id: `lb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        traderName: `Top Trader #${nextIndex}`,
+        country: 'BD',
+        netProfit: Math.max(500, 21000 - nextIndex * 900),
+      };
+      return {
+        ...prev,
+        customEntries: [...prev.customEntries, newRow],
+      };
+    });
+    setLbDirty(true);
+  };
+
+  const handleFillSampleTop20 = () => {
+    setActionMsg(null);
+    setActionErr(null);
+    setLbDraft((prev) => ({
+      ...prev,
+      enabled: true,
+      customEntries: getSampleTop20LeaderboardEntries(),
+    }));
+    setLbDirty(true);
+  };
+
+  const handleSortLeaderboardDraft = () => {
+    setLbDraft((prev) => ({
+      ...prev,
+      customEntries: [...prev.customEntries].sort((a, b) => b.netProfit - a.netProfit),
+    }));
+    setLbDirty(true);
+  };
+
+  const handleClearLeaderboardDraft = () => {
+    setLbDraft((prev) => ({
+      ...prev,
+      customEntries: [],
+    }));
+    setLbDirty(true);
+  };
+
+  const handleUpdateLeaderboardRow = (
+    rowId: string,
+    patch: Partial<Pick<AdminLeaderboardCustomEntry, 'traderName' | 'country' | 'netProfit'>>
+  ) => {
+    setLbDraft((prev) => ({
+      ...prev,
+      customEntries: prev.customEntries.map((row) =>
+        row.id === rowId ? { ...row, ...patch } : row
+      ),
+    }));
+    setLbDirty(true);
+  };
+
+  const handleRemoveLeaderboardRow = (rowId: string) => {
+    setLbDraft((prev) => ({
+      ...prev,
+      customEntries: prev.customEntries.filter((row) => row.id !== rowId),
+    }));
+    setLbDirty(true);
+  };
+
+  const handleSaveLeaderboard = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!adminToken || savingLeaderboard) return;
+    setActionMsg(null);
+    setActionErr(null);
+
+    if (lbDraft.customEntries.length > MAX_ADMIN_LEADERBOARD_ENTRIES) {
+      setActionErr(`Maximum ${MAX_ADMIN_LEADERBOARD_ENTRIES} custom leaderboard traders allowed.`);
+      return;
+    }
+    for (let i = 0; i < lbDraft.customEntries.length; i += 1) {
+      const row = lbDraft.customEntries[i];
+      const trimmedName = row.traderName.trim();
+      if (trimmedName.length < 2 || trimmedName.length > 40) {
+        setActionErr(`Row #${i + 1}: Trader name must be between 2 and 40 characters.`);
+        return;
+      }
+      if (!Number.isFinite(row.netProfit) || row.netProfit < 0 || row.netProfit > 9_999_999.99) {
+        setActionErr(`Row #${i + 1}: Profit balance must be between $0 and $9,999,999.99.`);
+        return;
+      }
+    }
+
+    setSavingLeaderboard(true);
+    otcMutationSeqRef.current += 1;
+    try {
+      const res = await adminFetch('/api/admin/leaderboard', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          enabled: lbDraft.enabled,
+          mergeWithAutomatic: lbDraft.mergeWithAutomatic,
+          customEntries: lbDraft.customEntries.map((row) => ({
+            id: row.id,
+            traderName: row.traderName.trim(),
+            country: row.country,
+            netProfit: Number(row.netProfit) || 0,
+            ...(row.tradesCount ? { tradesCount: row.tradesCount } : {}),
+            ...(row.winRate !== undefined ? { winRate: row.winRate } : {}),
+          })),
+        }),
+      });
+      if (res.status === 401) {
+        markAdminTabUnlocked(false);
+        lockSessionPreservingData();
+        setLockNotice('Admin session locked or expired. Enter your passcode again.');
+        return;
+      }
+      const data = await readAdminJson<{
+        error?: string;
+        leaderboardSettings?: AdminLeaderboardSettings;
+        settingsUpdatedAt?: number;
+      }>(res, 'Failed to save leaderboard settings.');
+      if (!data.leaderboardSettings) {
+        throw new Error(data.error ?? 'Failed to save leaderboard settings.');
+      }
+
+      const savedSettings = normalizeAdminLeaderboardSettings(data.leaderboardSettings);
+      let effectiveTs =
+        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+          ? data.settingsUpdatedAt
+          : Date.now();
+      if (effectiveTs > latestSettingsUpdatedAtRef.current) {
+        latestSettingsUpdatedAtRef.current = effectiveTs;
+      }
+
+      if (getSupabaseConfig().configured || isCloudAdmin) {
+        const persistedTs = await saveLeaderboardSettingsToSupabase(
+          savedSettings,
+          effectiveTs,
+          { force: true }
+        );
+        if (persistedTs && persistedTs > effectiveTs) {
+          effectiveTs = persistedTs;
+        }
+        if (effectiveTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = effectiveTs;
+        }
+        await markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
+        setCloudLastSyncedAt(Date.now());
+      }
+
+      setLeaderboardSettings(savedSettings);
+      setLbDraft(savedSettings);
+      setLbDirty(false);
+      onLeaderboardSettingsUpdatedRef.current?.(savedSettings, effectiveTs);
+      await onWalletUpdated();
+      setActionMsg(
+        `Leaderboard saved (${savedSettings.customEntries.length}/20 custom traders, Custom Top 20 ${
+          savedSettings.enabled ? 'ON' : 'OFF'
+        }, Automatic Live System ${savedSettings.mergeWithAutomatic ? 'ON' : 'OFF'}).`
+      );
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : 'Unable to save leaderboard settings.');
+    } finally {
+      setSavingLeaderboard(false);
+    }
+  };
+
   if (!adminToken) {
     return (
       <div className="min-h-screen bg-[#0b0e11] text-[#f1f5f9] flex flex-col">
@@ -3815,6 +4057,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 <Sliders className="w-3.5 h-3.5" />
                 <span>All Market Percentages</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'leaderboard'}
+                data-testid="admin-tab-leaderboard"
+                onClick={() => setActiveTab('leaderboard')}
+                className={`px-3 sm:px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 cursor-pointer ${
+                  activeTab === 'leaderboard'
+                    ? 'bg-white/[0.12] text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                <span>Leaderboard ({lbDraft.customEntries.length}/20)</span>
               </button>
 
               <button
@@ -5520,6 +5778,324 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </form>
           )}
+
+          {/* Top 20 Leaderboard Editor */}
+          {activeTab === 'leaderboard' && (() => {
+            const rankOrderById = new Map<string, number>();
+            [...lbDraft.customEntries]
+              .sort((a, b) => b.netProfit - a.netProfit)
+              .forEach((item, idx) => {
+                rankOrderById.set(item.id, idx + 1);
+              });
+
+            return (
+              <form
+                onSubmit={(e) => void handleSaveLeaderboard(e)}
+                data-testid="admin-leaderboard-section"
+                className="bg-[#151a21] border border-white/[0.08] rounded-2xl p-5 sm:p-6 flex flex-col gap-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2.5">
+                      <Trophy className="w-5 h-5 text-amber-400" />
+                      <h2
+                        className="text-lg font-bold text-white"
+                        style={{ fontFamily: 'var(--font-display)' }}
+                      >
+                        Top 20 Leaderboard Editor
+                      </h2>
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 tabular-nums">
+                        {lbDraft.customEntries.length} / {MAX_ADMIN_LEADERBOARD_ENTRIES} Traders
+                      </span>
+                      {lbDirty && (
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                          Unsaved changes
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Set up to 20 custom Top Leaderboard traders (Name, Country Flag/Logo, and 24h Profit Balance) while keeping the existing Automatic 24h Live System active.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="add-lb-trader-btn"
+                      disabled={lbDraft.customEntries.length >= MAX_ADMIN_LEADERBOARD_ENTRIES}
+                      onClick={handleAddLeaderboardRow}
+                      className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-45 text-xs font-semibold text-white cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Trader</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="fill-lb-top20-btn"
+                      onClick={handleFillSampleTop20}
+                      className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-semibold text-amber-300 cursor-pointer"
+                    >
+                      <Award className="w-3.5 h-3.5" />
+                      <span>Auto-Fill 20 Traders</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="sort-lb-btn"
+                      disabled={lbDraft.customEntries.length < 2}
+                      onClick={handleSortLeaderboardDraft}
+                      className="inline-flex items-center gap-1.5 px-3 h-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 text-xs font-semibold text-slate-200 cursor-pointer"
+                    >
+                      <span>Sort by Profit</span>
+                    </button>
+
+                    {lbDraft.customEntries.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="clear-lb-btn"
+                        onClick={handleClearLeaderboardDraft}
+                        className="inline-flex items-center gap-1.5 px-3 h-9 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-xs font-semibold text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={savingLeaderboard}
+                      data-testid="save-lb-btn"
+                      className="inline-flex items-center gap-1.5 px-4 h-9 rounded-xl bg-[#00c853] hover:bg-[#00db5b] disabled:opacity-50 text-[#04140a] font-bold text-xs cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>{savingLeaderboard ? 'Saving...' : 'Save Leaderboard'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Dual Mode Toggles */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-4 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-bold text-white flex items-center gap-2">
+                        <span>Custom Top 20 Entries</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                            lbDraft.enabled
+                              ? 'bg-[#00c853]/15 text-[#00c853]'
+                              : 'bg-slate-700/60 text-slate-300'
+                          }`}
+                        >
+                          {lbDraft.enabled ? 'ON' : 'OFF'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Turn ON to display your custom Top 20 traders (name, country logo, and profit) on the terminal Leaderboard.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="toggle-lb-enabled-btn"
+                      aria-pressed={lbDraft.enabled}
+                      onClick={() => {
+                        setLbDraft((prev) => ({ ...prev, enabled: !prev.enabled }));
+                        setLbDirty(true);
+                      }}
+                      className={`px-4 h-9 rounded-xl text-xs font-bold shrink-0 cursor-pointer transition-colors ${
+                        lbDraft.enabled
+                          ? 'bg-[#00c853] text-[#04140a]'
+                          : 'bg-white/[0.08] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {lbDraft.enabled ? 'Active' : 'Enable'}
+                    </button>
+                  </div>
+
+                  <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-4 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-bold text-white flex items-center gap-2">
+                        <span>Automatic Live Leaderboard System</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                            lbDraft.mergeWithAutomatic
+                              ? 'bg-sky-500/20 text-sky-300'
+                              : 'bg-slate-700/60 text-slate-300'
+                          }`}
+                        >
+                          {lbDraft.mergeWithAutomatic ? 'ACTIVE' : 'CUSTOM ONLY'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Keep ON so real user live trades & 24h UTC automatic rankings stay active alongside your custom Top 20 list.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="toggle-lb-automerge-btn"
+                      aria-pressed={lbDraft.mergeWithAutomatic}
+                      onClick={() => {
+                        setLbDraft((prev) => ({
+                          ...prev,
+                          mergeWithAutomatic: !prev.mergeWithAutomatic,
+                        }));
+                        setLbDirty(true);
+                      }}
+                      className={`px-4 h-9 rounded-xl text-xs font-bold shrink-0 cursor-pointer transition-colors ${
+                        lbDraft.mergeWithAutomatic
+                          ? 'bg-sky-500 text-[#041421]'
+                          : 'bg-white/[0.08] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {lbDraft.mergeWithAutomatic ? 'Keep ON' : 'Custom Only'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Trader Rows */}
+                {lbDraft.customEntries.length === 0 ? (
+                  <div className="bg-[#0b0e11] border border-dashed border-white/[0.12] rounded-xl p-8 text-center flex flex-col items-center gap-3">
+                    <Trophy className="w-8 h-8 text-slate-500" />
+                    <div className="text-sm font-semibold text-white">
+                      No custom Top 20 traders configured yet
+                    </div>
+                    <p className="text-xs text-slate-400 max-w-md">
+                      Right now the leaderboard runs purely on the automatic 24h live system. Click &quot;Auto-Fill 20 Traders&quot; or &quot;Add Trader&quot; to customize names, country flags, and profits.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2.5">
+                    <div className="hidden lg:grid grid-cols-[56px_220px_1fr_190px_44px] gap-3 px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      <span>Rank</span>
+                      <span>Country Logo</span>
+                      <span>Trader User Name</span>
+                      <span>Profit Balance (USD)</span>
+                      <span className="text-right">Del</span>
+                    </div>
+
+                    {lbDraft.customEntries.map((row, idx) => {
+                      const rankPos = rankOrderById.get(row.id) ?? idx + 1;
+                      const rankBadgeClass =
+                        rankPos === 1
+                          ? 'bg-amber-400/20 text-amber-300 border-amber-400/40'
+                          : rankPos === 2
+                            ? 'bg-slate-300/20 text-slate-200 border-slate-300/40'
+                            : rankPos === 3
+                              ? 'bg-orange-400/20 text-orange-300 border-orange-400/40'
+                              : 'bg-white/[0.06] text-slate-300 border-white/[0.1]';
+
+                      return (
+                        <div
+                          key={row.id}
+                          data-testid={`lb-row-${idx}`}
+                          className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 grid grid-cols-1 lg:grid-cols-[56px_220px_1fr_190px_44px] gap-3 items-center"
+                        >
+                          <div className="flex items-center justify-between lg:justify-start">
+                            <span
+                              className={`inline-flex items-center justify-center w-10 h-8 rounded-lg border text-xs font-bold tabular-nums ${rankBadgeClass}`}
+                            >
+                              #{rankPos}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Remove trader ${idx + 1}`}
+                              onClick={() => handleRemoveLeaderboardRow(row.id)}
+                              className="lg:hidden w-8 h-8 rounded-lg bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Country Flag Preview + Selector */}
+                          <div className="flex items-center gap-2.5 bg-[#151a21] border border-white/[0.08] rounded-lg px-2.5 h-10">
+                            <CountryFlagCircle code={row.country} className="w-6 h-6" />
+                            <select
+                              aria-label={`Row ${idx + 1} country`}
+                              data-testid={`lb-row-country-${idx}`}
+                              value={row.country}
+                              onChange={(e) =>
+                                handleUpdateLeaderboardRow(row.id, { country: e.target.value })
+                              }
+                              className="w-full bg-transparent text-xs font-medium text-white focus:outline-none cursor-pointer"
+                            >
+                              {LEADERBOARD_COUNTRY_OPTIONS.map((opt) => (
+                                <option
+                                  key={opt.code}
+                                  value={opt.code}
+                                  className="bg-[#151a21] text-white"
+                                >
+                                  {opt.name} ({opt.code})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {/* Trader User Name */}
+                          <input
+                            type="text"
+                            maxLength={40}
+                            aria-label={`Row ${idx + 1} trader name`}
+                            data-testid={`lb-row-name-${idx}`}
+                            value={row.traderName}
+                            placeholder="Trader Name or #UserID"
+                            onChange={(e) =>
+                              handleUpdateLeaderboardRow(row.id, { traderName: e.target.value })
+                            }
+                            className="w-full bg-[#151a21] border border-white/[0.08] focus:border-[#00c853]/60 rounded-lg px-3 h-10 text-sm font-semibold text-white placeholder:text-slate-500 focus:outline-none"
+                          />
+
+                          {/* Profit Balance */}
+                          <div className="flex items-center bg-[#151a21] border border-white/[0.08] focus-within:border-[#00c853]/60 rounded-lg px-3 h-10">
+                            <span className="text-xs font-bold text-[#00c853] mr-1">$</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={9999999.99}
+                              step="0.01"
+                              aria-label={`Row ${idx + 1} profit balance`}
+                              data-testid={`lb-row-profit-${idx}`}
+                              value={Number.isFinite(row.netProfit) ? String(row.netProfit) : '0'}
+                              onChange={(e) => {
+                                const parsed = e.target.value === '' ? 0 : Number(e.target.value);
+                                handleUpdateLeaderboardRow(row.id, {
+                                  netProfit: Number.isFinite(parsed) ? parsed : 0,
+                                });
+                              }}
+                              className="w-full bg-transparent text-sm font-mono tabular-nums font-bold text-[#00c853] focus:outline-none text-right"
+                            />
+                          </div>
+
+                          {/* Delete Row */}
+                          <button
+                            type="button"
+                            aria-label={`Remove trader ${idx + 1}`}
+                            data-testid={`lb-row-delete-${idx}`}
+                            onClick={() => handleRemoveLeaderboardRow(row.id)}
+                            className="hidden lg:flex w-10 h-10 rounded-lg bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 border border-rose-500/20 items-center justify-center cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.07]">
+                  <span className="text-xs text-slate-400">
+                    Entries automatically rank highest-to-lowest by Profit Balance when saved.
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={savingLeaderboard}
+                    className="px-5 h-11 rounded-xl bg-[#00c853] hover:bg-[#00db5b] disabled:opacity-50 text-[#04140a] font-bold text-sm cursor-pointer"
+                  >
+                    {savingLeaderboard ? 'Saving Leaderboard...' : 'Save Leaderboard Changes'}
+                  </button>
+                </div>
+              </form>
+            );
+          })()}
 
           {/* Registered Traders Directory */}
           {activeTab === 'traders' && (

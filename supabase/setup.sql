@@ -100,18 +100,20 @@ CREATE TABLE IF NOT EXISTS public.leaderboard_daily (
 
 CREATE INDEX IF NOT EXISTS idx_leaderboard_daily_day ON public.leaderboard_daily (day_key, net_profit_usd DESC);
 
--- 5. Platform Settings (Payouts, OTC Controls, OTP Settings)
+-- 5. Platform Settings (Payouts, OTC Controls, OTP Settings, Leaderboard Settings)
 CREATE TABLE IF NOT EXISTS public.platform_settings (
   id text PRIMARY KEY,
   payouts jsonb NOT NULL DEFAULT '{}'::jsonb,
   otc_controls jsonb NOT NULL DEFAULT '{}'::jsonb,
   otp_settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+  leaderboard_settings jsonb NOT NULL DEFAULT '{}'::jsonb,
   admin_passcode_hash text,
   settings_updated_at bigint NOT NULL DEFAULT 0,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS otp_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS leaderboard_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS admin_passcode_hash text;
 ALTER TABLE public.platform_settings ADD COLUMN IF NOT EXISTS settings_updated_at bigint NOT NULL DEFAULT 0;
 

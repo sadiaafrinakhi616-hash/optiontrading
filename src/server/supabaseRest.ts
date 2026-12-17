@@ -19,6 +19,7 @@ import {
   OTC_SYMBOLS,
   type AccountMode,
   type ActiveTrade,
+  type AdminLeaderboardSettings,
   type AssetPayoutMap,
   type ClosedTrade,
   type CryptoDepositRequest,
@@ -26,7 +27,10 @@ import {
   type OtcControlMap,
   type WalletTransaction,
 } from '../shared/trading.ts';
-import type { CloudDailyLeaderboardRow } from '../shared/leaderboard.ts';
+import {
+  normalizeAdminLeaderboardSettings,
+  type CloudDailyLeaderboardRow,
+} from '../shared/leaderboard.ts';
 
 const REST_TIMEOUT_MS = 4500;
 export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
@@ -409,14 +413,44 @@ export async function saveAdminSecurityToSupabaseRest(
   }
 }
 
+export function extractLeaderboardSettingsFromRestRow(
+  raw: Record<string, unknown> | null | undefined
+): AdminLeaderboardSettings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const colVal = raw.leaderboard_settings;
+  if (
+    colVal &&
+    typeof colVal === 'object' &&
+    ('enabled' in colVal || 'customEntries' in colVal || 'mergeWithAutomatic' in colVal)
+  ) {
+    return normalizeAdminLeaderboardSettings(colVal);
+  }
+  const otpObj = raw.otp_settings;
+  if (otpObj && typeof otpObj === 'object') {
+    const nested = (otpObj as Record<string, unknown>)._leaderboardSettings;
+    if (nested && typeof nested === 'object') {
+      return normalizeAdminLeaderboardSettings(nested);
+    }
+  }
+  const otcObj = raw.otc_controls;
+  if (otcObj && typeof otcObj === 'object') {
+    const nested = (otcObj as Record<string, unknown>)._leaderboardSettings;
+    if (nested && typeof nested === 'object') {
+      return normalizeAdminLeaderboardSettings(nested);
+    }
+  }
+  return undefined;
+}
+
 export async function fetchPlatformSettingsFromSupabaseRest(): Promise<{
   payouts?: AssetPayoutMap;
   otcControls?: OtcControlMap;
+  leaderboardSettings?: AdminLeaderboardSettings;
   settingsUpdatedAt?: number;
 } | null> {
   try {
     const res = await supabaseRestFetch(
-      'platform_settings?id=eq.default&select=payouts,otc_controls,settings_updated_at'
+      'platform_settings?id=eq.default&select=*'
     );
     if (!res || !res.ok) return null;
     const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
@@ -449,8 +483,90 @@ export async function fetchPlatformSettingsFromSupabaseRest(): Promise<{
           ? { ...DEFAULT_ASSET_PAYOUTS, ...(raw.payouts as AssetPayoutMap) }
           : undefined,
       otcControls: normalizedOtcControls,
+      leaderboardSettings: extractLeaderboardSettingsFromRestRow(raw),
       settingsUpdatedAt: toNum(raw.settings_updated_at, 0) || undefined,
     };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLeaderboardSettingsToSupabaseRest(
+  leaderboardSettings: AdminLeaderboardSettings,
+  settingsUpdatedAt?: number,
+  options?: { force?: boolean }
+): Promise<number | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  const clean = normalizeAdminLeaderboardSettings(leaderboardSettings);
+  try {
+    const checkRes = await supabaseRestFetch('platform_settings?id=eq.default&select=*');
+    const existingRows =
+      checkRes && checkRes.ok
+        ? ((await checkRes.json().catch(() => null)) as Array<Record<string, unknown>> | null)
+        : null;
+    const existingRow = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
+    const existingUpdatedAt = existingRow ? toNum(existingRow.settings_updated_at, 0) : 0;
+    const requestedAt = Math.floor(settingsUpdatedAt ?? Date.now());
+    if (!options?.force && existingUpdatedAt > 0 && requestedAt > 0 && existingUpdatedAt > requestedAt) {
+      return existingUpdatedAt;
+    }
+    const nextUpdatedAt = options?.force
+      ? Math.max(requestedAt, existingUpdatedAt + 1)
+      : requestedAt;
+    const withTs: AdminLeaderboardSettings = { ...clean, updatedAt: nextUpdatedAt };
+    const nowIso = new Date().toISOString();
+
+    if (existingRow) {
+      const directPatch = await supabaseRestFetch('platform_settings?id=eq.default', {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          leaderboard_settings: withTs,
+          settings_updated_at: nextUpdatedAt,
+          updated_at: nowIso,
+        }),
+      });
+      if (directPatch && directPatch.ok) return nextUpdatedAt;
+
+      const prevOtp =
+        existingRow.otp_settings && typeof existingRow.otp_settings === 'object'
+          ? (existingRow.otp_settings as Record<string, unknown>)
+          : {};
+      const otpPatch = await supabaseRestFetch('platform_settings?id=eq.default', {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          otp_settings: { ...prevOtp, _leaderboardSettings: withTs },
+          settings_updated_at: nextUpdatedAt,
+          updated_at: nowIso,
+        }),
+      });
+      return otpPatch && otpPatch.ok ? nextUpdatedAt : null;
+    }
+
+    const directUpsert = await supabaseRestFetch('platform_settings?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        id: 'default',
+        leaderboard_settings: withTs,
+        settings_updated_at: nextUpdatedAt,
+        updated_at: nowIso,
+      }),
+    });
+    if (directUpsert && directUpsert.ok) return nextUpdatedAt;
+
+    const otpUpsert = await supabaseRestFetch('platform_settings?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        id: 'default',
+        otp_settings: { _leaderboardSettings: withTs },
+        settings_updated_at: nextUpdatedAt,
+        updated_at: nowIso,
+      }),
+    });
+    return otpUpsert && otpUpsert.ok ? nextUpdatedAt : null;
   } catch {
     return null;
   }
@@ -460,7 +576,7 @@ export async function savePlatformSettingsToSupabaseRest(
   payouts: AssetPayoutMap,
   otcControls: OtcControlMap,
   settingsUpdatedAt?: number,
-  options?: { force?: boolean }
+  options?: { force?: boolean; leaderboardSettings?: AdminLeaderboardSettings }
 ): Promise<number | null> {
   if (!isServerSupabaseConfigured()) return null;
   try {
@@ -481,6 +597,7 @@ export async function savePlatformSettingsToSupabaseRest(
       ? Math.max(requestedAt, existingUpdatedAt + 1)
       : requestedAt;
     const nowIso = new Date().toISOString();
+    let savedOk = false;
     if (existingRow) {
       const patchRes = await supabaseRestFetch('platform_settings?id=eq.default', {
         method: 'PATCH',
@@ -492,20 +609,27 @@ export async function savePlatformSettingsToSupabaseRest(
           updated_at: nowIso,
         }),
       });
-      return patchRes && patchRes.ok ? nextUpdatedAt : null;
+      savedOk = Boolean(patchRes && patchRes.ok);
+    } else {
+      const upsertRes = await supabaseRestFetch('platform_settings?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          id: 'default',
+          payouts,
+          otc_controls: otcControls,
+          settings_updated_at: nextUpdatedAt,
+          updated_at: nowIso,
+        }),
+      });
+      savedOk = Boolean(upsertRes && upsertRes.ok);
     }
-    const upsertRes = await supabaseRestFetch('platform_settings?on_conflict=id', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify({
-        id: 'default',
-        payouts,
-        otc_controls: otcControls,
-        settings_updated_at: nextUpdatedAt,
-        updated_at: nowIso,
-      }),
-    });
-    return upsertRes && upsertRes.ok ? nextUpdatedAt : null;
+    if (savedOk && options?.leaderboardSettings) {
+      await saveLeaderboardSettingsToSupabaseRest(options.leaderboardSettings, nextUpdatedAt, {
+        force: options?.force,
+      });
+    }
+    return savedOk ? nextUpdatedAt : null;
   } catch {
     return null;
   }

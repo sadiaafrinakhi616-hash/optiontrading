@@ -3,6 +3,7 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import type { SupabaseConnectionCheckResult } from '../lib/supabase';
 import type {
   AdminBroadcastNotification,
+  AdminLeaderboardSettings,
   AssetPayoutMap,
   BonusPromoCode,
   CryptoDepositRequest,
@@ -74,6 +75,7 @@ export type AdminTab =
   | 'otc'
   | 'methods'
   | 'payouts'
+  | 'leaderboard'
   | 'bonuses'
   | 'notifications'
   | 'emails';
@@ -90,6 +92,7 @@ export interface PersistedAdminSnapshot {
   paymentMethods?: PaymentMethodConfig[];
   otcControls?: OtcControlMap;
   payouts?: AssetPayoutMap;
+  leaderboardSettings?: AdminLeaderboardSettings;
   affiliateData?: AdminAffiliateOverviewData | null;
   affiliateSettings?: AffiliateProgramSettings;
   emailStatus?: EmailTransportStatus | null;
@@ -125,6 +128,8 @@ export interface AdminSharedStore {
   setEmailOutbox: Dispatch<SetStateAction<EmailOutboxEntry[]>>;
   otpSettings: OtpSecuritySettings;
   setOtpSettings: Dispatch<SetStateAction<OtpSecuritySettings>>;
+  leaderboardSettings: AdminLeaderboardSettings;
+  setLeaderboardSettings: Dispatch<SetStateAction<AdminLeaderboardSettings>>;
   affiliateData: AdminAffiliateOverviewData | null;
   setAffiliateData: Dispatch<SetStateAction<AdminAffiliateOverviewData | null>>;
   affiliateSettings: AffiliateProgramSettings;

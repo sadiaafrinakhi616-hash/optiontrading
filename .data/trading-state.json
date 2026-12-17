@@ -1,9 +1,10 @@
 {
   "activeMode": "DEMO",
-  "ledgerUpdatedAt": 1797323419080,
+  "ledgerUpdatedAt": 1797501816261,
   "demo": {
     "balance": 16164.26,
-    "activeTrades": [
+    "activeTrades": [],
+    "closedTrades": [
       {
         "id": "tr-mxofyhs0-s3yn0jes",
         "symbol": "EURUSD_OTC",
@@ -14,10 +15,13 @@
         "entryPrice": 1.09108,
         "openedAt": 1797323419008,
         "expiresAt": 1797323479008,
-        "durationSeconds": 60
-      }
-    ],
-    "closedTrades": [
+        "durationSeconds": 60,
+        "closePrice": 1.08369,
+        "settledAt": 1797501816259,
+        "outcome": "LOST",
+        "profitLoss": -100,
+        "totalReturn": 0
+      },
       {
         "id": "tr-mxn1nx8v-qtr6zllg",
         "symbol": "EURUSD_OTC",
@@ -2672,6 +2676,16 @@
       }
     ],
     "transactions": [
+      {
+        "id": "tx-2520a55d-8db2-4156-8b35-4674688094d3",
+        "type": "TRADE_LOSS",
+        "amount": -100,
+        "balanceAfter": 16164.26,
+        "methodOrAsset": "EUR/USD (OTC) (UP)",
+        "status": "COMPLETED",
+        "timestamp": 1797501816259,
+        "note": "Expired out of the money (-$100.00)"
+      },
       {
         "id": "tx-d44c0af8-1550-4597-b111-a307a7563629",
         "type": "TRADE_WIN",
@@ -5899,6 +5913,19 @@
       }
     ],
     "transactions": [
+      {
+        "id": "tx-f86f446b-2a47-4ced-9c4c-0a5821cd0436",
+        "type": "DEPOSIT",
+        "amount": 1000,
+        "balanceAfter": 0.3,
+        "methodOrAsset": "USDT (TRC-20)",
+        "status": "COMPLETED",
+        "timestamp": 1797433804483,
+        "note": "Approved USDT (TRC-20) deposit · TxID 46946551713347...",
+        "txHash": "469465517133479932",
+        "network": "TRC20",
+        "requestId": "dep-50b02948-1a29-4c0a-ae06-3c3964baf36d"
+      },
       {
         "id": "tx-ea9b2bbd-b57e-4f74-9b46-fe1e99e651d3",
         "type": "TRADE_LOSS",

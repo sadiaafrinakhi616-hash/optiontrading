@@ -148,6 +148,7 @@ import {
   getAdminCloudExportTraderById,
   getAdminCloudExportTraders,
   getAdminCloudExportWalletRequests,
+  getAdminLeaderboardSettings,
   getAdminPasscodeHash,
   getAdminPasscodeStatus,
   getAdminRegisteredTraders,
@@ -178,6 +179,7 @@ import {
   reviewTraderKyc,
   reviewWithdrawalRequest,
   revokeAdminToken,
+  updateAdminLeaderboardSettings,
   updateAllOtcControls,
   updateAssetPayouts,
   updateBonusCode,
@@ -205,6 +207,7 @@ import {
   openLiveTradeInSupabaseRest,
   runWithSupabaseRequestConfig,
   saveAdminSecurityToSupabaseRest,
+  saveLeaderboardSettingsToSupabaseRest,
   savePlatformSettingsToSupabaseRest,
   saveUserPasswordHashToSupabaseRest,
   settleTradeAtomicInSupabaseRest,
@@ -689,7 +692,12 @@ export async function createBrokerApp(
       void hydrateDailyLeaderboardFromCloud(currentDayKey);
     }
 
-    return buildLiveDailyLeaderboard(participants, nowMs, cloudEntries);
+    return buildLiveDailyLeaderboard(
+      participants,
+      nowMs,
+      cloudEntries,
+      getAdminLeaderboardSettings()
+    );
   }
 
   function toAccountState(target: UserAccountData = store, userLabel = 'You (Active Trader)'): AccountState {
@@ -707,6 +715,7 @@ export async function createBrokerApp(
       transactions: ledger.transactions,
       leaderboard: dailyBoard.entries,
       leaderboardResetAt: dailyBoard.resetAtMs,
+      leaderboardSettings: getAdminLeaderboardSettings(),
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
       paymentMethods: getPaymentMethods(),
@@ -2710,6 +2719,7 @@ export async function createBrokerApp(
   app.get('/api/leaderboard', async (req, res) => {
     const nowMs = Date.now();
     await Promise.all([
+      hydratePlatformFromCloud(req.query.fresh === '1'),
       hydrateAuthenticatedUserFromHeaders(req),
       hydrateDailyLeaderboardFromCloud(getUtcDayKey(nowMs), req.query.fresh === '1'),
     ]);
@@ -2732,6 +2742,8 @@ export async function createBrokerApp(
     const dailyBoard = computePlatformLiveLeaderboard(ctx.account, ctx.label, resolvedNow);
     res.json({
       leaderboard: dailyBoard.entries,
+      leaderboardSettings: getAdminLeaderboardSettings(),
+      settingsUpdatedAt: getSettingsUpdatedAt(),
       resetAtMs: dailyBoard.resetAtMs,
       periodStartMs: dailyBoard.periodStartMs,
       dayKey: dailyBoard.dayKey,
@@ -3046,6 +3058,7 @@ export async function createBrokerApp(
       symbol: isValidAssetSymbol(symbolParam) ? symbolParam : undefined,
       interval: isValidAssetSymbol(symbolParam) ? interval : undefined,
       otcControls: getOtcControls(),
+      leaderboardSettings: getAdminLeaderboardSettings(),
       settingsUpdatedAt: getSettingsUpdatedAt(),
       otcFeedMode: getOtcExternalFeedStatus().mode,
       forexMarketStatus: isForexMarketOpenUtc(),
@@ -4347,6 +4360,46 @@ export async function createBrokerApp(
       emailStatus: getEmailTransportStatus(),
       emailOutbox: getAdminEmailOutbox(),
       otpSettings: getOtpSecuritySettings(),
+      leaderboardSettings: getAdminLeaderboardSettings(),
+    });
+  });
+
+  app.get('/api/admin/leaderboard', requireAdmin, async (req, res) => {
+    await hydratePlatformFromCloud(req.query.fresh === '1');
+    const dailyBoard = computePlatformLiveLeaderboard(store, 'You (Active Trader)', Date.now());
+    res.json({
+      leaderboardSettings: getAdminLeaderboardSettings(),
+      leaderboard: dailyBoard.entries,
+      resetAtMs: dailyBoard.resetAtMs,
+      settingsUpdatedAt: getSettingsUpdatedAt(),
+    });
+  });
+
+  app.put('/api/admin/leaderboard', requireAdmin, async (req, res) => {
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
+    const result = updateAdminLeaderboardSettings(req.body ?? {});
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const savedAt = await saveLeaderboardSettingsToSupabaseRest(
+      result.leaderboardSettings,
+      result.settingsUpdatedAt,
+      { force: true }
+    );
+    if (savedAt && savedAt > 0) {
+      markCloudSynced({ settings: true });
+      lastCloudHydrationAt = Date.now();
+    }
+    const dailyBoard = computePlatformLiveLeaderboard(store, 'You (Active Trader)', Date.now());
+    res.json({
+      leaderboardSettings: result.leaderboardSettings,
+      leaderboard: dailyBoard.entries,
+      resetAtMs: dailyBoard.resetAtMs,
+      settingsUpdatedAt:
+        savedAt && savedAt > result.settingsUpdatedAt ? savedAt : result.settingsUpdatedAt,
     });
   });
 
@@ -4539,6 +4592,7 @@ export async function createBrokerApp(
       paymentMethods: getPaymentMethods(),
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
+      leaderboardSettings: getAdminLeaderboardSettings(),
       settingsUpdatedAt: getSettingsUpdatedAt(),
       traders: getAdminCloudExportTraders(),
       walletRequests: getAdminCloudExportWalletRequests(),
@@ -4558,6 +4612,7 @@ export async function createBrokerApp(
       paymentMethods?: unknown;
       payouts?: unknown;
       otcControls?: unknown;
+      leaderboardSettings?: unknown;
       settingsUpdatedAt?: unknown;
       traders?: unknown;
       userAccounts?: unknown;
@@ -4585,11 +4640,12 @@ export async function createBrokerApp(
         { forceCloudOverwrite }
       );
     }
-    if (body.payouts || body.otcControls) {
+    if (body.payouts || body.otcControls || body.leaderboardSettings) {
       settingsApplied = applyCloudPlatformSettings(
         {
           payouts: body.payouts,
           otcControls: body.otcControls,
+          leaderboardSettings: body.leaderboardSettings,
           settingsUpdatedAt: body.settingsUpdatedAt,
         },
         { forceCloudOverwrite }
@@ -4666,6 +4722,7 @@ export async function createBrokerApp(
       paymentMethods: getPaymentMethods(),
       payouts: getAssetPayouts(),
       otcControls: getOtcControls(),
+      leaderboardSettings: getAdminLeaderboardSettings(),
       settingsUpdatedAt: getSettingsUpdatedAt(),
       traders: getAdminRegisteredTraders(),
       deposits: adminReqs.deposits,

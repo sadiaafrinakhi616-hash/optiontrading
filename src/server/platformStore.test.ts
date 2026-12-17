@@ -604,6 +604,40 @@ test('reconcileMissingApprovedDepositBalances, poisoned ledger guard, and userAc
     const reloadedControls = platformStore.getOtcControls();
     assert.equal(reloadedControls.EURUSD_OTC.srtrMode, false);
     assert.equal(reloadedControls.GBPUSD_OTC.srtrMode, true);
+
+    // 7. Admin Top 20 Leaderboard settings save, reload from disk, and respect cloud timestamps
+    const lbUpdate = platformStore.updateAdminLeaderboardSettings({
+      enabled: true,
+      mergeWithAutomatic: true,
+      customEntries: [
+        { id: 'vip-1', traderName: 'Dhaka Boss', country: 'BD', netProfit: 15250 },
+        { id: 'vip-2', traderName: 'Dubai Whale', country: 'AE', netProfit: 24900 },
+      ],
+    });
+    assert.equal(lbUpdate.ok, true);
+    platformStore.reloadPlatformDataFromDisk();
+    const reloadedLb = platformStore.getAdminLeaderboardSettings();
+    assert.equal(reloadedLb.enabled, true);
+    assert.equal(reloadedLb.mergeWithAutomatic, true);
+    assert.equal(reloadedLb.customEntries.length, 2);
+    assert.equal(reloadedLb.customEntries[0].traderName, 'Dubai Whale');
+    assert.equal(reloadedLb.customEntries[0].country, 'AE');
+    assert.equal(reloadedLb.customEntries[0].netProfit, 24900);
+
+    // Newer cloud leaderboard update overrides older local state once synced
+    platformStore.markCloudSynced({ settings: true });
+    const futureTs = Date.now() + 60_000;
+    const cloudAppliedLb = platformStore.applyCloudPlatformSettings({
+      settingsUpdatedAt: futureTs,
+      leaderboardSettings: {
+        enabled: true,
+        mergeWithAutomatic: false,
+        customEntries: [{ id: 'cloud-1', traderName: 'London King', country: 'GB', netProfit: 44000 }],
+      },
+    });
+    assert.equal(cloudAppliedLb, true);
+    assert.equal(platformStore.getAdminLeaderboardSettings().mergeWithAutomatic, false);
+    assert.equal(platformStore.getAdminLeaderboardSettings().customEntries[0].country, 'GB');
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;

@@ -142,6 +142,7 @@ import {
   ASSETS,
   DEMO_REFILL_TARGET,
   DEFAULT_ASSET_PAYOUTS,
+  DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
   DEFAULT_OTC_CONTROLS,
   DEFAULT_PAYMENT_METHODS,
   applyOptimisticTradeToState,
@@ -163,6 +164,7 @@ import {
   type AccountState,
   type ActiveTrade,
   type AdminBroadcastNotification,
+  type AdminLeaderboardSettings,
   type AssetPayoutMap,
   type AssetSymbol,
   type BonusPromoCode,
@@ -561,6 +563,15 @@ export default function App() {
   const [otpSettings, setOtpSettings] = useState<OtpSecuritySettings>(
     () => initialAdminSnap?.otpSettings ?? { ...DEFAULT_OTP_SECURITY_SETTINGS }
   );
+  const [leaderboardSettings, setLeaderboardSettings] = useState<AdminLeaderboardSettings>(
+    () =>
+      initialAdminSnap?.leaderboardSettings ?? {
+        ...DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
+        customEntries: [],
+      }
+  );
+  const leaderboardSettingsRef = useRef<AdminLeaderboardSettings>(leaderboardSettings);
+  leaderboardSettingsRef.current = leaderboardSettings;
 
   // Shared Admin state owned at root App.tsx so switching between Terminal & Admin never resets or unsubscribes data
   const [adminStats, setAdminStats] = useState<PlatformVolumeStats | null>(
@@ -927,6 +938,7 @@ export default function App() {
     (next: {
       payouts?: AssetPayoutMap;
       otcControls?: OtcControlMap;
+      leaderboardSettings?: AdminLeaderboardSettings;
       settingsUpdatedAt?: number;
     }) => {
       const incomingTs =
@@ -945,6 +957,10 @@ export default function App() {
       if (next.otcControls) {
         otcControlsRef.current = next.otcControls;
         setOtcControls(next.otcControls);
+      }
+      if (next.leaderboardSettings) {
+        leaderboardSettingsRef.current = next.leaderboardSettings;
+        setLeaderboardSettings(next.leaderboardSettings);
       }
     },
     []
@@ -965,6 +981,7 @@ export default function App() {
       applySettingsWithTimestamp({
         payouts: data.payouts,
         otcControls: data.otcControls,
+        leaderboardSettings: data.leaderboardSettings,
         settingsUpdatedAt: data.settingsUpdatedAt,
       });
       if (Array.isArray(data.paymentMethods) && data.paymentMethods.length > 0) {
@@ -1140,6 +1157,7 @@ export default function App() {
         applySettingsWithTimestamp({
           payouts: cloudSettings.payouts,
           otcControls: cloudSettings.otcControls,
+          leaderboardSettings: cloudSettings.leaderboardSettings,
           settingsUpdatedAt: cloudSettings.settingsUpdatedAt,
         });
       }
@@ -1612,15 +1630,17 @@ export default function App() {
               const tickParsed = await parseApiResponse<{
                 tickers?: Record<AssetSymbol, { price: number; change24h: number }>;
                 otcControls?: OtcControlMap;
+                leaderboardSettings?: AdminLeaderboardSettings;
                 settingsUpdatedAt?: number;
                 serverTime?: number;
               }>(tickRes, 'Failed to fetch market prices.');
               if (tickParsed.ok && tickParsed.data?.tickers) {
                 quotesRef.current = { ...quotesRef.current, ...tickParsed.data.tickers };
                 setQuotes((prev) => ({ ...prev, ...tickParsed.data!.tickers }));
-                if (tickParsed.data.otcControls) {
+                if (tickParsed.data.otcControls || tickParsed.data.leaderboardSettings) {
                   applySettingsWithTimestamp({
                     otcControls: tickParsed.data.otcControls,
+                    leaderboardSettings: tickParsed.data.leaderboardSettings,
                     settingsUpdatedAt: tickParsed.data.settingsUpdatedAt,
                   });
                 }
@@ -1940,6 +1960,7 @@ export default function App() {
                 parseApiResponse<{
                   tickers?: Record<AssetSymbol, { price: number; change24h: number }>;
                   otcControls?: OtcControlMap;
+                  leaderboardSettings?: AdminLeaderboardSettings;
                   settingsUpdatedAt?: number;
                   serverTime?: number;
                 }>(res, 'Failed to fetch market prices.')
@@ -1948,9 +1969,10 @@ export default function App() {
                 if (parsed.ok && parsed.data?.tickers) {
                   quotesRef.current = { ...quotesRef.current, ...parsed.data.tickers };
                   setQuotes((prev) => ({ ...prev, ...parsed.data!.tickers }));
-                  if (parsed.data.otcControls) {
+                  if (parsed.data.otcControls || parsed.data.leaderboardSettings) {
                     applySettingsWithTimestamp({
                       otcControls: parsed.data.otcControls,
+                      leaderboardSettings: parsed.data.leaderboardSettings,
                       settingsUpdatedAt: parsed.data.settingsUpdatedAt,
                     });
                   }
@@ -2309,7 +2331,12 @@ export default function App() {
                   },
                 ]
               : [];
-          const built = buildLiveDailyLeaderboard(participants, resolvedNow, cloudEntries);
+          const built = buildLiveDailyLeaderboard(
+            participants,
+            resolvedNow,
+            cloudEntries,
+            leaderboardSettingsRef.current
+          );
           setAccount((prev) => ({
             ...prev,
             leaderboard: built.entries,
@@ -2326,17 +2353,27 @@ export default function App() {
         const res = await apiFetch('/api/leaderboard?fresh=1');
         const parsed = await parseApiResponse<{
           leaderboard?: AccountState['leaderboard'];
+          leaderboardSettings?: AdminLeaderboardSettings;
+          settingsUpdatedAt?: number;
           resetAtMs?: number;
           dayKey?: string;
           serverTime?: number;
         }>(res, 'Failed to load leaderboard.');
         if (parsed.ok && parsed.data && Array.isArray(parsed.data.leaderboard)) {
+          if (parsed.data.leaderboardSettings) {
+            applySettingsWithTimestamp({
+              leaderboardSettings: parsed.data.leaderboardSettings,
+              settingsUpdatedAt: parsed.data.settingsUpdatedAt,
+            });
+          }
           if (typeof parsed.data.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
             setClockOffsetMs(parsed.data.serverTime - Date.now());
           }
           const resolvedNow = parsed.data.serverTime ?? localAdjustedNowMs;
           const resolvedDayKey = parsed.data.dayKey ?? getUtcDayKey(resolvedNow);
           const bounds = getLeaderboardWindowBounds(resolvedNow);
+          const activeLbSettings =
+            parsed.data.leaderboardSettings ?? leaderboardSettingsRef.current;
           if (resolvedDayKey === getUtcDayKey(resolvedNow)) {
             const reconciled =
               user && (account.accountMode === 'LIVE' || liveTradesSnapshot.length > 0)
@@ -2347,6 +2384,7 @@ export default function App() {
                     country: user.country,
                     liveClosedTrades: liveTradesSnapshot,
                     nowMs: resolvedNow,
+                    adminLeaderboardSettings: activeLbSettings,
                   })
                 : parsed.data.leaderboard;
             setAccount((prev) => ({
@@ -2382,7 +2420,12 @@ export default function App() {
                 },
               ]
             : [];
-        const built = buildLiveDailyLeaderboard(participants, localAdjustedNowMs, cloudEntries);
+        const built = buildLiveDailyLeaderboard(
+          participants,
+          localAdjustedNowMs,
+          cloudEntries,
+          leaderboardSettingsRef.current
+        );
         setAccount((prev) => ({
           ...prev,
           leaderboard: built.entries,
@@ -2393,7 +2436,15 @@ export default function App() {
         // Ignore transient Cloud leaderboard fallback errors
       }
     },
-    [account.accountMode, account.closedTrades, apiFetch, clockOffsetMs, mergeLiveClosedTradesList, user]
+    [
+      account.accountMode,
+      account.closedTrades,
+      apiFetch,
+      applySettingsWithTimestamp,
+      clockOffsetMs,
+      mergeLiveClosedTradesList,
+      user,
+    ]
   );
 
   useEffect(() => {
@@ -2471,6 +2522,7 @@ export default function App() {
       paymentMethods,
       otcControls,
       payouts,
+      leaderboardSettings,
       affiliateData: adminAffiliateData,
       affiliateSettings: adminAffiliateSettings,
       emailStatus: adminEmailStatus,
@@ -2490,6 +2542,7 @@ export default function App() {
     adminTab,
     adminTraders,
     adminWithdrawals,
+    leaderboardSettings,
     notifications,
     otcControls,
     otpSettings,
@@ -3336,6 +3389,7 @@ export default function App() {
         const parsed = await parseApiResponse<{
           tickers?: Record<AssetSymbol, { price: number; change24h: number }>;
           otcControls?: OtcControlMap;
+          leaderboardSettings?: AdminLeaderboardSettings;
           settingsUpdatedAt?: number;
           otcFeedMode?: 'EXTERNAL_API_LIVE' | 'SMOOTH_INTERNAL_ENGINE';
           forexMarketStatus?: { open: boolean; reason: string };
@@ -3374,9 +3428,10 @@ export default function App() {
             };
           });
         }
-        if (data.otcControls) {
+        if (data.otcControls || data.leaderboardSettings) {
           applySettingsWithTimestamp({
             otcControls: data.otcControls,
+            leaderboardSettings: data.leaderboardSettings,
             settingsUpdatedAt: data.settingsUpdatedAt,
           });
         }
@@ -5694,6 +5749,7 @@ export default function App() {
         country: activeTraderCountry,
         liveClosedTrades: [],
         nowMs: adjustedNowMs,
+        adminLeaderboardSettings: leaderboardSettings,
       });
       const replaced = base.map((entry) =>
         entry.isCurrentUser
@@ -5725,6 +5781,7 @@ export default function App() {
       country: activeTraderCountry,
       liveClosedTrades: liveTrades,
       nowMs: adjustedNowMs,
+      adminLeaderboardSettings: leaderboardSettings,
     });
   }, [
     account.accountMode,
@@ -5735,6 +5792,7 @@ export default function App() {
     dailyLeaderboardEntries,
     firebaseActiveUser?.displayName,
     firebaseActiveUser?.uid,
+    leaderboardSettings,
     mergeLiveClosedTradesList,
     quotexLeaderboardUsers,
     quotexTrades,
@@ -5818,6 +5876,8 @@ export default function App() {
       setEmailOutbox: setAdminEmailOutbox,
       otpSettings,
       setOtpSettings,
+      leaderboardSettings,
+      setLeaderboardSettings,
       affiliateData: adminAffiliateData,
       setAffiliateData: setAdminAffiliateData,
       affiliateSettings: adminAffiliateSettings,
@@ -5854,6 +5914,7 @@ export default function App() {
       effectiveIsCloudAdmin,
       firebaseActiveUser?.uid,
       firebaseIdToken,
+      leaderboardSettings,
       notifications,
       otcControls,
       otpSettings,
@@ -5884,6 +5945,12 @@ export default function App() {
         }
         onOtcControlsUpdated={(nextControls, nextUpdatedAt) =>
           applySettingsWithTimestamp({ otcControls: nextControls, settingsUpdatedAt: nextUpdatedAt })
+        }
+        onLeaderboardSettingsUpdated={(nextLeaderboard, nextUpdatedAt) =>
+          applySettingsWithTimestamp({
+            leaderboardSettings: nextLeaderboard,
+            settingsUpdatedAt: nextUpdatedAt,
+          })
         }
         onPaymentMethodsUpdated={setPaymentMethods}
         onNotificationsUpdated={setNotifications}

@@ -1099,6 +1099,31 @@ export interface LeaderboardEntry {
   isCurrentUser?: boolean;
 }
 
+export const MAX_ADMIN_LEADERBOARD_ENTRIES = 20;
+
+export interface AdminLeaderboardCustomEntry {
+  id: string;
+  traderName: string;
+  country: string;
+  netProfit: number;
+  tradesCount?: number;
+  winRate?: number;
+}
+
+export interface AdminLeaderboardSettings {
+  enabled: boolean;
+  mergeWithAutomatic: boolean;
+  customEntries: AdminLeaderboardCustomEntry[];
+  updatedAt?: number;
+}
+
+export const DEFAULT_ADMIN_LEADERBOARD_SETTINGS: AdminLeaderboardSettings = {
+  enabled: false,
+  mergeWithAutomatic: true,
+  customEntries: [],
+  updatedAt: 0,
+};
+
 export type NotificationCategory = 'INFO' | 'IMPORTANT' | 'PROMO';
 
 export interface AdminBroadcastNotification {
@@ -1147,6 +1172,7 @@ export interface AccountState {
   transactions: WalletTransaction[];
   leaderboard: LeaderboardEntry[];
   leaderboardResetAt?: number;
+  leaderboardSettings?: AdminLeaderboardSettings;
   payouts?: AssetPayoutMap;
   otcControls?: OtcControlMap;
   paymentMethods?: PaymentMethodConfig[];

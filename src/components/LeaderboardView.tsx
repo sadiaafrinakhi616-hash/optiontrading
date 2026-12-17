@@ -4,6 +4,7 @@ import type { UserProfile } from '../shared/auth';
 import {
   formatLeaderboardResetCountdown,
   getLeaderboardWindowBounds,
+  normalizeLeaderboardCountryCode,
 } from '../shared/leaderboard';
 import { formatCurrency, type LeaderboardEntry } from '../shared/trading';
 
@@ -16,42 +17,15 @@ interface LeaderboardViewProps {
   onClose?: () => void;
 }
 
-const COUNTRY_NAME_TO_ISO: Record<string, string> = {
-  bangladesh: 'BD',
-  bd: 'BD',
-  'united arab emirates': 'AE',
-  uae: 'AE',
-  ae: 'AE',
-  india: 'IN',
-  in: 'IN',
-  syria: 'SY',
-  sy: 'SY',
-  pakistan: 'PK',
-  pk: 'PK',
-  colombia: 'CO',
-  co: 'CO',
-  venezuela: 'VE',
-  ve: 'VE',
-  'united states': 'US',
-  usa: 'US',
-  us: 'US',
-  'united kingdom': 'GB',
-  uk: 'GB',
-  gb: 'GB',
-  brazil: 'BR',
-  br: 'BR',
-  indonesia: 'ID',
-  id: 'ID',
-};
+const SUPPORTED_SVG_FLAG_CODES = new Set([
+  'BD', 'AE', 'IN', 'SY', 'PK', 'CO', 'VE', 'BR', 'GB', 'US',
+  'ID', 'MY', 'TR', 'SA', 'EG', 'NG', 'PH', 'VN', 'DE', 'FR',
+  'ZA', 'RU', 'JP', 'KR', 'CN',
+]);
 
 function resolveCountryCode(country?: string | null): string {
-  if (!country) return 'BD';
-  const normalized = country.trim().toLowerCase();
-  if (COUNTRY_NAME_TO_ISO[normalized]) {
-    return COUNTRY_NAME_TO_ISO[normalized];
-  }
-  const upper = country.trim().toUpperCase();
-  return upper.length === 2 ? upper : 'BD';
+  const normalized = normalizeLeaderboardCountryCode(country);
+  return normalized.length === 2 ? normalized : 'BD';
 }
 
 function toNumericUserCode(user?: UserProfile | null): string {
@@ -68,7 +42,10 @@ function formatLeaderboardProfit(amount: number): string {
   return amount > 0 ? `+${formatCurrency(amount)}` : formatCurrency(amount);
 }
 
-const CountryFlagCircle: React.FC<{ code: string }> = ({ code }) => {
+export const CountryFlagCircle: React.FC<{ code: string; className?: string }> = ({
+  code,
+  className = 'w-7 h-7',
+}) => {
   const c = resolveCountryCode(code);
   const uid = useId().replace(/:/g, '');
   const clipId = `flag-clip-${c}-${uid}`;
@@ -76,7 +53,7 @@ const CountryFlagCircle: React.FC<{ code: string }> = ({ code }) => {
   return (
     <svg
       viewBox="0 0 24 24"
-      className="w-7 h-7 rounded-full shrink-0 ring-2 ring-[#141923] bg-[#1e2636]"
+      className={`${className} rounded-full shrink-0 ring-2 ring-[#141923] bg-[#1e2636]`}
       aria-label={`${c} flag`}
     >
       <defs>
@@ -169,7 +146,118 @@ const CountryFlagCircle: React.FC<{ code: string }> = ({ code }) => {
             <rect width="12" height="12" fill="#3c3b6e" />
           </>
         )}
-        {!['BD', 'AE', 'IN', 'SY', 'PK', 'CO', 'VE', 'BR', 'GB', 'US'].includes(c) && (
+        {c === 'ID' && (
+          <>
+            <rect x="0" y="0" width="24" height="12" fill="#ce1126" />
+            <rect x="0" y="12" width="24" height="12" fill="#ffffff" />
+          </>
+        )}
+        {c === 'MY' && (
+          <>
+            <rect width="24" height="24" fill="#ffffff" />
+            <rect y="0" width="24" height="3.5" fill="#cc0001" />
+            <rect y="7" width="24" height="3.5" fill="#cc0001" />
+            <rect y="14" width="24" height="3.5" fill="#cc0001" />
+            <rect y="20.5" width="24" height="3.5" fill="#cc0001" />
+            <rect width="12" height="12" fill="#010066" />
+            <circle cx="6.2" cy="6" r="3" fill="#ffcc00" />
+            <circle cx="7.4" cy="6" r="2.4" fill="#010066" />
+          </>
+        )}
+        {c === 'TR' && (
+          <>
+            <rect width="24" height="24" fill="#e30a17" />
+            <circle cx="10.2" cy="12" r="4.6" fill="#ffffff" />
+            <circle cx="11.8" cy="12" r="3.7" fill="#e30a17" />
+            <polygon points="15.2,12 17.5,10.9 16.8,13.1 16.8,10.9 17.5,13.1" fill="#ffffff" />
+          </>
+        )}
+        {c === 'SA' && (
+          <>
+            <rect width="24" height="24" fill="#006c35" />
+            <rect x="5" y="9" width="14" height="2.2" rx="1" fill="#ffffff" />
+            <rect x="6" y="14" width="12" height="1.8" rx="0.9" fill="#ffffff" />
+          </>
+        )}
+        {c === 'EG' && (
+          <>
+            <rect x="0" y="0" width="24" height="8" fill="#ce1126" />
+            <rect x="0" y="8" width="24" height="8" fill="#ffffff" />
+            <rect x="0" y="16" width="24" height="8" fill="#000000" />
+            <circle cx="12" cy="12" r="2.1" fill="#c09300" />
+          </>
+        )}
+        {c === 'NG' && (
+          <>
+            <rect x="0" y="0" width="8" height="24" fill="#008751" />
+            <rect x="8" y="0" width="8" height="24" fill="#ffffff" />
+            <rect x="16" y="0" width="8" height="24" fill="#008751" />
+          </>
+        )}
+        {c === 'PH' && (
+          <>
+            <rect x="0" y="0" width="24" height="12" fill="#0038a8" />
+            <rect x="0" y="12" width="24" height="12" fill="#ce1126" />
+            <polygon points="0,0 11,12 0,24" fill="#ffffff" />
+            <circle cx="4.5" cy="12" r="2.2" fill="#fcd116" />
+          </>
+        )}
+        {c === 'VN' && (
+          <>
+            <rect width="24" height="24" fill="#da251d" />
+            <polygon points="12,6 13.7,10.6 18.5,10.6 14.6,13.4 16.1,18 12,15.2 7.9,18 9.4,13.4 5.5,10.6 10.3,10.6" fill="#ffff00" />
+          </>
+        )}
+        {c === 'DE' && (
+          <>
+            <rect x="0" y="0" width="24" height="8" fill="#000000" />
+            <rect x="0" y="8" width="24" height="8" fill="#dd0000" />
+            <rect x="0" y="16" width="24" height="8" fill="#ffce00" />
+          </>
+        )}
+        {c === 'FR' && (
+          <>
+            <rect x="0" y="0" width="8" height="24" fill="#0055a4" />
+            <rect x="8" y="0" width="8" height="24" fill="#ffffff" />
+            <rect x="16" y="0" width="8" height="24" fill="#ef4135" />
+          </>
+        )}
+        {c === 'ZA' && (
+          <>
+            <rect x="0" y="0" width="24" height="12" fill="#e03c31" />
+            <rect x="0" y="12" width="24" height="12" fill="#001489" />
+            <path d="M0,2 L10,12 L0,22" fill="none" stroke="#ffffff" strokeWidth="5" />
+            <path d="M0,4 L9,12 L0,20" fill="none" stroke="#007749" strokeWidth="3.2" />
+            <polygon points="0,5 7,12 0,19" fill="#000000" />
+          </>
+        )}
+        {c === 'RU' && (
+          <>
+            <rect x="0" y="0" width="24" height="8" fill="#ffffff" />
+            <rect x="0" y="8" width="24" height="8" fill="#0039a6" />
+            <rect x="0" y="16" width="24" height="8" fill="#d52b1e" />
+          </>
+        )}
+        {c === 'JP' && (
+          <>
+            <rect width="24" height="24" fill="#ffffff" />
+            <circle cx="12" cy="12" r="5.2" fill="#bc002d" />
+          </>
+        )}
+        {c === 'KR' && (
+          <>
+            <rect width="24" height="24" fill="#ffffff" />
+            <path d="M12,7 A5,5 0 0,1 12,17 A2.5,2.5 0 0,1 12,12 A2.5,2.5 0 0,0 12,7" fill="#cd2e3a" />
+            <path d="M12,17 A5,5 0 0,1 12,7 A2.5,2.5 0 0,1 12,12 A2.5,2.5 0 0,0 12,17" fill="#0047a0" />
+          </>
+        )}
+        {c === 'CN' && (
+          <>
+            <rect width="24" height="24" fill="#de2910" />
+            <polygon points="6.5,5 7.4,7.6 10.1,7.6 7.9,9.2 8.8,11.8 6.5,10.2 4.2,11.8 5.1,9.2 2.9,7.6 5.6,7.6" fill="#ffde00" />
+          </>
+        )}
+        {!SUPPORTED_SVG_FLAG_CODES.has(c) && (
           <>
             <rect width="24" height="24" fill="#1e293b" />
             <text
