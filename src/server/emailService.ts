@@ -6,6 +6,7 @@ import {
   buildCompleteWithdrawEmailContent,
   buildDepositCompleteEmailContent,
   buildLoginOtpEmailContent,
+  buildPasswordResetOtpEmailContent,
   buildPendingWithdrawEmailContent,
   buildWithdrawOtpEmailContent,
   maskEmailAddress,
@@ -25,7 +26,7 @@ import {
 import { atomicWriteJsonFile, readJsonWithBackup } from './diskStorage.ts';
 import { resolveServerDataDir } from './dataDir.ts';
 
-export type OtpPurpose = 'LOGIN' | 'WITHDRAW';
+export type OtpPurpose = 'LOGIN' | 'WITHDRAW' | 'PASSWORD_RESET';
 
 interface StoredOtpChallenge {
   challengeId: string;
@@ -197,7 +198,10 @@ function sanitizeOutboxText(
   deliveryMode: EmailDeliveryMode
 ): string {
   // Never store real live OTP codes on disk once delivered to inbox
-  if (deliveryMode === 'SENT' && (kind === 'LOGIN_OTP' || kind === 'WITHDRAW_OTP')) {
+  if (
+    deliveryMode === 'SENT' &&
+    (kind === 'LOGIN_OTP' || kind === 'WITHDRAW_OTP' || kind === 'PASSWORD_RESET_OTP')
+  ) {
     return text.replace(/OTP Code:\s*\d{6}/g, 'OTP Code: ****** (delivered to user inbox)');
   }
   return text.slice(0, 800);
@@ -208,7 +212,10 @@ function sanitizeOutboxSubject(
   subject: string,
   deliveryMode: EmailDeliveryMode
 ): string {
-  if (deliveryMode === 'SENT' && (kind === 'LOGIN_OTP' || kind === 'WITHDRAW_OTP')) {
+  if (
+    deliveryMode === 'SENT' &&
+    (kind === 'LOGIN_OTP' || kind === 'WITHDRAW_OTP' || kind === 'PASSWORD_RESET_OTP')
+  ) {
     return subject.replace(/\b\d{6}\b/g, '******');
   }
   return subject.slice(0, 160);
@@ -764,6 +771,160 @@ export function verifyWithdrawOtpChallenge(params: {
   consumedChallengeIds.add(parsed.cid);
   saveOtpChallengesToDisk();
   return { ok: true };
+}
+
+export async function issuePasswordResetOtpChallenge(params: {
+  userId: string;
+  fullName: string;
+  email: string;
+}): Promise<OtpChallengePrompt> {
+  ensureOtpChallengesLoaded();
+  pruneChallenges();
+  const now = Date.now();
+  const challengeId = `otp-${crypto.randomUUID()}`;
+  const otpCode = String(crypto.randomInt(100000, 1000000));
+  const otpHash = hashOtpCode(challengeId, 'PASSWORD_RESET', params.userId, otpCode);
+  const expiresAt = now + OTP_TTL_MS;
+
+  otpChallenges.set(challengeId, {
+    challengeId,
+    purpose: 'PASSWORD_RESET',
+    userId: params.userId,
+    email: params.email,
+    otpHash,
+    attemptsLeft: MAX_OTP_ATTEMPTS,
+    consumed: false,
+    createdAt: now,
+    expiresAt,
+    resendAvailableAt: now + OTP_RESEND_COOLDOWN_MS,
+  });
+  saveOtpChallengesToDisk();
+
+  const emailContent = buildPasswordResetOtpEmailContent({
+    fullName: params.fullName,
+    email: params.email,
+    otpCode,
+  });
+  const sendResult = await sendPlatformEmail({
+    kind: 'PASSWORD_RESET_OTP',
+    to: params.email,
+    ...emailContent,
+  });
+
+  const challengeToken = signTokenPayload({
+    kind: 'otp_challenge',
+    cid: challengeId,
+    purpose: 'PASSWORD_RESET',
+    uid: params.userId,
+    em: params.email,
+    oh: otpHash,
+    ra: now + OTP_RESEND_COOLDOWN_MS,
+    exp: expiresAt,
+  });
+
+  return {
+    challengeToken,
+    maskedEmail: maskEmailAddress(params.email),
+    expiresInSeconds: Math.round(OTP_TTL_MS / 1000),
+    resendCooldownSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+    deliveryMode: sendResult.deliveryMode,
+    provider: sendResult.provider,
+    emailError: sendResult.errorMessage,
+  };
+}
+
+export function verifyPasswordResetOtpChallenge(params: {
+  challengeToken: string;
+  otpCode: unknown;
+}):
+  | { ok: true; userId: string; email: string }
+  | { ok: false; status: number; error: string } {
+  ensureOtpChallengesLoaded();
+  const parsed = verifySignedTokenPayload(params.challengeToken);
+  if (
+    !parsed ||
+    parsed.kind !== 'otp_challenge' ||
+    parsed.purpose !== 'PASSWORD_RESET' ||
+    typeof parsed.cid !== 'string' ||
+    typeof parsed.uid !== 'string' ||
+    typeof parsed.exp !== 'number'
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Password reset session is invalid. Please request a new code.',
+    };
+  }
+
+  const now = Date.now();
+  const challenge = otpChallenges.get(parsed.cid);
+  if (
+    parsed.exp <= now ||
+    consumedChallengeIds.has(parsed.cid) ||
+    (challenge && (challenge.consumed || challenge.expiresAt <= now))
+  ) {
+    return {
+      ok: false,
+      status: 410,
+      error: 'Verification code expired. Please request a new password reset code.',
+    };
+  }
+
+  const expectedHash =
+    challenge?.otpHash ?? (typeof parsed.oh === 'string' ? parsed.oh : '');
+  if (!expectedHash) {
+    return {
+      ok: false,
+      status: 410,
+      error: 'Verification code expired. Please request a new password reset code.',
+    };
+  }
+
+  const normalizedOtp = normalizeOtpInput(params.otpCode);
+  if (normalizedOtp.length !== 6) {
+    return { ok: false, status: 400, error: 'Enter the 6-digit verification code sent to your Gmail.' };
+  }
+
+  const candidateHash = hashOtpCode(parsed.cid, 'PASSWORD_RESET', parsed.uid, normalizedOtp);
+  if (!verifyOtpDigest(expectedHash, candidateHash)) {
+    if (challenge) {
+      challenge.attemptsLeft -= 1;
+      if (challenge.attemptsLeft <= 0) {
+        challenge.consumed = true;
+        otpChallenges.delete(challenge.challengeId);
+        consumedChallengeIds.add(challenge.challengeId);
+        saveOtpChallengesToDisk();
+        return {
+          ok: false,
+          status: 429,
+          error: 'Too many incorrect code attempts. Please request a new reset code.',
+        };
+      }
+      saveOtpChallengesToDisk();
+      return {
+        ok: false,
+        status: 401,
+        error: `Incorrect code. ${challenge.attemptsLeft} attempt(s) remaining.`,
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      error: 'Incorrect code. Please check the 6-digit code and try again.',
+    };
+  }
+
+  if (challenge) {
+    challenge.consumed = true;
+    otpChallenges.delete(challenge.challengeId);
+  }
+  consumedChallengeIds.add(parsed.cid);
+  saveOtpChallengesToDisk();
+  return {
+    ok: true,
+    userId: challenge?.userId ?? parsed.uid,
+    email: challenge?.email ?? (typeof parsed.em === 'string' ? parsed.em : ''),
+  };
 }
 
 export async function sendDepositCompleteEmail(params: {

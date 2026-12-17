@@ -1,0 +1,14 @@
+[
+  {
+    "challengeId": "otp-9cbfdd49-fc4e-4942-a2e4-887bd7fee190",
+    "purpose": "PASSWORD_RESET",
+    "userId": "usr-7f4dd619-9994-4f0f-99d8-56c7dfc5ddc9",
+    "email": "verify_auth_roundtrip_temp@example.com",
+    "otpHash": "b0b7a1fb320fa9ded3e570d79c77d93a4275a853839d724d0db50427f6a0c37f",
+    "attemptsLeft": 5,
+    "consumed": false,
+    "createdAt": 1797499293974,
+    "expiresAt": 1797499593974,
+    "resendAvailableAt": 1797499323974
+  }
+]

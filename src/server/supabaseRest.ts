@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   canonicalizeEmail,
+  isValidIdDocumentType,
   type KycStatus,
   type KycSubmissionSummary,
 } from '../shared/auth.ts';
@@ -29,20 +31,51 @@ import type { CloudDailyLeaderboardRow } from '../shared/leaderboard.ts';
 const REST_TIMEOUT_MS = 4500;
 export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
 
+export interface RuntimeSupabaseHeaderConfig {
+  url: string;
+  anonKey: string;
+}
+
+const supabaseRequestContext = new AsyncLocalStorage<RuntimeSupabaseHeaderConfig>();
+
+export function extractValidSupabaseHeaderConfig(
+  headers: Record<string, unknown> | undefined
+): RuntimeSupabaseHeaderConfig | null {
+  if (!headers) return null;
+  const rawUrl = headers['x-supabase-url'];
+  const rawKey = headers['x-supabase-key'];
+  const url = (typeof rawUrl === 'string' ? rawUrl : '').trim().replace(/\/+$/, '');
+  const anonKey = (typeof rawKey === 'string' ? rawKey : '').trim();
+  if (!/^https:\/\/[a-zA-Z0-9.-]+\.supabase\.co$/i.test(url)) return null;
+  if (anonKey.length < 20 || anonKey.length > 512) return null;
+  return { url, anonKey };
+}
+
+export function runWithSupabaseRequestConfig<T>(
+  cfg: RuntimeSupabaseHeaderConfig | null,
+  fn: () => T
+): T {
+  if (!cfg) return fn();
+  return supabaseRequestContext.run(cfg, fn);
+}
+
 export function getServerSupabaseConfig(): { url: string; anonKey: string; configured: boolean } {
-  const url = (
+  const envUrl = (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL
+    ''
   )
     .trim()
     .replace(/\/+$/, '');
-  const anonKey = (
+  const envKey = (
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
     process.env.VITE_SUPABASE_ANON_KEY ||
     ''
   ).trim();
+  const reqCfg = supabaseRequestContext.getStore();
+  const url = envUrl || reqCfg?.url || DEFAULT_SUPABASE_URL;
+  const anonKey = envKey || reqCfg?.anonKey || '';
   const validUrl = /^https?:\/\/[a-zA-Z0-9.-]+/.test(url);
   return {
     url,
@@ -178,6 +211,65 @@ export function pickAuthoritativeProfileRowRest(
   });
 
   return scored[0]?.row ?? rows[0];
+}
+
+export function isValidScryptPasswordHash(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length < 30 || trimmed.length > 250) return false;
+  const parts = trimmed.split(':');
+  return parts.length === 2 && /^[a-f0-9]{16,64}$/i.test(parts[0]) && /^[a-f0-9]{32,160}$/i.test(parts[1]);
+}
+
+export function extractPasswordHashFromProfileRow(
+  raw: Record<string, unknown> | null | undefined
+): string {
+  if (!raw || typeof raw !== 'object') return '';
+  if (isValidScryptPasswordHash(raw.password_hash)) {
+    return raw.password_hash.trim();
+  }
+  const sub = raw.kyc_submission;
+  if (sub && typeof sub === 'object') {
+    const fallbackHash = (sub as Record<string, unknown>)._authPasswordHash;
+    if (isValidScryptPasswordHash(fallbackHash)) {
+      return fallbackHash.trim();
+    }
+  }
+  return '';
+}
+
+export function extractCleanKycSubmissionFromProfileRow(
+  raw: Record<string, unknown> | null | undefined
+): KycSubmissionSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const sub = raw.kyc_submission;
+  if (!sub || typeof sub !== 'object') return null;
+  const obj = sub as Record<string, unknown>;
+  if (!isValidIdDocumentType(obj.documentType)) return null;
+  if (typeof obj.maskedDocumentNumber !== 'string' || !obj.maskedDocumentNumber.trim()) {
+    return null;
+  }
+  return {
+    documentType: obj.documentType,
+    maskedDocumentNumber: obj.maskedDocumentNumber.trim().slice(0, 30),
+    issuingCountry:
+      typeof obj.issuingCountry === 'string' && obj.issuingCountry.trim()
+        ? obj.issuingCountry.trim().slice(0, 60)
+        : typeof raw.country === 'string' && raw.country.trim()
+          ? raw.country.trim().slice(0, 60)
+          : 'United States',
+    submittedAt:
+      typeof obj.submittedAt === 'number' && Number.isFinite(obj.submittedAt)
+        ? obj.submittedAt
+        : Date.now(),
+    hasFrontPhoto: Boolean(obj.hasFrontPhoto),
+    hasBackPhoto: Boolean(obj.hasBackPhoto),
+    hasDocumentFile: Boolean(obj.hasDocumentFile),
+    frontMime:
+      typeof obj.frontMime === 'string' && obj.frontMime ? obj.frontMime : 'image/jpeg',
+    backMime:
+      typeof obj.backMime === 'string' && obj.backMime ? obj.backMime : 'image/jpeg',
+  };
 }
 
 export function extractAdminHashFromRestRow(
@@ -767,9 +859,104 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
   }
 }
 
+export async function saveUserPasswordHashToSupabaseRest(params: {
+  uid?: string | null;
+  email?: string | null;
+  passwordHash: string;
+}): Promise<boolean> {
+  if (!isServerSupabaseConfigured() || !isValidScryptPasswordHash(params.passwordHash)) {
+    return false;
+  }
+  const cleanId = typeof params.uid === 'string' ? params.uid.trim() : '';
+  const cleanEmail = normalizeEmail(params.email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+  if (!cleanId && !cleanEmail) return false;
+
+  const cleanHash = params.passwordHash.trim();
+  const nowIso = new Date().toISOString();
+
+  try {
+    const matchedRows = new Map<string, Record<string, unknown>>();
+    const queries: Array<Promise<Response | null>> = [];
+    if (cleanId) {
+      queries.push(
+        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email,kyc_submission&limit=5`)
+      );
+    }
+    if (cleanEmail) {
+      const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+      queries.push(
+        supabaseRestFetch(
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=id,email,kyc_submission&limit=10`
+        )
+      );
+    }
+    const responses = await Promise.all(queries);
+    for (const res of responses) {
+      if (!res || !res.ok) continue;
+      const rows = (await res.json().catch(() => null)) as Record<string, unknown>[] | null;
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const id = typeof row.id === 'string' ? row.id.trim() : '';
+        if (id) matchedRows.set(id, row);
+      }
+    }
+
+    const idsToUpdate = Array.from(matchedRows.keys());
+    if (idsToUpdate.length === 0 && cleanId) {
+      idsToUpdate.push(cleanId);
+    }
+    if (idsToUpdate.length === 0) return false;
+
+    const directPatchRes = await supabaseRestFetch(
+      `profiles?id=in.(${encodeInFilter(idsToUpdate)})`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          password_hash: cleanHash,
+          updated_at: nowIso,
+        }),
+      }
+    );
+    if (directPatchRes && directPatchRes.ok) {
+      return true;
+    }
+
+    // Fallback if profiles.password_hash column has not yet been migrated in Supabase:
+    // store _authPasswordHash inside existing kyc_submission JSONB without altering real KYC fields.
+    let anyFallbackSaved = false;
+    for (const targetId of idsToUpdate) {
+      const existingRow = matchedRows.get(targetId);
+      const prevSub =
+        existingRow?.kyc_submission && typeof existingRow.kyc_submission === 'object'
+          ? (existingRow.kyc_submission as Record<string, unknown>)
+          : {};
+      const fallbackRes = await supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          kyc_submission: {
+            ...prevSub,
+            _authPasswordHash: cleanHash,
+          },
+          updated_at: nowIso,
+        }),
+      });
+      if (fallbackRes && fallbackRes.ok) {
+        anyFallbackSaved = true;
+      }
+    }
+    return anyFallbackSaved;
+  } catch {
+    return false;
+  }
+}
+
 export async function ensureUserProfileInSupabaseRest(params: {
   uid: string;
   email: string;
+  passwordHash?: string;
   fullName?: string;
   country?: string;
   role?: string;
@@ -780,6 +967,9 @@ export async function ensureUserProfileInSupabaseRest(params: {
   const cleanId = params.uid.trim();
   const cleanEmail = normalizeEmail(params.email);
   if (!cleanId || !cleanEmail) return null;
+  const validHash = isValidScryptPasswordHash(params.passwordHash)
+    ? params.passwordHash.trim()
+    : '';
 
   const nowMs = Date.now();
   try {
@@ -793,11 +983,19 @@ export async function ensureUserProfileInSupabaseRest(params: {
         | Record<string, unknown>[]
         | null;
       if (Array.isArray(rows) && rows.length > 0) {
-        return pickAuthoritativeProfileRowRest(rows);
+        const primary = pickAuthoritativeProfileRowRest(rows);
+        if (primary && validHash && !extractPasswordHashFromProfileRow(primary)) {
+          await saveUserPasswordHashToSupabaseRest({
+            uid: typeof primary.id === 'string' ? primary.id : cleanId,
+            email: cleanEmail,
+            passwordHash: validHash,
+          }).catch(() => false);
+        }
+        return primary;
       }
     }
 
-    const payload = {
+    const basePayload = {
       id: cleanId,
       email: cleanEmail,
       display_name: (params.fullName || cleanEmail.split('@')[0] || 'Trader').trim().slice(0, 80),
@@ -811,6 +1009,9 @@ export async function ensureUserProfileInSupabaseRest(params: {
       last_seen_at: nowMs,
       updated_at: new Date().toISOString(),
     };
+    const payload = validHash
+      ? { ...basePayload, password_hash: validHash }
+      : basePayload;
     const insertRes = await supabaseRestFetch('profiles?on_conflict=id', {
       method: 'POST',
       headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
@@ -822,6 +1023,25 @@ export async function ensureUserProfileInSupabaseRest(params: {
         | null;
       if (Array.isArray(inserted) && inserted.length > 0) {
         return inserted[0];
+      }
+    }
+
+    if (validHash && (!insertRes || !insertRes.ok)) {
+      const fallbackInsertRes = await supabaseRestFetch('profiles?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+        body: JSON.stringify({
+          ...basePayload,
+          kyc_submission: { _authPasswordHash: validHash },
+        }),
+      });
+      if (fallbackInsertRes && fallbackInsertRes.ok) {
+        const inserted = (await fallbackInsertRes.json().catch(() => null)) as
+          | Record<string, unknown>[]
+          | null;
+        if (Array.isArray(inserted) && inserted.length > 0) {
+          return inserted[0];
+        }
       }
     }
     return null;
@@ -1280,18 +1500,19 @@ export async function updateTraderKycInSupabaseRest(params: {
 
   try {
     const rowIds = new Set<string>();
+    let preservedAuthHash = '';
     const queries: Promise<Response | null>[] = [];
     if (cleanId) {
       rowIds.add(cleanId);
       queries.push(
-        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email&limit=5`)
+        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email,kyc_submission&limit=5`)
       );
     }
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
         supabaseRestFetch(
-          `profiles?email=in.(${encodeInFilter(candidates)})&select=id,email&limit=10`
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=id,email,kyc_submission&limit=10`
         )
       );
     }
@@ -1303,11 +1524,15 @@ export async function updateTraderKycInSupabaseRest(params: {
       for (const row of rows) {
         const id = typeof row.id === 'string' ? row.id.trim() : '';
         if (id) rowIds.add(id);
+        if (!preservedAuthHash && row.kyc_submission && typeof row.kyc_submission === 'object') {
+          const h = (row.kyc_submission as Record<string, unknown>)._authPasswordHash;
+          if (isValidScryptPasswordHash(h)) preservedAuthHash = h.trim();
+        }
       }
     }
     if (canonEmail && canonEmail.endsWith('@gmail.com')) {
       const gmailRes = await supabaseRestFetch(
-        'profiles?email=ilike.*@gmail.com&select=id,email&limit=250'
+        'profiles?email=ilike.*@gmail.com&select=id,email,kyc_submission&limit=250'
       );
       if (gmailRes && gmailRes.ok) {
         const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
@@ -1317,6 +1542,10 @@ export async function updateTraderKycInSupabaseRest(params: {
             const id = typeof row.id === 'string' ? row.id.trim() : '';
             if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
               rowIds.add(id);
+              if (!preservedAuthHash && row.kyc_submission && typeof row.kyc_submission === 'object') {
+                const h = (row.kyc_submission as Record<string, unknown>)._authPasswordHash;
+                if (isValidScryptPasswordHash(h)) preservedAuthHash = h.trim();
+              }
             }
           }
         }
@@ -1331,7 +1560,9 @@ export async function updateTraderKycInSupabaseRest(params: {
       updated_at: new Date().toISOString(),
     };
     if (params.kycSubmission !== undefined && params.kycSubmission !== null) {
-      patchBody.kyc_submission = params.kycSubmission;
+      patchBody.kyc_submission = preservedAuthHash
+        ? { ...params.kycSubmission, _authPasswordHash: preservedAuthHash }
+        : params.kycSubmission;
     }
 
     const patchRes = await supabaseRestFetch(

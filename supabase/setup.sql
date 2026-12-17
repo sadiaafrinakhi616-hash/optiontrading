@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   country text NOT NULL DEFAULT 'BD',
   phone text NOT NULL DEFAULT '',
   date_of_birth text NOT NULL DEFAULT '',
+  password_hash text NOT NULL DEFAULT '',
   kyc_status text NOT NULL DEFAULT 'UNVERIFIED',
   kyc_submission jsonb,
   active_mode text NOT NULL DEFAULT 'DEMO',
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 );
 
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'user';
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '';
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS opened_trade_ids jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS applied_wallet_keys jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_seen_at bigint NOT NULL DEFAULT 0;

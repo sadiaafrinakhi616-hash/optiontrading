@@ -43,6 +43,7 @@ import { type Candle } from '../utils/candles.ts';
 import {
   canonicalizeEmail,
   isOwnerAdminEmail,
+  isValidEmail,
   validateKycPayload,
   validateLoginInput,
   validateSignupInput,
@@ -64,6 +65,7 @@ import {
   restoreOrMergeCloudTraders,
   saveKycDocumentsForUser,
   saveUsersToDisk,
+  setUserPassword,
   toPublicUserProfile,
   touchUserLedger,
   verifyPassword,
@@ -87,12 +89,14 @@ import {
   getAdminEmailOutbox,
   getEmailTransportStatus,
   issueLoginOtpChallenge,
+  issuePasswordResetOtpChallenge,
   issueWithdrawOtpChallenge,
   resendLoginOtpChallenge,
   sendCompleteWithdrawEmail,
   sendDepositCompleteEmail,
   sendPendingWithdrawEmail,
   verifyLoginOtpChallenge,
+  verifyPasswordResetOtpChallenge,
   verifyWithdrawOtpChallenge,
 } from './emailService.ts';
 import {
@@ -185,6 +189,9 @@ import {
 import {
   applyWalletDeltaInSupabaseRest,
   ensureUserProfileInSupabaseRest,
+  extractCleanKycSubmissionFromProfileRow,
+  extractPasswordHashFromProfileRow,
+  extractValidSupabaseHeaderConfig,
   fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchAdminSecurityFromSupabaseRest,
   fetchDailyLeaderboardFromSupabaseRest,
@@ -194,8 +201,10 @@ import {
   getPublicSupabaseClientConfigServer,
   isServerSupabaseConfigured,
   openLiveTradeInSupabaseRest,
+  runWithSupabaseRequestConfig,
   saveAdminSecurityToSupabaseRest,
   savePlatformSettingsToSupabaseRest,
+  saveUserPasswordHashToSupabaseRest,
   settleTradeAtomicInSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
@@ -1744,7 +1753,7 @@ export async function createBrokerApp(
                 .map((row) => ({
                   id: String(row.id),
                   email: String(row.email),
-                  passwordHash: '',
+                  passwordHash: extractPasswordHashFromProfileRow(row as Record<string, unknown>),
                   fullName:
                     typeof row.display_name === 'string' && row.display_name.trim()
                       ? row.display_name
@@ -1756,10 +1765,9 @@ export async function createBrokerApp(
                     row.kyc_status === 'VERIFIED' || row.kyc_status === 'PENDING_REVIEW'
                       ? row.kyc_status
                       : 'UNVERIFIED',
-                  kycSubmission:
-                    row.kyc_submission && typeof row.kyc_submission === 'object'
-                      ? (row.kyc_submission as import('../shared/auth.ts').KycSubmissionSummary)
-                      : null,
+                  kycSubmission: extractCleanKycSubmissionFromProfileRow(
+                    row as Record<string, unknown>
+                  ),
                   demoBalance: Number(row.demo_balance ?? 10000),
                   liveBalance: Number(row.live_balance ?? 0),
                   activeMode: row.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
@@ -1849,6 +1857,13 @@ export async function createBrokerApp(
     }) as (typeof app)[typeof method];
   }
 
+  app.use((req, _res, next) => {
+    runWithSupabaseRequestConfig(
+      extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>),
+      next
+    );
+  });
+
   if (isServerless) {
     app.use((req, _res, next) => {
       req.url = normalizeServerlessApiPath(req.url || '/');
@@ -1868,7 +1883,7 @@ export async function createBrokerApp(
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-User-Authorization, X-Firebase-Id-Token, X-Firebase-Uid, X-Requested-With, X-Admin-Tab-Unlocked'
+          'Content-Type, Authorization, X-User-Authorization, X-Firebase-Id-Token, X-Firebase-Uid, X-Requested-With, X-Admin-Tab-Unlocked, X-Supabase-Url, X-Supabase-Key'
         );
       }
       if (req.method === 'OPTIONS') {
@@ -1976,6 +1991,51 @@ export async function createBrokerApp(
     });
   });
 
+  function mergeSingleSupabaseProfileRow(sbRow: Record<string, unknown> | null | undefined): void {
+    if (
+      !sbRow ||
+      typeof sbRow.id !== 'string' ||
+      typeof sbRow.email !== 'string' ||
+      !sbRow.email.includes('@')
+    ) {
+      return;
+    }
+    restoreOrMergeCloudTraders(
+      [
+        {
+          id: String(sbRow.id),
+          email: String(sbRow.email),
+          passwordHash: extractPasswordHashFromProfileRow(sbRow),
+          fullName:
+            typeof sbRow.display_name === 'string' && sbRow.display_name.trim()
+              ? sbRow.display_name
+              : 'Trader',
+          country: typeof sbRow.country === 'string' ? sbRow.country : 'BD',
+          phone: typeof sbRow.phone === 'string' ? sbRow.phone : '',
+          dateOfBirth: typeof sbRow.date_of_birth === 'string' ? sbRow.date_of_birth : '',
+          kycStatus:
+            sbRow.kyc_status === 'VERIFIED' || sbRow.kyc_status === 'PENDING_REVIEW'
+              ? sbRow.kyc_status
+              : 'UNVERIFIED',
+          kycSubmission: extractCleanKycSubmissionFromProfileRow(sbRow),
+          demoBalance: Number(sbRow.demo_balance ?? 10000),
+          liveBalance: Number(sbRow.live_balance ?? 0),
+          activeMode: sbRow.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
+          ledgerUpdatedAt: Number(sbRow.ledger_updated_at ?? 0) || undefined,
+          depositedMethodIds: Array.isArray(sbRow.deposited_method_ids)
+            ? (sbRow.deposited_method_ids as string[])
+            : [],
+          liveTradesCount:
+            Math.max(0, Math.floor(Number(sbRow.wins ?? 0) || 0)) +
+            Math.max(0, Math.floor(Number(sbRow.losses ?? 0) || 0)) +
+            (Array.isArray(sbRow.pending_live_trades) ? sbRow.pending_live_trades.length : 0),
+          totalTurnover: Math.max(0, Number(sbRow.total_turnover ?? 0) || 0),
+        },
+      ],
+      { allowMissingPasswordHash: true }
+    );
+  }
+
   app.post('/api/auth/signup', async (req, res) => {
     const {
       fullName,
@@ -1998,19 +2058,34 @@ export async function createBrokerApp(
       res.status(400).json({ error: validation.error });
       return;
     }
-    if (findUserByEmail(email)) {
+
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    if (!findUserByEmail(cleanEmail)) {
+      await Promise.race([
+        Promise.all([
+          isServerSupabaseConfigured()
+            ? fetchSingleProfileFromSupabaseRest(undefined, cleanEmail)
+                .then((row) => mergeSingleSupabaseProfileRow(row))
+                .catch(() => {})
+            : Promise.resolve(),
+          hydratePlatformFromCloud().catch(() => {}),
+        ]),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
+    if (findUserByEmail(cleanEmail)) {
       res.status(409).json({
         error:
           'An account with this Gmail/email already exists. You cannot create a second account — please log in instead.',
         code: 'EMAIL_EXISTS',
-        canonicalEmail: canonicalizeEmail(email),
+        canonicalEmail: canonicalizeEmail(cleanEmail),
       });
       return;
     }
 
     const user = createUser({
       fullName,
-      email,
+      email: cleanEmail,
       password,
       country: typeof country === 'string' ? country : undefined,
     });
@@ -2035,16 +2110,26 @@ export async function createBrokerApp(
     await Promise.all([
       syncUserKycFromCloudIfNeeded(user, true),
       Promise.race([
-        ensureUserProfileInSupabaseRest({
-          uid: user.id,
-          email: user.email,
-          fullName: user.fullName,
-          country: user.country,
-          role: 'user',
-          demoBalance: 10000,
-          liveBalance: 0,
-        }).catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        (async () => {
+          const row = await ensureUserProfileInSupabaseRest({
+            uid: user.id,
+            email: user.email,
+            passwordHash: user.passwordHash,
+            fullName: user.fullName,
+            country: user.country,
+            role: 'user',
+            demoBalance: 10000,
+            liveBalance: 0,
+          }).catch(() => null);
+          if (user.passwordHash && (!row || !extractPasswordHashFromProfileRow(row))) {
+            await saveUserPasswordHashToSupabaseRest({
+              uid: typeof row?.id === 'string' ? row.id : user.id,
+              email: user.email,
+              passwordHash: user.passwordHash,
+            }).catch(() => false);
+          }
+        })(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
       ]),
     ]);
     const token = createSessionToken(user.id);
@@ -2067,42 +2152,74 @@ export async function createBrokerApp(
       res.status(400).json({ error: validation.error });
       return;
     }
-    const cleanEmail = typeof email === 'string' ? email : '';
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
     let user = findUserByEmail(cleanEmail);
-    if (!user) {
+    if (!user || !user.passwordHash) {
       await Promise.race([
-        hydratePlatformFromCloud(),
+        (async () => {
+          if (isServerSupabaseConfigured()) {
+            const sbRow = await fetchSingleProfileFromSupabaseRest(undefined, cleanEmail).catch(
+              () => null
+            );
+            mergeSingleSupabaseProfileRow(sbRow);
+          }
+          user = findUserByEmail(cleanEmail);
+          if (!user || !user.passwordHash) {
+            await hydratePlatformFromCloud(true).catch(() => {});
+          }
+        })(),
         new Promise<void>((resolve) => setTimeout(resolve, 2500)),
       ]);
       user = findUserByEmail(cleanEmail);
     } else {
       void hydratePlatformFromCloud().catch(() => {});
     }
+    if (user && !user.passwordHash) {
+      res.status(401).json({
+        error:
+          'No password is saved for this account yet. Sign in with Google below or click "Forgot your password?" to set a password.',
+      });
+      return;
+    }
     if (!user || !verifyPassword(password, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
+    const loggedInUser = user;
 
     if (!getOtpSecuritySettings().loginOtpEnabled) {
       await Promise.all([
-        settleExpiredTradesForAccount(user.account, () => saveUsersToDisk(), undefined, user.id),
+        settleExpiredTradesForAccount(
+          loggedInUser.account,
+          () => saveUsersToDisk(),
+          undefined,
+          loggedInUser.id
+        ),
         Promise.race([
-          syncUserKycFromCloudIfNeeded(user, true).catch(() => {}),
+          syncUserKycFromCloudIfNeeded(loggedInUser, true).catch(() => {}),
           new Promise<void>((resolve) => setTimeout(resolve, 2000)),
         ]),
         Promise.race([
-          fetchUserProfileAndTradesFromSupabaseRest(user.id, user.email)
+          fetchUserProfileAndTradesFromSupabaseRest(loggedInUser.id, loggedInUser.email)
             .then((sbSnap) => {
               if (sbSnap) {
-                applySupabaseSnapshotToUser(user, sbSnap);
+                applySupabaseSnapshotToUser(loggedInUser, sbSnap);
+                if (loggedInUser.passwordHash) {
+                  void saveUserPasswordHashToSupabaseRest({
+                    uid: sbSnap.account.uid || loggedInUser.id,
+                    email: loggedInUser.email,
+                    passwordHash: loggedInUser.passwordHash,
+                  }).catch(() => false);
+                }
               } else {
                 return ensureUserProfileInSupabaseRest({
-                  uid: user.id,
-                  email: user.email,
-                  fullName: user.fullName,
-                  country: user.country,
-                  demoBalance: user.account.demo.balance,
-                  liveBalance: user.account.live.balance,
+                  uid: loggedInUser.id,
+                  email: loggedInUser.email,
+                  passwordHash: loggedInUser.passwordHash,
+                  fullName: loggedInUser.fullName,
+                  country: loggedInUser.country,
+                  demoBalance: loggedInUser.account.demo.balance,
+                  liveBalance: loggedInUser.account.live.balance,
                 });
               }
               return null;
@@ -2111,22 +2228,23 @@ export async function createBrokerApp(
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
         ]),
       ]);
-      const token = createSessionToken(user.id);
-      const rememberToken = rememberMe !== false ? createRememberToken(user.id) : undefined;
+      const token = createSessionToken(loggedInUser.id);
+      const rememberToken =
+        rememberMe !== false ? createRememberToken(loggedInUser.id) : undefined;
       setUserAuthCookies(req, res, token, rememberToken);
       res.json({
         otpRequired: false,
         token,
-        user: toPublicUserProfile(user),
-        state: toAccountState(user.account, user.fullName),
+        user: toPublicUserProfile(loggedInUser),
+        state: toAccountState(loggedInUser.account, loggedInUser.fullName),
       });
       return;
     }
 
     const otpPrompt = await issueLoginOtpChallenge({
-      userId: user.id,
-      fullName: user.fullName,
-      email: user.email,
+      userId: loggedInUser.id,
+      fullName: loggedInUser.fullName,
+      email: loggedInUser.email,
       rememberMe: rememberMe !== false,
     });
     res.json({
@@ -2187,10 +2305,18 @@ export async function createBrokerApp(
           .then((sbSnap) => {
             if (sbSnap) {
               applySupabaseSnapshotToUser(user, sbSnap);
+              if (user.passwordHash) {
+                void saveUserPasswordHashToSupabaseRest({
+                  uid: sbSnap.account.uid || user.id,
+                  email: user.email,
+                  passwordHash: user.passwordHash,
+                }).catch(() => false);
+              }
             } else {
               return ensureUserProfileInSupabaseRest({
                 uid: user.id,
                 email: user.email,
+                passwordHash: user.passwordHash,
                 fullName: user.fullName,
                 country: user.country,
                 demoBalance: user.account.demo.balance,
@@ -2210,6 +2336,98 @@ export async function createBrokerApp(
       token,
       user: toPublicUserProfile(user),
       state: toAccountState(user.account, user.fullName),
+    });
+  });
+
+  app.post('/api/auth/forgot-password/request', async (req, res) => {
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    if (!isValidEmail(rawEmail)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    let user = findUserByEmail(rawEmail);
+    if (!user) {
+      await Promise.race([
+        (async () => {
+          if (isServerSupabaseConfigured()) {
+            const sbRow = await fetchSingleProfileFromSupabaseRest(undefined, rawEmail).catch(
+              () => null
+            );
+            mergeSingleSupabaseProfileRow(sbRow);
+          }
+          user = findUserByEmail(rawEmail);
+          if (!user) {
+            await hydratePlatformFromCloud(true).catch(() => {});
+          }
+        })(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+      user = findUserByEmail(rawEmail);
+    }
+    if (!user) {
+      res.status(404).json({ error: 'No registered account was found with this email address.' });
+      return;
+    }
+    const prompt = await issuePasswordResetOtpChallenge({
+      userId: user.id,
+      fullName: user.fullName,
+      email: user.email,
+    });
+    res.json(prompt);
+  });
+
+  app.post('/api/auth/forgot-password/verify', async (req, res) => {
+    const { challengeToken, otpCode, newPassword, confirmPassword } = req.body ?? {};
+    if (typeof challengeToken !== 'string' || !challengeToken.trim()) {
+      res.status(400).json({ error: 'Missing password reset verification session.' });
+      return;
+    }
+    const cleanNew = typeof newPassword === 'string' ? newPassword : '';
+    const cleanConfirm = typeof confirmPassword === 'string' ? confirmPassword : '';
+    if (cleanNew.length < 8 || cleanNew.length > 128) {
+      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+      return;
+    }
+    if (cleanNew !== cleanConfirm) {
+      res.status(400).json({ error: 'New password and confirmation do not match.' });
+      return;
+    }
+
+    const check = verifyPasswordResetOtpChallenge({ challengeToken, otpCode });
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error });
+      return;
+    }
+
+    let user = findUserById(check.userId) ?? (check.email ? findUserByEmail(check.email) : undefined);
+    if (!user && check.email) {
+      if (isServerSupabaseConfigured()) {
+        const sbRow = await fetchSingleProfileFromSupabaseRest(check.userId, check.email).catch(
+          () => null
+        );
+        mergeSingleSupabaseProfileRow(sbRow);
+      }
+      user = findUserById(check.userId) ?? findUserByEmail(check.email);
+    }
+    if (!user) {
+      res.status(404).json({ error: 'Account was not found.' });
+      return;
+    }
+
+    setUserPassword(user, cleanNew);
+    await Promise.race([
+      saveUserPasswordHashToSupabaseRest({
+        uid: user.id,
+        email: user.email,
+        passwordHash: user.passwordHash,
+      }).catch(() => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2500)),
+    ]);
+
+    res.json({
+      ok: true,
+      email: user.email,
+      message: 'Your password has been updated. You can now log in with your new password.',
     });
   });
 
@@ -4562,7 +4780,7 @@ export async function createBrokerApp(
               {
                 id: String(sbRow.id),
                 email: String(sbRow.email),
-                passwordHash: '',
+                passwordHash: extractPasswordHashFromProfileRow(sbRow),
                 fullName:
                   typeof sbRow.display_name === 'string' && sbRow.display_name.trim()
                     ? sbRow.display_name
@@ -4574,10 +4792,7 @@ export async function createBrokerApp(
                   sbRow.kyc_status === 'VERIFIED' || sbRow.kyc_status === 'PENDING_REVIEW'
                     ? sbRow.kyc_status
                     : 'UNVERIFIED',
-                kycSubmission:
-                  sbRow.kyc_submission && typeof sbRow.kyc_submission === 'object'
-                    ? (sbRow.kyc_submission as import('../shared/auth.ts').KycSubmissionSummary)
-                    : null,
+                kycSubmission: extractCleanKycSubmissionFromProfileRow(sbRow),
                 demoBalance: Number(sbRow.demo_balance ?? 10000),
                 liveBalance: Number(sbRow.live_balance ?? 0),
                 activeMode: sbRow.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',

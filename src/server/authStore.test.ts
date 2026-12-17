@@ -458,3 +458,107 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
   }
 });
 
+test('restoreOrMergeCloudTraders preserves/backfills passwordHash across reloads and setUserPassword updates credentials', async () => {
+  const prevDataDir = process.env.OT_DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-auth-pw-test-'));
+  process.env.OT_DATA_DIR = tmpDir;
+
+  try {
+    const authStore = await import('./authStore');
+    authStore.reloadUsersFromDisk();
+
+    const original = authStore.createUser({
+      fullName: 'Shifat Test',
+      email: 'shifatfx225@gmail.com',
+      password: 'MySecretPassword123!',
+      country: 'Bangladesh',
+    });
+    const savedHash = original.passwordHash;
+    assert.ok(savedHash.includes(':'));
+    assert.equal(authStore.verifyPassword('MySecretPassword123!', savedHash), true);
+
+    // Cloud-hydrated stub with empty passwordHash gets backfilled when cloud provides valid hash
+    const emptyStub = authStore.createUser({
+      fullName: 'Cloud Stub',
+      email: 'cloudstub@gmail.com',
+      password: 'TemporaryPassword1!',
+      country: 'Bangladesh',
+    });
+    emptyStub.passwordHash = '';
+    authStore.saveUsersToDisk();
+
+    authStore.restoreOrMergeCloudTraders(
+      [
+        {
+          id: emptyStub.id,
+          fullName: 'Cloud Stub',
+          email: 'cloudstub@gmail.com',
+          passwordHash: savedHash,
+          country: 'Bangladesh',
+          phone: '',
+          dateOfBirth: '',
+          createdAt: Date.now(),
+          kycStatus: 'UNVERIFIED',
+          kycSubmission: null,
+          demoBalance: 10000,
+          liveBalance: 0,
+        },
+      ],
+      { allowMissingPasswordHash: true }
+    );
+
+    const restoredStub = authStore.findUserByEmail('cloudstub@gmail.com');
+    assert.ok(restoredStub);
+    assert.equal(restoredStub.passwordHash, savedHash);
+    assert.equal(authStore.verifyPassword('MySecretPassword123!', restoredStub.passwordHash), true);
+
+    // Simulated server wipe + cold restore directly from cloud row
+    fs.writeFileSync(path.join(tmpDir, 'users.json'), '[]', 'utf8');
+    authStore.reloadUsersFromDisk();
+    assert.equal(authStore.findUserByEmail('shifatfx225@gmail.com'), undefined);
+
+    authStore.restoreOrMergeCloudTraders(
+      [
+        {
+          id: original.id,
+          fullName: 'Shifat Test',
+          email: 'shifatfx225@gmail.com',
+          passwordHash: savedHash,
+          country: 'Bangladesh',
+          phone: '',
+          dateOfBirth: '',
+          createdAt: original.createdAt,
+          kycStatus: 'UNVERIFIED',
+          kycSubmission: null,
+          demoBalance: 10000,
+          liveBalance: 0,
+        },
+      ],
+      { allowMissingPasswordHash: true }
+    );
+
+    const afterCloudRestore = authStore.findUserByEmail('shifatfx225@gmail.com');
+    assert.ok(afterCloudRestore);
+    assert.equal(
+      authStore.verifyPassword('MySecretPassword123!', afterCloudRestore.passwordHash),
+      true
+    );
+
+    // setUserPassword updates hash cleanly and persists across reload
+    authStore.setUserPassword(afterCloudRestore, 'UpdatedPass456!');
+    authStore.reloadUsersFromDisk();
+    const afterReset = authStore.findUserByEmail('shifatfx225@gmail.com');
+    assert.ok(afterReset);
+    assert.equal(authStore.verifyPassword('MySecretPassword123!', afterReset.passwordHash), false);
+    assert.equal(authStore.verifyPassword('UpdatedPass456!', afterReset.passwordHash), true);
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

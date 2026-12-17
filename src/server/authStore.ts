@@ -426,6 +426,12 @@ export function createUser(params: {
   return user;
 }
 
+export function setUserPassword(user: StoredUser, newPassword: string): StoredUser {
+  user.passwordHash = hashPassword(newPassword);
+  saveUsersToDisk();
+  return user;
+}
+
 export function findOrCreateGoogleUser(params: {
   fullName?: string;
   email: string;
@@ -750,6 +756,10 @@ export function restoreOrMergeCloudTraders(
     }
 
     let userModified = false;
+    if ((!existing.passwordHash || existing.passwordHash.length < 10) && hasValidPasswordHash) {
+      existing.passwordHash = cu.passwordHash;
+      userModified = true;
+    }
     if (cloudKycStatus === 'VERIFIED' && existing.kycStatus !== 'VERIFIED') {
       existing.kycStatus = 'VERIFIED';
       userModified = true;

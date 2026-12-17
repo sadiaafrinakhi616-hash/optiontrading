@@ -1,6 +1,7 @@
 export type EmailAlertKind =
   | 'LOGIN_OTP'
   | 'WITHDRAW_OTP'
+  | 'PASSWORD_RESET_OTP'
   | 'DEPOSIT_COMPLETE'
   | 'PENDING_WITHDRAW'
   | 'COMPLETE_WITHDRAW';
@@ -152,6 +153,39 @@ export function buildLoginOtpEmailContent(params: {
       <p style="margin:14px 0 0;font-size:13px;color:#475569;">This verification code is valid for 5 minutes. Never share this code with anyone.</p>
     `.trim(),
     footerNote: `You received this security email because a sign-in was requested for ${params.email} on Option Trading.`,
+  });
+
+  return { subject, text, html };
+}
+
+export function buildPasswordResetOtpEmailContent(params: {
+  fullName: string;
+  email: string;
+  otpCode: string;
+}): { subject: string; text: string; html: string } {
+  const name = params.fullName.trim() || 'Trader';
+  const subject = 'Password Reset Code - Option Trading';
+  const text = [
+    `Hello ${name},`,
+    '',
+    `Use this 6-digit verification code to reset the password for your Option Trading account (${params.email}):`,
+    '',
+    `OTP Code: ${params.otpCode}`,
+    '',
+    'This code expires in 5 minutes. If you did not request a password reset, you can safely ignore this email.',
+  ].join('\n');
+
+  const html = wrapCleanEmailHtml({
+    title: 'Password Reset Verification',
+    bodyHtml: `
+      <p style="margin:0 0 14px;">Hello ${escapeEmailHtml(name)},</p>
+      <p style="margin:0 0 16px;">Enter the 6-digit verification code below to set a new password for <strong>${escapeEmailHtml(params.email)}</strong>:</p>
+      <div style="margin:18px 0;padding:14px 20px;background-color:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;display:inline-block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:26px;font-weight:700;letter-spacing:6px;color:#0f172a;">
+        ${escapeEmailHtml(params.otpCode)}
+      </div>
+      <p style="margin:14px 0 0;font-size:13px;color:#475569;">This code expires in 5 minutes. Never share this verification code with anyone.</p>
+    `.trim(),
+    footerNote: `You received this security email because a password reset was requested for ${params.email} on Option Trading.`,
   });
 
   return { subject, text, html };

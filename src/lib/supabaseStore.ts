@@ -355,11 +355,21 @@ export function profileRowToCloudRestoredUser(
   const pendingCount = Array.isArray(raw.pending_live_trades) ? raw.pending_live_trades.length : 0;
   const totalTurnover = roundUsd(Math.max(0, toNum(raw.total_turnover, 0)));
 
+  const rawPasswordHash =
+    typeof raw.password_hash === 'string' && raw.password_hash.trim().includes(':')
+      ? raw.password_hash.trim()
+      : raw.kyc_submission &&
+          typeof raw.kyc_submission === 'object' &&
+          typeof (raw.kyc_submission as Record<string, unknown>)._authPasswordHash === 'string' &&
+          String((raw.kyc_submission as Record<string, unknown>)._authPasswordHash).includes(':')
+        ? String((raw.kyc_submission as Record<string, unknown>)._authPasswordHash).trim()
+        : '';
+
   return {
     id,
     fullName,
     email,
-    passwordHash: '',
+    passwordHash: rawPasswordHash,
     country:
       typeof raw.country === 'string' && raw.country.trim() ? raw.country.trim().slice(0, 60) : 'BD',
     phone: typeof raw.phone === 'string' ? raw.phone : '',
@@ -2817,10 +2827,37 @@ export async function syncAdminUsersToSupabase(
   if (!client || traders.length === 0) return { syncedCount: 0 };
 
   try {
-    const existing = await loadUserAccountsFromSupabase();
-    const byId = new Map(existing.map((u) => [u.uid, u]));
-    const byEmail = new Map(existing.map((u) => [canonicalizeEmail(u.email), u]));
-    const byExactEmail = new Map(existing.map((u) => [u.email.trim().toLowerCase(), u]));
+    const { data: rawProfileRows, error: rawLoadError } = await client
+      .from('profiles')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(250);
+    if (rawLoadError && !Array.isArray(rawProfileRows)) {
+      return { syncedCount: 0 };
+    }
+    const consolidatedRows = Array.isArray(rawProfileRows)
+      ? consolidateProfileRowsByEmail(rawProfileRows as Record<string, unknown>[])
+      : [];
+    const byId = new Map<string, CloudRestoredUserAccount>();
+    const byEmail = new Map<string, CloudRestoredUserAccount>();
+    const byExactEmail = new Map<string, CloudRestoredUserAccount>();
+    const rawById = new Map<string, Record<string, unknown>>();
+    const rawByEmail = new Map<string, Record<string, unknown>>();
+    const rawByExactEmail = new Map<string, Record<string, unknown>>();
+
+    for (const row of consolidatedRows) {
+      const parsed = profileRowToUserAccount(row);
+      if (!parsed) continue;
+      const cleanRowEmail = normalizeEmail(parsed.email);
+      byId.set(parsed.uid, parsed);
+      rawById.set(parsed.uid, row);
+      if (cleanRowEmail) {
+        byExactEmail.set(cleanRowEmail, parsed);
+        byEmail.set(canonicalizeEmail(cleanRowEmail), parsed);
+        rawByExactEmail.set(cleanRowEmail, row);
+        rawByEmail.set(canonicalizeEmail(cleanRowEmail), row);
+      }
+    }
 
     const dedupedTraders = new Map<string, AdminUserBackupInput>();
     for (const trader of traders) {
@@ -2842,10 +2879,15 @@ export async function syncAdminUsersToSupabase(
     for (const trader of Array.from(dedupedTraders.values()).slice(0, 250)) {
       const cleanEmail = normalizeEmail(trader.email);
       if (!cleanEmail) continue;
+      const canon = canonicalizeEmail(cleanEmail);
       const prev =
         byId.get(trader.id) ??
         byExactEmail.get(cleanEmail) ??
-        byEmail.get(canonicalizeEmail(cleanEmail));
+        byEmail.get(canon);
+      const prevRow =
+        rawById.get(trader.id) ??
+        rawByExactEmail.get(cleanEmail) ??
+        rawByEmail.get(canon);
       const targetId = prev?.uid || trader.id;
       const prevLedgerAt = prev?.ledgerUpdatedAt ?? 0;
       const incomingLedgerAt = Math.floor(trader.ledgerUpdatedAt ?? 0);
@@ -2888,6 +2930,18 @@ export async function syncAdminUsersToSupabase(
         ? Array.from(new Set([...(prev?.depositedMethodIds ?? []), ...trader.depositedMethodIds])).slice(0, 20)
         : prev?.depositedMethodIds ?? [];
 
+      const prevAuthHash =
+        prevRow?.kyc_submission && typeof prevRow.kyc_submission === 'object'
+          ? (prevRow.kyc_submission as Record<string, unknown>)._authPasswordHash
+          : undefined;
+      const mergedKycSubmission = trader.kycSubmission
+        ? typeof prevAuthHash === 'string' && prevAuthHash
+          ? { ...trader.kycSubmission, _authPasswordHash: prevAuthHash }
+          : trader.kycSubmission
+        : typeof prevAuthHash === 'string' && prevAuthHash
+          ? { _authPasswordHash: prevAuthHash }
+          : null;
+
       const { error } = await client.from('profiles').upsert(
         {
           id: targetId,
@@ -2897,7 +2951,7 @@ export async function syncAdminUsersToSupabase(
           phone: trader.phone || '',
           date_of_birth: trader.dateOfBirth || '',
           kyc_status: trader.kycStatus || 'UNVERIFIED',
-          kyc_submission: trader.kycSubmission ?? null,
+          kyc_submission: mergedKycSubmission,
           active_mode: activeMode,
           demo_balance: demoBalance,
           live_balance: liveBalance,

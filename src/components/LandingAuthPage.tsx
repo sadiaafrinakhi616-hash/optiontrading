@@ -65,6 +65,13 @@ interface LandingAuthPageProps {
     country: string;
     rememberMe: boolean;
   }) => Promise<void>;
+  onRequestPasswordReset?: (email: string) => Promise<OtpChallengePrompt>;
+  onVerifyPasswordReset?: (params: {
+    challengeToken: string;
+    otpCode: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) => Promise<{ email: string; message: string }>;
   onOpenAffiliate?: () => void;
 }
 
@@ -217,6 +224,8 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
   onGoogleLogin,
   onRemoveSavedAccount,
   onSignup,
+  onRequestPasswordReset,
+  onVerifyPasswordReset,
   onOpenAffiliate,
 }) => {
   const [mode, setMode] = useState<AuthMode>(initialMode);
@@ -243,6 +252,13 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotSent, setForgotSent] = useState(false);
+  const [forgotPrompt, setForgotPrompt] = useState<OtpChallengePrompt | null>(null);
+  const [forgotOtp, setForgotOtp] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotError, setForgotError] = useState<string | null>(null);
+  const [forgotDoneMessage, setForgotDoneMessage] = useState<string | null>(null);
 
   const emailInputRef = useRef<HTMLInputElement>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
@@ -996,9 +1012,16 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                     {mode === 'login' && (
                       <button
                         type="button"
+                        data-testid="landing-forgot-password-btn"
                         onClick={() => {
                           setForgotEmail(email);
                           setForgotSent(false);
+                          setForgotPrompt(null);
+                          setForgotOtp('');
+                          setForgotNewPassword('');
+                          setForgotConfirmPassword('');
+                          setForgotError(null);
+                          setForgotDoneMessage(null);
                           setInfoModal('forgot');
                         }}
                         className="text-[#1d9bf0] hover:text-[#4cb5f9] font-medium hover:underline cursor-pointer"
@@ -1218,20 +1241,162 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
 
             {infoModal === 'forgot' && (
               <div className="pt-4 space-y-3 text-xs sm:text-[13px] text-slate-300">
-                {forgotSent ? (
+                {forgotDoneMessage ? (
+                  <div className="space-y-3">
+                    <div
+                      data-testid="forgot-password-success"
+                      className="rounded-lg bg-[#00c853]/10 border border-[#00c853]/30 p-3.5 text-slate-200"
+                    >
+                      {forgotDoneMessage}
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmail(forgotEmail.trim());
+                          setPassword('');
+                          setError(null);
+                          handleSwitchMode('login');
+                          setInfoModal(null);
+                          setTimeout(() => passwordInputRef.current?.focus(), 0);
+                        }}
+                        className="px-4 py-2 rounded-md bg-[#1d9bf0] hover:bg-[#33a6f5] text-white text-xs font-bold cursor-pointer"
+                      >
+                        Back to Login
+                      </button>
+                    </div>
+                  </div>
+                ) : forgotPrompt ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setForgotError(null);
+                      if (!isValidOtpCodeFormat(forgotOtp)) {
+                        setForgotError('Enter the 6-digit verification code sent to your Gmail.');
+                        return;
+                      }
+                      if (forgotNewPassword.length < 8) {
+                        setForgotError('New password must be at least 8 characters.');
+                        return;
+                      }
+                      if (forgotNewPassword !== forgotConfirmPassword) {
+                        setForgotError('Passwords do not match.');
+                        return;
+                      }
+                      if (!onVerifyPasswordReset) return;
+                      setForgotLoading(true);
+                      try {
+                        const result = await onVerifyPasswordReset({
+                          challengeToken: forgotPrompt.challengeToken,
+                          otpCode: normalizeOtpInput(forgotOtp),
+                          newPassword: forgotNewPassword,
+                          confirmPassword: forgotConfirmPassword,
+                        });
+                        setForgotDoneMessage(result.message);
+                      } catch (err) {
+                        setForgotError(
+                          err instanceof Error ? err.message : 'Unable to reset password.'
+                        );
+                      } finally {
+                        setForgotLoading(false);
+                      }
+                    }}
+                    className="space-y-3"
+                  >
+                    {forgotPrompt.deliveryMode === 'SENT' ? (
+                      <div className="rounded-lg bg-[#00c853]/10 border border-[#00c853]/30 p-3 text-slate-200">
+                        We sent a 6-digit password reset code to{' '}
+                        <strong className="text-white">{forgotPrompt.maskedEmail}</strong>. Check your Gmail inbox or spam folder.
+                      </div>
+                    ) : (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/35 p-3 text-amber-100/90 leading-relaxed">
+                        {forgotPrompt.deliveryMode === 'PREVIEW_ONLY'
+                          ? `Email delivery is not configured on this host (${forgotPrompt.maskedEmail}). Sign in with Google above or configure email settings in hosting Environment Variables.`
+                          : `Email delivery issue for ${forgotPrompt.maskedEmail}: ${forgotPrompt.emailError ?? 'Unable to send reset code.'}`}
+                      </div>
+                    )}
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={forgotOtp}
+                      onChange={(e) => setForgotOtp(normalizeOtpInput(e.target.value))}
+                      placeholder="6-digit verification code"
+                      className="w-full h-11 bg-[#161b26] border border-white/[0.15] focus:border-[#1d9bf0] rounded-md px-3.5 text-sm font-mono tracking-widest text-white focus:outline-none"
+                    />
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={forgotNewPassword}
+                      onChange={(e) => setForgotNewPassword(e.target.value)}
+                      placeholder="New password (min 8 characters)"
+                      className="w-full h-11 bg-[#161b26] border border-white/[0.15] focus:border-[#1d9bf0] rounded-md px-3.5 text-sm text-white focus:outline-none"
+                    />
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={forgotConfirmPassword}
+                      onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                      placeholder="Confirm new password"
+                      className="w-full h-11 bg-[#161b26] border border-white/[0.15] focus:border-[#1d9bf0] rounded-md px-3.5 text-sm text-white focus:outline-none"
+                    />
+                    {forgotError && (
+                      <div className="text-xs text-[#ff6b81] bg-[#ff1744]/10 border border-[#ff1744]/30 rounded-md px-3 py-2">
+                        {forgotError}
+                      </div>
+                    )}
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForgotPrompt(null);
+                          setForgotError(null);
+                        }}
+                        className="px-4 py-2 rounded-md bg-white/[0.06] text-slate-300 text-xs font-semibold cursor-pointer"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={forgotLoading}
+                        className="px-4 py-2 rounded-md bg-[#1d9bf0] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {forgotLoading ? 'Updating...' : 'Update Password'}
+                      </button>
+                    </div>
+                  </form>
+                ) : forgotSent ? (
                   <div className="rounded-lg bg-[#00c853]/10 border border-[#00c853]/30 p-3.5 text-slate-200">
-                    If <strong className="text-white">{forgotEmail}</strong> is registered with Option Trading, you can use Google Sign-In above for instant verified access or contact broker support to reset your password.
+                    If <strong className="text-white">{forgotEmail}</strong> is registered with Option Trading, you can use Google Sign-In above for instant verified access or contact support to reset your password.
                   </div>
                 ) : (
                   <form
-                    onSubmit={(e) => {
+                    onSubmit={async (e) => {
                       e.preventDefault();
-                      setForgotSent(true);
+                      setForgotError(null);
+                      if (!onRequestPasswordReset) {
+                        setForgotSent(true);
+                        return;
+                      }
+                      setForgotLoading(true);
+                      try {
+                        const prompt = await onRequestPasswordReset(forgotEmail.trim());
+                        setForgotPrompt(prompt);
+                      } catch (err) {
+                        setForgotError(
+                          err instanceof Error ? err.message : 'Unable to send password reset code.'
+                        );
+                      } finally {
+                        setForgotLoading(false);
+                      }
                     }}
                     className="space-y-3"
                   >
                     <p className="text-slate-400">
-                      Enter your registered Gmail address to check recovery options or sign in directly using Google above.
+                      Enter your registered Gmail/email address to receive a 6-digit password reset code, or use Google Sign-In above.
                     </p>
                     <input
                       type="email"
@@ -1241,6 +1406,11 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                       placeholder="yourname@gmail.com"
                       className="w-full h-11 bg-[#161b26] border border-white/[0.15] focus:border-[#1d9bf0] rounded-md px-3.5 text-sm text-white focus:outline-none"
                     />
+                    {forgotError && (
+                      <div className="text-xs text-[#ff6b81] bg-[#ff1744]/10 border border-[#ff1744]/30 rounded-md px-3 py-2">
+                        {forgotError}
+                      </div>
+                    )}
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
@@ -1251,9 +1421,11 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                       </button>
                       <button
                         type="submit"
-                        className="px-4 py-2 rounded-md bg-[#1d9bf0] text-white text-xs font-bold cursor-pointer"
+                        disabled={forgotLoading}
+                        data-testid="forgot-password-continue-btn"
+                        className="px-4 py-2 rounded-md bg-[#1d9bf0] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
                       >
-                        Continue
+                        {forgotLoading ? 'Sending...' : 'Send Reset Code'}
                       </button>
                     </div>
                   </form>

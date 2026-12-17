@@ -866,6 +866,15 @@ export default function App() {
     if (firebaseUidRef.current && !headers.has('X-Firebase-Uid')) {
       headers.set('X-Firebase-Uid', firebaseUidRef.current);
     }
+    const sbCfg = getSupabaseConfig();
+    if (sbCfg.configured && sbCfg.url && sbCfg.anonKey) {
+      if (!headers.has('X-Supabase-Url')) {
+        headers.set('X-Supabase-Url', sbCfg.url);
+      }
+      if (!headers.has('X-Supabase-Key')) {
+        headers.set('X-Supabase-Key', sbCfg.anonKey);
+      }
+    }
     return fetch(resolveApiUrl(url), {
       ...init,
       headers,
@@ -4201,6 +4210,59 @@ export default function App() {
     };
   };
 
+  const handleRequestPasswordReset = async (email: string): Promise<OtpChallengePrompt> => {
+    const res = await apiAuthFetchWithRetry('/api/auth/forgot-password/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const parsed = await parseApiResponse<Partial<OtpChallengePrompt> & { error?: string }>(
+      res,
+      'Unable to start password reset.'
+    );
+    const json = parsed.data;
+    if (!parsed.ok || !json?.challengeToken || !json.maskedEmail) {
+      throw new Error(parsed.error ?? 'Unable to start password reset.');
+    }
+    return {
+      challengeToken: json.challengeToken,
+      maskedEmail: json.maskedEmail,
+      expiresInSeconds: json.expiresInSeconds ?? 300,
+      resendCooldownSeconds: json.resendCooldownSeconds ?? 30,
+      deliveryMode: json.deliveryMode ?? 'PREVIEW_ONLY',
+      provider: json.provider ?? 'NONE',
+      emailError: json.emailError,
+    };
+  };
+
+  const handleVerifyPasswordReset = async (params: {
+    challengeToken: string;
+    otpCode: string;
+    newPassword: string;
+    confirmPassword: string;
+  }): Promise<{ email: string; message: string }> => {
+    const res = await apiAuthFetchWithRetry('/api/auth/forgot-password/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const parsed = await parseApiResponse<{
+      ok?: boolean;
+      email?: string;
+      message?: string;
+      error?: string;
+    }>(res, 'Unable to update password.');
+    if (!parsed.ok || !parsed.data?.ok) {
+      throw new Error(parsed.error ?? 'Unable to update password.');
+    }
+    return {
+      email: parsed.data.email ?? '',
+      message:
+        parsed.data.message ??
+        'Your password has been updated. You can now log in with your new password.',
+    };
+  };
+
   const handleRemoveSavedAccount = useCallback((userId: string) => {
     setSavedAccounts(removeSavedAccount(userId));
   }, []);
@@ -4478,6 +4540,7 @@ export default function App() {
     setAdminEmailStatus(null);
     setAdminEmailOutbox([]);
     setUser(null);
+    setAuthMode('login');
     setDemoAccessGranted(false);
     setActiveTab('trade');
     void refreshWalletRequests();
@@ -5662,6 +5725,8 @@ export default function App() {
         onGoogleLogin={handleGoogleLogin}
         onRemoveSavedAccount={handleRemoveSavedAccount}
         onSignup={handleSignup}
+        onRequestPasswordReset={handleRequestPasswordReset}
+        onVerifyPasswordReset={handleVerifyPasswordReset}
         onOpenAffiliate={() => navigateToPath('/affiliate')}
       />
     );

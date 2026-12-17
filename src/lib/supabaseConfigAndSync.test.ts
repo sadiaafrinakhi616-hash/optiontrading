@@ -15,7 +15,14 @@ import {
   profileRowToCloudRestoredUser,
   profileRowToUserAccount,
 } from './supabaseStore.ts';
-import { extractAdminHashFromRestRow } from '../server/supabaseRest.ts';
+import {
+  extractAdminHashFromRestRow,
+  extractCleanKycSubmissionFromProfileRow,
+  extractPasswordHashFromProfileRow,
+  extractValidSupabaseHeaderConfig,
+  getServerSupabaseConfig,
+  runWithSupabaseRequestConfig,
+} from '../server/supabaseRest.ts';
 import { shouldBackfillUntradedCloudBalance } from '../shared/firestorePayload.ts';
 
 test('DEFAULT_SUPABASE_URL points to the configured project and getSupabaseConfig handles default fallback cleanly', () => {
@@ -44,6 +51,7 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
     'p_idempotency_key text DEFAULT NULL',
     'CREATE OR REPLACE FUNCTION public.sync_user_session_state_atomic(',
     'ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;',
+    'password_hash text NOT NULL DEFAULT \'\'',
     'AND jsonb_array_length(coalesce(v_profile.opened_trade_ids, \'[]\'::jsonb)) = 0',
     'AND NOT EXISTS (SELECT 1 FROM public.trades t WHERE t.user_id = v_target_user_id)',
   ];
@@ -343,6 +351,66 @@ test('profileRowToUserAccount and profileRowToCloudRestoredUser populate liveTra
   assert.equal(cloudUser.liveTradesCount, 235);
   assert.equal(cloudUser.totalTurnover, 39450.5);
 });
+
+test('extractPasswordHashFromProfileRow, extractCleanKycSubmissionFromProfileRow, and request-scoped Supabase headers work cleanly', () => {
+  const validHash = `${'a'.repeat(32)}:${'b'.repeat(128)}`;
+  assert.equal(
+    extractPasswordHashFromProfileRow({
+      password_hash: validHash,
+      kyc_submission: { _authPasswordHash: `${'c'.repeat(32)}:${'d'.repeat(128)}` },
+    }),
+    validHash
+  );
+
+  assert.equal(
+    extractPasswordHashFromProfileRow({
+      password_hash: '',
+      kyc_submission: { _authPasswordHash: validHash },
+    }),
+    validHash
+  );
+
+  assert.equal(
+    extractCleanKycSubmissionFromProfileRow({
+      kyc_submission: { _authPasswordHash: validHash },
+    }),
+    null
+  );
+
+  const cleanKyc = extractCleanKycSubmissionFromProfileRow({
+    kyc_submission: {
+      documentType: 'national_id',
+      maskedDocumentNumber: '••••1234',
+      issuingCountry: 'Bangladesh',
+      submittedAt: 1700000000000,
+      hasFrontPhoto: true,
+      hasBackPhoto: true,
+      _authPasswordHash: validHash,
+    },
+  });
+  assert.ok(cleanKyc);
+  assert.equal(cleanKyc.maskedDocumentNumber, '••••1234');
+  assert.equal('_authPasswordHash' in (cleanKyc as unknown as Record<string, unknown>), false);
+
+  // Header validation rejects non-supabase.co URLs and accepts valid project headers
+  assert.equal(
+    extractValidSupabaseHeaderConfig({
+      'x-supabase-url': 'https://evil.example.com',
+      'x-supabase-key': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_validlen',
+    }),
+    null
+  );
+
+  const validCfg = extractValidSupabaseHeaderConfig({
+    'x-supabase-url': 'https://syzsbptsqwsjvbkmqmkm.supabase.co/',
+    'x-supabase-key': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_validlen',
+  });
+  assert.ok(validCfg);
+  const inside = runWithSupabaseRequestConfig(validCfg, () => getServerSupabaseConfig());
+  assert.equal(inside.configured, true);
+  assert.equal(inside.url, 'https://syzsbptsqwsjvbkmqmkm.supabase.co');
+});
+
 
 
 
