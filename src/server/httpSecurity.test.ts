@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildClearCookieHeaders,
   buildCookieHeader,
   isAllowedCorsOrigin,
   isHttpsRequest,
@@ -57,6 +58,14 @@ test('buildCookieHeader emits Partitioned SameSite=None Secure cookies on HTTPS 
   assert.match(localCookie, /SameSite=Lax/);
   assert.doesNotMatch(localCookie, /Secure/);
   assert.doesNotMatch(localCookie, /Max-Age=/);
+});
+
+test('buildClearCookieHeaders expires partitioned, unpartitioned SameSite=None, and SameSite=Lax variants', () => {
+  const httpsCleared = buildClearCookieHeaders({ name: 'ot_session', isHttps: true });
+  assert.equal(httpsCleared.length, 3);
+  assert.ok(httpsCleared.some((h) => /SameSite=None/.test(h) && /Partitioned/.test(h) && /Max-Age=0/.test(h)));
+  assert.ok(httpsCleared.some((h) => /SameSite=None/.test(h) && !/Partitioned/.test(h) && /Max-Age=0/.test(h)));
+  assert.ok(httpsCleared.some((h) => /SameSite=Lax/.test(h) && /Max-Age=0/.test(h)));
 });
 
 test('isSameOriginMutation validates comma-separated proxy hosts and blocks cross-origin CSRF', () => {

@@ -458,6 +458,53 @@ test('mergeCloudUserAccountIntoLocal and mergeCloudUserSubcollectionsIntoLocal p
   }
 });
 
+test('revokeUserSessions invalidates existing session and remember tokens across reloads while allowing new login tokens', async () => {
+  const prevDataDir = process.env.OT_DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-auth-revoke-test-'));
+  process.env.OT_DATA_DIR = tmpDir;
+
+  try {
+    const authStore = await import('./authStore');
+    authStore.reloadUsersFromDisk();
+
+    const user = authStore.createUser({
+      fullName: 'Logout Session Tester',
+      email: 'logouttester@gmail.com',
+      password: 'Password123!',
+      country: 'Bangladesh',
+    });
+
+    const oldSession = authStore.createSessionToken(user.id, 1_700_000_000_000);
+    const oldRemember = authStore.createRememberToken(user.id, 1_700_000_000_000);
+    assert.equal(authStore.verifySessionToken(oldSession), user.id);
+    assert.equal(authStore.verifyRememberToken(oldRemember), user.id);
+
+    // Logout even within the same millisecond revokes all previously issued tokens
+    const revokedAt = authStore.revokeUserSessions(user.id, 1_700_000_000_000);
+    assert.ok(typeof revokedAt === 'number' && revokedAt >= 1_700_000_000_000);
+    assert.equal(authStore.verifySessionToken(oldSession), null);
+    assert.equal(authStore.verifyRememberToken(oldRemember), null);
+
+    // Revocation survives disk reload
+    authStore.reloadUsersFromDisk();
+    assert.equal(authStore.verifySessionToken(oldSession), null);
+    assert.equal(authStore.verifyRememberToken(oldRemember), null);
+
+    // Subsequent explicit login issues a fresh token that validates immediately
+    const freshSession = authStore.createSessionToken(user.id, 1_700_000_000_000);
+    const freshRemember = authStore.createRememberToken(user.id, 1_700_000_000_000);
+    assert.equal(authStore.verifySessionToken(freshSession), user.id);
+    assert.equal(authStore.verifyRememberToken(freshRemember), user.id);
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('restoreOrMergeCloudTraders preserves/backfills passwordHash across reloads and setUserPassword updates credentials', async () => {
   const prevDataDir = process.env.OT_DATA_DIR;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-auth-pw-test-'));

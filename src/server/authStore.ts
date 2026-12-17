@@ -64,6 +64,7 @@ export interface StoredUser {
   kycStatus: KycStatus;
   kycSubmission: KycSubmissionSummary | null;
   kycFiles: StoredKycFiles | null;
+  sessionValidAfter?: number;
   account: UserAccountData;
 }
 
@@ -191,8 +192,51 @@ export function verifySignedTokenPayload(token: string): Record<string, unknown>
   }
 }
 
-export function createSessionToken(userId: string): string {
-  return signTokenPayload({ uid: userId, kind: 'session', exp: Date.now() + SESSION_TTL_MS });
+export function isUserSessionTokenActive(
+  user: Pick<StoredUser, 'sessionValidAfter'> | undefined,
+  parsedPayload: Record<string, unknown>
+): boolean {
+  const validAfter =
+    user && typeof user.sessionValidAfter === 'number' && Number.isFinite(user.sessionValidAfter)
+      ? user.sessionValidAfter
+      : 0;
+  if (validAfter <= 0) return true;
+  const iat = parsedPayload.iat;
+  return typeof iat === 'number' && Number.isFinite(iat) && iat >= validAfter;
+}
+
+export function revokeUserSessions(
+  userId: string,
+  nowMs = Date.now(),
+  options: { save?: boolean } = { save: true }
+): number | null {
+  const user = findUserById(userId);
+  if (!user) return null;
+  const prev =
+    typeof user.sessionValidAfter === 'number' && Number.isFinite(user.sessionValidAfter)
+      ? user.sessionValidAfter
+      : 0;
+  const nextValidAfter = Math.max(prev + 1, nowMs + 1);
+  user.sessionValidAfter = nextValidAfter;
+  if (options.save !== false) {
+    saveUsersToDisk();
+  }
+  return nextValidAfter;
+}
+
+export function createSessionToken(userId: string, issuedAtMs = Date.now()): string {
+  const user = findUserById(userId);
+  const minValid =
+    user && typeof user.sessionValidAfter === 'number' && Number.isFinite(user.sessionValidAfter)
+      ? user.sessionValidAfter
+      : 0;
+  const iat = Math.max(issuedAtMs, minValid);
+  return signTokenPayload({
+    uid: userId,
+    kind: 'session',
+    iat,
+    exp: Date.now() + SESSION_TTL_MS,
+  });
 }
 
 export function verifySessionToken(token: string): string | null {
@@ -204,13 +248,28 @@ export function verifySessionToken(token: string): string | null {
     parsed.exp > Date.now() &&
     (parsed.kind === undefined || parsed.kind === 'session')
   ) {
+    const user = findUserById(parsed.uid);
+    if (user && !isUserSessionTokenActive(user, parsed)) {
+      return null;
+    }
     return parsed.uid;
   }
   return null;
 }
 
-export function createRememberToken(userId: string): string {
-  return signTokenPayload({ uid: userId, kind: 'remember', exp: Date.now() + REMEMBER_TTL_MS });
+export function createRememberToken(userId: string, issuedAtMs = Date.now()): string {
+  const user = findUserById(userId);
+  const minValid =
+    user && typeof user.sessionValidAfter === 'number' && Number.isFinite(user.sessionValidAfter)
+      ? user.sessionValidAfter
+      : 0;
+  const iat = Math.max(issuedAtMs, minValid);
+  return signTokenPayload({
+    uid: userId,
+    kind: 'remember',
+    iat,
+    exp: Date.now() + REMEMBER_TTL_MS,
+  });
 }
 
 export function verifyRememberToken(token: string): string | null {
@@ -222,6 +281,10 @@ export function verifyRememberToken(token: string): string | null {
     typeof parsed.exp === 'number' &&
     parsed.exp > Date.now()
   ) {
+    const user = findUserById(parsed.uid);
+    if (user && !isUserSessionTokenActive(user, parsed)) {
+      return null;
+    }
     return parsed.uid;
   }
   return null;

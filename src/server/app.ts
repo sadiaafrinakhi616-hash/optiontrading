@@ -63,6 +63,7 @@ import {
   mergeQuotexUsersIntoLocal,
   readKycFileForUser,
   restoreOrMergeCloudTraders,
+  revokeUserSessions,
   saveKycDocumentsForUser,
   saveUsersToDisk,
   setUserPassword,
@@ -122,6 +123,7 @@ import {
 } from './diskStorage.ts';
 import { resolveFirebaseConfigPath, resolveServerDataDir } from './dataDir.ts';
 import {
+  buildClearCookieHeaders,
   buildCookieHeader,
   isAllowedCorsOrigin,
   isHttpsRequest,
@@ -1240,24 +1242,12 @@ export async function createBrokerApp(
 
   function clearUserAuthCookies(req: express.Request, res: express.Response): void {
     const isHttps = checkRequestIsHttps(req);
-    res.append(
-      'Set-Cookie',
-      buildCookieHeader({
-        name: 'ot_session',
-        value: '',
-        isHttps,
-        maxAgeSeconds: 0,
-      })
-    );
-    res.append(
-      'Set-Cookie',
-      buildCookieHeader({
-        name: 'ot_remember',
-        value: '',
-        isHttps,
-        maxAgeSeconds: 0,
-      })
-    );
+    for (const header of buildClearCookieHeaders({ name: 'ot_session', isHttps })) {
+      res.append('Set-Cookie', header);
+    }
+    for (const header of buildClearCookieHeaders({ name: 'ot_remember', isHttps })) {
+      res.append('Set-Cookie', header);
+    }
   }
 
   function setAdminSessionCookie(req: express.Request, res: express.Response, token: string): void {
@@ -2542,6 +2532,34 @@ export async function createBrokerApp(
   });
 
   app.post('/api/auth/logout', (req, res) => {
+    const revokedUserIds = new Set<string>();
+    const resolved = resolveSessionUser(req);
+    if (resolved.user) {
+      revokedUserIds.add(resolved.user.id);
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const candidateSessionTokens = [
+      typeof req.headers['x-user-authorization'] === 'string' &&
+      req.headers['x-user-authorization'].startsWith('Bearer ')
+        ? req.headers['x-user-authorization'].slice(7).trim()
+        : '',
+      typeof req.headers.authorization === 'string' &&
+      req.headers.authorization.startsWith('Bearer ')
+        ? req.headers.authorization.slice(7).trim()
+        : '',
+      cookies.ot_session ?? '',
+    ].filter(Boolean);
+    for (const tok of candidateSessionTokens) {
+      const uid = verifySessionToken(tok);
+      if (uid) revokedUserIds.add(uid);
+    }
+    if (cookies.ot_remember) {
+      const uid = verifyRememberToken(cookies.ot_remember);
+      if (uid) revokedUserIds.add(uid);
+    }
+    for (const uid of revokedUserIds) {
+      revokeUserSessions(uid);
+    }
     clearUserAuthCookies(req, res);
     res.json({
       ok: true,

@@ -72,6 +72,29 @@ export function buildCookieHeader(params: {
   return attrs.join('; ');
 }
 
+export function buildClearCookieHeaders(params: {
+  name: string;
+  isHttps: boolean;
+}): string[] {
+  const headers = [
+    buildCookieHeader({
+      name: params.name,
+      value: '',
+      isHttps: false,
+      maxAgeSeconds: 0,
+    }),
+    buildCookieHeader({
+      name: params.name,
+      value: '',
+      isHttps: true,
+      maxAgeSeconds: 0,
+    }),
+    // Unpartitioned SameSite=None; Secure variant in case legacy/proxy cookies were set without Partitioned
+    `${params.name}=; Path=/; HttpOnly; SameSite=None; Max-Age=0; Secure`,
+  ];
+  return params.isHttps ? [headers[1], headers[2], headers[0]] : [headers[0], headers[1], headers[2]];
+}
+
 export function isAllowedCorsOrigin(
   originHeader: string | undefined,
   allowedEntries: readonly string[]
