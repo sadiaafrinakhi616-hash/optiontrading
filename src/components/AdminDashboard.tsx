@@ -201,7 +201,9 @@ interface MethodDraft {
   minAmount: string;
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
+const MAX_DIRECT_QR_DATA_URL_LENGTH = 480_000;
+
+function readRawFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -213,6 +215,58 @@ function readFileAsDataUrl(file: File): Promise<string> {
     };
     reader.onerror = () => reject(new Error('Could not read selected image.'));
     reader.readAsDataURL(file);
+  });
+}
+
+async function readQrImageAsDataUrl(file: File): Promise<string> {
+  const raw = await readRawFileAsDataUrl(file);
+  if (raw.length <= MAX_DIRECT_QR_DATA_URL_LENGTH) {
+    return raw;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 820;
+        const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+        const width = Math.max(64, Math.round((img.width || maxDim) * scale));
+        const height = Math.max(64, Math.round((img.height || maxDim) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(raw);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const pngOut = canvas.toDataURL('image/png');
+        if (pngOut.length <= MAX_DIRECT_QR_DATA_URL_LENGTH) {
+          resolve(pngOut);
+          return;
+        }
+        const webpOut = canvas.toDataURL('image/webp', 0.92);
+        if (webpOut.startsWith('data:image/webp') && webpOut.length <= MAX_DIRECT_QR_DATA_URL_LENGTH) {
+          resolve(webpOut);
+          return;
+        }
+        const jpg90 = canvas.toDataURL('image/jpeg', 0.9);
+        if (jpg90.length <= MAX_DIRECT_QR_DATA_URL_LENGTH) {
+          resolve(jpg90);
+          return;
+        }
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      } catch {
+        resolve(raw);
+      }
+    };
+    img.onerror = () => resolve(raw);
+    img.src = raw;
   });
 }
 
@@ -687,6 +741,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     syncMethodDraftsOnly(paymentMethods);
+    setFailedScannerIds({});
   }, [paymentMethods, syncMethodDraftsOnly]);
 
   useEffect(() => {
@@ -2875,6 +2930,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const data = await readAdminJson<{
         error?: string;
+        cloudSynced?: boolean;
         paymentMethods?: PaymentMethodConfig[];
       }>(res, 'Failed to update payment method.');
       if (!data.paymentMethods) {
@@ -2882,19 +2938,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       syncMethodDrafts(data.paymentMethods, syncEditedMethodDraft ? [id] : []);
       onPaymentMethodsUpdatedRef.current(data.paymentMethods);
-      if (isCloudAdmin) {
+      const sbConfigured = getSupabaseConfig().configured;
+      const canSyncSupabase = sbConfigured && (isCloudAdmin || cloudDbConnected);
+      let syncedToCloud = Boolean(data.cloudSynced);
+      let sbSyncError: string | undefined;
+      if (canSyncSupabase) {
         const idx = data.paymentMethods.findIndex((m) => m.id === id);
         if (idx >= 0) {
-          await savePaymentMethodToSupabase(data.paymentMethods[idx], idx);
-          await markServerCloudSynced(adminToken, { payment: true });
-          setCloudLastSyncedAt(Date.now());
+          const sbRes = await savePaymentMethodToSupabase(data.paymentMethods[idx], idx);
+          if (sbRes.ok) {
+            syncedToCloud = true;
+          } else {
+            sbSyncError = sbRes.error;
+          }
         }
+      }
+      if (syncedToCloud) {
+        await markServerCloudSynced(adminToken, { payment: true });
+        setCloudLastSyncedAt(Date.now());
       }
       await onWalletUpdated();
       setActionMsg(
-        isCloudAdmin
-          ? `${successMessage} (Synced to Supabase)`
-          : `${successMessage} Connect Supabase DB to keep changes across updates.`
+        syncedToCloud
+          ? `${successMessage} (Saved & synced to Supabase)`
+          : sbConfigured && sbSyncError
+            ? `${successMessage} (Saved locally; Supabase sync notice: ${sbSyncError})`
+            : `${successMessage} (Saved permanently on server)`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to update payment method.');
@@ -2940,6 +3009,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       let latestMethods = paymentMethods;
       const savedIds: string[] = [];
+      let serverCloudSynced = false;
       for (const method of dirty) {
         const draft = methodDrafts[method.id];
         if (!draft) continue;
@@ -2959,26 +3029,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
         const data = await readAdminJson<{
           error?: string;
+          cloudSynced?: boolean;
           paymentMethods?: PaymentMethodConfig[];
         }>(res, `Failed to save ${method.label}.`);
         if (!data.paymentMethods) {
           throw new Error(data.error ?? `Failed to save ${method.label}.`);
         }
         latestMethods = data.paymentMethods;
+        if (data.cloudSynced) serverCloudSynced = true;
         savedIds.push(method.id);
       }
       syncMethodDrafts(latestMethods, savedIds);
       onPaymentMethodsUpdatedRef.current(latestMethods);
-      if (isCloudAdmin) {
-        await syncAllPaymentMethodsToSupabase(latestMethods);
+      const sbConfigured = getSupabaseConfig().configured;
+      const canSyncSupabase = sbConfigured && (isCloudAdmin || cloudDbConnected);
+      let syncedToCloud = serverCloudSynced;
+      let sbSyncError: string | undefined;
+      if (canSyncSupabase) {
+        const sbRes = await syncAllPaymentMethodsToSupabase(latestMethods);
+        if (sbRes.ok) {
+          syncedToCloud = true;
+        } else {
+          sbSyncError = sbRes.error;
+        }
+      }
+      if (syncedToCloud) {
         await markServerCloudSynced(adminToken, { payment: true });
         setCloudLastSyncedAt(Date.now());
       }
       await onWalletUpdated();
       setActionMsg(
-        isCloudAdmin
+        syncedToCloud
           ? `Saved & synced updated deposit addresses for ${savedIds.length} payment method(s) to Supabase.`
-          : `Saved updated deposit addresses for ${savedIds.length} payment method(s). Connect Supabase DB to keep them across updates.`
+          : sbConfigured && sbSyncError
+            ? `Saved ${savedIds.length} method(s) locally (Supabase sync notice: ${sbSyncError}).`
+            : `Saved updated deposit addresses for ${savedIds.length} payment method(s) permanently.`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to save all modified methods.');
@@ -2989,12 +3074,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleUploadMethodScanner = async (method: PaymentMethodConfig, file: File) => {
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      const dataUrl = await readQrImageAsDataUrl(file);
       setFailedScannerIds((prev) => ({ ...prev, [method.id]: false }));
       await patchPaymentMethod(
         method.id,
         { scannerDataUrl: dataUrl },
-        `Custom QR scanner uploaded for ${method.label}.`
+        `Exact QR scanner uploaded and locked for ${method.label}.`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Could not read scanner image.');
@@ -3030,6 +3115,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const data = await readAdminJson<{
         error?: string;
+        cloudSynced?: boolean;
         method?: PaymentMethodConfig;
         paymentMethods?: PaymentMethodConfig[];
       }>(res, 'Failed to add payment method.');
@@ -3038,8 +3124,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       syncMethodDrafts(data.paymentMethods, data.method ? [data.method.id] : []);
       onPaymentMethodsUpdatedRef.current(data.paymentMethods);
-      if (isCloudAdmin && data.method) {
-        await savePaymentMethodToSupabase(data.method, data.paymentMethods.length - 1);
+      const sbConfigured = getSupabaseConfig().configured;
+      const canSyncSupabase = sbConfigured && (isCloudAdmin || cloudDbConnected);
+      let syncedToCloud = Boolean(data.cloudSynced);
+      let sbSyncError: string | undefined;
+      if (canSyncSupabase && data.method) {
+        const sbRes = await savePaymentMethodToSupabase(
+          data.method,
+          data.paymentMethods.length - 1
+        );
+        if (sbRes.ok) {
+          syncedToCloud = true;
+        } else {
+          sbSyncError = sbRes.error;
+        }
+      }
+      if (syncedToCloud) {
         await markServerCloudSynced(adminToken, { payment: true });
         setCloudLastSyncedAt(Date.now());
       }
@@ -3056,9 +3156,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setMethodCategoryFilter('ALL');
       setMethodSearch('');
       setActionMsg(
-        isCloudAdmin
+        syncedToCloud
           ? `Added & synced new payment method "${data.method?.label ?? 'Custom'}" to Supabase.`
-          : `Added new payment method "${data.method?.label ?? 'Custom'}". Connect Supabase DB to keep it across updates.`
+          : sbConfigured && sbSyncError
+            ? `Added "${data.method?.label ?? 'Custom'}" locally (Supabase sync notice: ${sbSyncError}).`
+            : `Added new payment method "${data.method?.label ?? 'Custom'}" permanently.`
       );
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Unable to create payment method.');
@@ -3082,6 +3184,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const data = await readAdminJson<{
         error?: string;
+        cloudSynced?: boolean;
         paymentMethods?: PaymentMethodConfig[];
       }>(res, 'Failed to delete payment method.');
       if (!data.paymentMethods) {
@@ -3089,8 +3192,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       syncMethodDrafts(data.paymentMethods);
       onPaymentMethodsUpdatedRef.current(data.paymentMethods);
-      if (isCloudAdmin && method.kind === 'CUSTOM') {
-        await deletePaymentMethodFromSupabase(method.id);
+      const sbConfigured = getSupabaseConfig().configured;
+      const canSyncSupabase = sbConfigured && (isCloudAdmin || cloudDbConnected);
+      let syncedToCloud = Boolean(data.cloudSynced);
+      if (canSyncSupabase && method.kind === 'CUSTOM') {
+        const sbRes = await deletePaymentMethodFromSupabase(method.id);
+        if (sbRes.ok) {
+          syncedToCloud = true;
+        }
+      }
+      if (syncedToCloud) {
         await markServerCloudSynced(adminToken, { payment: true });
         setCloudLastSyncedAt(Date.now());
       }
@@ -4517,10 +4628,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         accept="image/png,image/jpeg,image/webp"
                         data-testid="new-method-scanner-input"
                         className="hidden"
-                        onChange={(e) => {
+                          onChange={(e) => {
                           const file = e.target.files?.[0];
                           if (!file) return;
-                          void readFileAsDataUrl(file)
+                          void readQrImageAsDataUrl(file)
                             .then((url) => setNewScannerDataUrl(url))
                             .catch((err) =>
                               setActionErr(
@@ -4887,16 +4998,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {/* Scanner QR Upload Panel */}
                         <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex items-center gap-3">
                           <div className="w-16 h-16 rounded-lg bg-white p-1 flex items-center justify-center shrink-0 overflow-hidden">
-                            {method.hasCustomScanner && !failedScannerIds[method.id] ? (
+                            {method.hasCustomScanner &&
+                            (method.scannerDataUrl || !failedScannerIds[method.id]) ? (
                               <img
-                                src={resolveApiUrl(
-                                  `/api/payment-methods/${method.id}/scanner?v=${method.scannerUpdatedAt ?? 1}`
-                                )}
+                                src={
+                                  method.scannerDataUrl ||
+                                  resolveApiUrl(
+                                    `/api/payment-methods/${method.id}/scanner?v=${method.scannerUpdatedAt ?? 1}`
+                                  )
+                                }
                                 alt={`${method.label} uploaded scanner`}
                                 data-testid={`admin-scanner-preview-${method.id}`}
-                                onError={() =>
-                                  setFailedScannerIds((prev) => ({ ...prev, [method.id]: true }))
-                                }
+                                onError={() => {
+                                  if (!method.scannerDataUrl) {
+                                    setFailedScannerIds((prev) => ({ ...prev, [method.id]: true }));
+                                  }
+                                }}
                                 className="w-full h-full object-contain"
                               />
                             ) : (
@@ -4904,8 +5021,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
                           </div>
                           <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-                            <div className="text-[11px] font-semibold text-white">
-                              {method.hasCustomScanner ? 'Custom Scanner Active' : 'Auto-Generated QR'}
+                            <div className="text-[11px] font-semibold text-white flex items-center gap-1.5">
+                              <span>
+                                {method.hasCustomScanner ? 'Exact QR Locked' : 'Auto-Generated QR'}
+                              </span>
+                              {method.hasCustomScanner && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#00c853]/15 text-[#00c853] text-[9px] font-bold">
+                                  SAVED
+                                </span>
+                              )}
                             </div>
                             <label className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.15] text-[11px] font-semibold text-white cursor-pointer">
                               <ImagePlus className="w-3 h-3 text-[#00c853]" />

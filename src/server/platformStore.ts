@@ -52,6 +52,7 @@ import {
 import { computeDeterministicOtcPrice } from '../shared/otcEngine.ts';
 import {
   mergePaymentMethodsWithCloud,
+  sanitizeInlineScannerDataUrl,
   toWalletRequestBackupInputs,
   type AdminUserBackupInput,
   type AdminWalletRequestBackupInput,
@@ -91,6 +92,7 @@ import {
 export interface ScannerFileMeta {
   fileName: string;
   mime: string;
+  dataUrl?: string;
 }
 
 export interface PlatformData {
@@ -100,6 +102,7 @@ export interface PlatformData {
   otcControlVersion?: number;
   paymentMethodsVersion?: number;
   paymentMethods: PaymentMethodConfig[];
+  deletedPaymentMethodIds?: string[];
   scannerFiles: Record<string, ScannerFileMeta>;
   depositRequests: CryptoDepositRequest[];
   withdrawalRequests: CryptoWithdrawalRequest[];
@@ -115,7 +118,7 @@ export interface PlatformData {
 }
 
 const CURRENT_OTC_CONTROL_VERSION = 2;
-const CURRENT_PAYMENT_METHODS_VERSION = 2;
+const CURRENT_PAYMENT_METHODS_VERSION = 3;
 
 export interface PlatformVolumeStats {
   totalPlatformVolume: number;
@@ -269,6 +272,19 @@ function normalizePaymentMethods(raw: unknown): PaymentMethodConfig[] {
         ? obj.category
         : undefined;
 
+    const hasCustomScanner = Boolean(obj.hasCustomScanner);
+    const scannerUpdatedAt =
+      typeof obj.scannerUpdatedAt === 'number' && Number.isFinite(obj.scannerUpdatedAt)
+        ? obj.scannerUpdatedAt
+        : undefined;
+    const inlineScanner = hasCustomScanner
+      ? sanitizeInlineScannerDataUrl(obj.scannerDataUrl)
+      : undefined;
+    const updatedAt =
+      typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt > 0
+        ? Math.floor(obj.updatedAt)
+        : undefined;
+
     seenIds.add(id);
     const defaultMeta = DEFAULT_PAYMENT_METHODS.find((d) => d.id === id);
     const item: PaymentMethodConfig = {
@@ -288,9 +304,10 @@ function normalizePaymentMethods(raw: unknown): PaymentMethodConfig[] {
       allowDeposit: typeof obj.allowDeposit === 'boolean' ? obj.allowDeposit : true,
       allowWithdraw: typeof obj.allowWithdraw === 'boolean' ? obj.allowWithdraw : true,
       kind,
-      hasCustomScanner: Boolean(obj.hasCustomScanner),
-      scannerUpdatedAt:
-        typeof obj.scannerUpdatedAt === 'number' ? obj.scannerUpdatedAt : undefined,
+      hasCustomScanner,
+      scannerUpdatedAt,
+      ...(inlineScanner ? { scannerDataUrl: inlineScanner } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
       category: cat ?? defaultMeta?.category,
       popular: typeof obj.popular === 'boolean' ? obj.popular : defaultMeta?.popular,
       iconKey: typeof obj.iconKey === 'string' ? obj.iconKey : defaultMeta?.iconKey,
@@ -436,10 +453,64 @@ function loadPlatformData(): PlatformData {
         needsMigrationSave = true;
       }
       let paymentMethods = normalizePaymentMethods(raw.paymentMethods);
-      if (raw.paymentMethodsVersion !== CURRENT_PAYMENT_METHODS_VERSION) {
-        paymentMethods = backfillPaymentCatalog(paymentMethods);
+      let migratedHasLocalPaymentEdits = Boolean(raw.hasLocalPaymentEdits);
+      const prevPaymentVersion =
+        typeof raw.paymentMethodsVersion === 'number' && Number.isFinite(raw.paymentMethodsVersion)
+          ? raw.paymentMethodsVersion
+          : 0;
+      if (prevPaymentVersion !== CURRENT_PAYMENT_METHODS_VERSION) {
+        if (prevPaymentVersion < 2) {
+          paymentMethods = backfillPaymentCatalog(paymentMethods);
+        }
+        if (prevPaymentVersion < 3) {
+          const migrationNow = Date.now();
+          paymentMethods = paymentMethods.map((m) => {
+            const def = DEFAULT_PAYMENT_METHODS.find((d) => d.id === m.id);
+            if (m.id === 'binance-pay') {
+              return {
+                ...m,
+                address: '1192955300',
+                updatedAt: Math.max(m.updatedAt ?? 0, migrationNow),
+              };
+            }
+            const differsFromDefault =
+              !def ||
+              m.label !== def.label ||
+              m.networkName !== def.networkName ||
+              m.address !== def.address ||
+              m.minAmount !== def.minAmount ||
+              m.enabled !== def.enabled ||
+              m.allowDeposit !== def.allowDeposit ||
+              m.allowWithdraw !== def.allowWithdraw ||
+              Boolean(m.hasCustomScanner);
+            if (differsFromDefault && !(m.updatedAt && m.updatedAt > 0)) {
+              return { ...m, updatedAt: migrationNow };
+            }
+            return m;
+          });
+          migratedHasLocalPaymentEdits = true;
+        }
         needsMigrationSave = true;
       }
+
+      const rawScannerFiles =
+        raw.scannerFiles && typeof raw.scannerFiles === 'object' ? { ...raw.scannerFiles } : {};
+      for (const pm of paymentMethods) {
+        if (pm.hasCustomScanner && pm.scannerDataUrl) {
+          const existingMeta = rawScannerFiles[pm.id];
+          if (!existingMeta?.dataUrl) {
+            const parsedInline = parseBase64DataUrl(pm.scannerDataUrl, false);
+            const mime = parsedInline.valid ? parsedInline.mime : 'image/png';
+            rawScannerFiles[pm.id] = {
+              fileName: existingMeta?.fileName ?? `${pm.id}${mimeToExt(mime)}`,
+              mime,
+              dataUrl: pm.scannerDataUrl,
+            };
+          }
+          delete pm.scannerDataUrl;
+        }
+      }
+
       const loaded: PlatformData = {
         adminPasscodeHash: typeof raw.adminPasscodeHash === 'string' ? raw.adminPasscodeHash : null,
         assetPayouts: normalizePayouts(raw.assetPayouts),
@@ -447,8 +518,12 @@ function loadPlatformData(): PlatformData {
         otcControlVersion: CURRENT_OTC_CONTROL_VERSION,
         paymentMethodsVersion: CURRENT_PAYMENT_METHODS_VERSION,
         paymentMethods,
-        scannerFiles:
-          raw.scannerFiles && typeof raw.scannerFiles === 'object' ? raw.scannerFiles : {},
+        deletedPaymentMethodIds: Array.isArray(raw.deletedPaymentMethodIds)
+          ? raw.deletedPaymentMethodIds
+              .filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{2,40}$/.test(id))
+              .slice(-100)
+          : [],
+        scannerFiles: rawScannerFiles,
         depositRequests: Array.isArray(raw.depositRequests) ? raw.depositRequests : [],
         withdrawalRequests: Array.isArray(raw.withdrawalRequests) ? raw.withdrawalRequests : [],
         notifications: normalizeNotifications(raw.notifications),
@@ -465,7 +540,7 @@ function loadPlatformData(): PlatformData {
           : [],
         otpSettings: normalizeOtpSettings(raw.otpSettings),
         leaderboardSettings: normalizeAdminLeaderboardSettings(raw.leaderboardSettings),
-        hasLocalPaymentEdits: Boolean(raw.hasLocalPaymentEdits),
+        hasLocalPaymentEdits: migratedHasLocalPaymentEdits,
         hasLocalSettingsEdits: Boolean(raw.hasLocalSettingsEdits),
         settingsUpdatedAt:
           typeof raw.settingsUpdatedAt === 'number' &&
@@ -492,6 +567,7 @@ function loadPlatformData(): PlatformData {
     otcControlVersion: CURRENT_OTC_CONTROL_VERSION,
     paymentMethodsVersion: CURRENT_PAYMENT_METHODS_VERSION,
     paymentMethods: cloneDefaultMethods(),
+    deletedPaymentMethodIds: [],
     scannerFiles: {},
     depositRequests: [],
     withdrawalRequests: [],
@@ -534,9 +610,9 @@ function resolveScannerPath(fileName: string): string {
 function writeScannerImage(
   methodId: string,
   mime: string,
-  buffer: Buffer
+  buffer: Buffer,
+  rawDataUrl?: string
 ): ScannerFileMeta {
-  ensureScannersDir();
   const safeId = methodId.replace(/[^a-zA-Z0-9_-]/g, '');
   const oldMeta = platformCache.scannerFiles[safeId];
   if (oldMeta) {
@@ -548,9 +624,18 @@ function writeScannerImage(
     }
   }
   const fileName = `${safeId}${mimeToExt(mime)}`;
-  const targetPath = resolveScannerPath(fileName);
-  fs.writeFileSync(targetPath, buffer);
-  const meta: ScannerFileMeta = { fileName, mime };
+  try {
+    ensureScannersDir();
+    const targetPath = resolveScannerPath(fileName);
+    fs.writeFileSync(targetPath, buffer);
+  } catch {
+    // Non-fatal in read-only serverless environments; dataUrl fallback remains in JSON/cloud
+  }
+  const dataUrl =
+    rawDataUrl && rawDataUrl.startsWith('data:image/')
+      ? rawDataUrl
+      : `data:${mime};base64,${buffer.toString('base64')}`;
+  const meta: ScannerFileMeta = { fileName, mime, dataUrl };
   platformCache.scannerFiles[safeId] = meta;
   return meta;
 }
@@ -569,20 +654,62 @@ function deleteScannerImage(methodId: string): void {
   }
 }
 
+function getInlineScannerDataUrl(methodId: string, method?: PaymentMethodConfig): string | undefined {
+  const safeId = methodId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const meta = platformCache.scannerFiles[safeId];
+  if (meta?.dataUrl && meta.dataUrl.startsWith('data:image/')) {
+    return meta.dataUrl;
+  }
+  if (method?.scannerDataUrl && method.scannerDataUrl.startsWith('data:image/')) {
+    return method.scannerDataUrl;
+  }
+  if (meta) {
+    try {
+      const filePath = resolveScannerPath(meta.fileName);
+      if (fs.existsSync(filePath)) {
+        const buffer = fs.readFileSync(filePath);
+        const recoveredUrl = `data:${meta.mime};base64,${buffer.toString('base64')}`;
+        meta.dataUrl = recoveredUrl;
+        return recoveredUrl;
+      }
+    } catch {
+      // Ignore disk read error
+    }
+  }
+  return undefined;
+}
+
 export function readPaymentScannerFile(
   methodId: string
 ): { mime: string; buffer: Buffer } | null {
   const method = findPaymentMethodById(methodId);
   if (!method || !method.hasCustomScanner) return null;
   const meta = platformCache.scannerFiles[method.id];
-  if (!meta) return null;
-  try {
-    const filePath = resolveScannerPath(meta.fileName);
-    if (!fs.existsSync(filePath)) return null;
-    return { mime: meta.mime, buffer: fs.readFileSync(filePath) };
-  } catch {
-    return null;
+  if (meta) {
+    try {
+      const filePath = resolveScannerPath(meta.fileName);
+      if (fs.existsSync(filePath)) {
+        return { mime: meta.mime, buffer: fs.readFileSync(filePath) };
+      }
+    } catch {
+      // Fall through to inline dataUrl recovery
+    }
   }
+  const inlineUrl = meta?.dataUrl ?? method.scannerDataUrl;
+  if (inlineUrl) {
+    const parsed = parseBase64DataUrl(inlineUrl, false);
+    if (parsed.valid) {
+      try {
+        ensureScannersDir();
+        const fileName = meta?.fileName ?? `${method.id}${mimeToExt(parsed.mime)}`;
+        fs.writeFileSync(resolveScannerPath(fileName), parsed.buffer);
+      } catch {
+        // Non-fatal on read-only FS
+      }
+      return { mime: parsed.mime, buffer: parsed.buffer };
+    }
+  }
+  return null;
 }
 
 export function getAdminPasscodeHash(): string | null {
@@ -948,7 +1075,18 @@ export function updateAllOtcControls(updates: {
 }
 
 export function getPaymentMethods(): PaymentMethodConfig[] {
-  return platformCache.paymentMethods.map((m) => ({ ...m }));
+  return platformCache.paymentMethods.map((m) => {
+    if (!m.hasCustomScanner) {
+      const copy: PaymentMethodConfig = { ...m };
+      delete copy.scannerDataUrl;
+      return copy;
+    }
+    const scannerDataUrl = getInlineScannerDataUrl(m.id, m);
+    return {
+      ...m,
+      ...(scannerDataUrl ? { scannerDataUrl } : {}),
+    };
+  });
 }
 
 export function findPaymentMethodById(id: string): PaymentMethodConfig | undefined {
@@ -1019,17 +1157,19 @@ export function addPaymentMethod(params: {
       : 'Verified by platform admin';
 
   const id = `pm-${crypto.randomUUID().slice(0, 8)}`;
+  const now = Date.now();
   let hasCustomScanner = false;
   let scannerUpdatedAt: number | undefined;
 
   if (typeof params.scannerDataUrl === 'string' && params.scannerDataUrl.trim()) {
-    const parsedImg = parseBase64DataUrl(params.scannerDataUrl.trim(), false);
+    const trimmedUrl = params.scannerDataUrl.trim();
+    const parsedImg = parseBase64DataUrl(trimmedUrl, false);
     if (!parsedImg.valid) {
       return { ok: false, status: 400, error: `Scanner image: ${parsedImg.error}` };
     }
-    writeScannerImage(id, parsedImg.mime, parsedImg.buffer);
+    writeScannerImage(id, parsedImg.mime, parsedImg.buffer, trimmedUrl);
     hasCustomScanner = true;
-    scannerUpdatedAt = Date.now();
+    scannerUpdatedAt = now;
   }
 
   const explicitCategory: PaymentMethodCategory | undefined =
@@ -1050,6 +1190,7 @@ export function addPaymentMethod(params: {
     kind: 'CUSTOM',
     hasCustomScanner,
     scannerUpdatedAt,
+    updatedAt: now,
     category: explicitCategory,
     popular: params.popular === true,
   };
@@ -1058,9 +1199,10 @@ export function addPaymentMethod(params: {
   platformCache.paymentMethods.push(created);
   platformCache.hasLocalPaymentEdits = true;
   savePlatformData();
+  const hydratedCreated = getPaymentMethods().find((m) => m.id === created.id) ?? { ...created };
   return {
     ok: true,
-    method: { ...created },
+    method: hydratedCreated,
     paymentMethods: getPaymentMethods(),
   };
 }
@@ -1129,25 +1271,32 @@ export function updatePaymentMethod(
     method.allowWithdraw = updates.allowWithdraw;
   }
 
+  const mutationTs = Math.max(Date.now(), (method.updatedAt ?? 0) + 1);
+
   if (updates.clearScanner === true) {
     deleteScannerImage(method.id);
+    delete method.scannerDataUrl;
     method.hasCustomScanner = false;
-    method.scannerUpdatedAt = Date.now();
+    method.scannerUpdatedAt = mutationTs;
   } else if (typeof updates.scannerDataUrl === 'string' && updates.scannerDataUrl.trim()) {
-    const parsedImg = parseBase64DataUrl(updates.scannerDataUrl.trim(), false);
+    const trimmedUrl = updates.scannerDataUrl.trim();
+    const parsedImg = parseBase64DataUrl(trimmedUrl, false);
     if (!parsedImg.valid) {
       return { ok: false, status: 400, error: `Scanner image: ${parsedImg.error}` };
     }
-    writeScannerImage(method.id, parsedImg.mime, parsedImg.buffer);
+    writeScannerImage(method.id, parsedImg.mime, parsedImg.buffer, trimmedUrl);
+    delete method.scannerDataUrl;
     method.hasCustomScanner = true;
-    method.scannerUpdatedAt = Date.now();
+    method.scannerUpdatedAt = mutationTs;
   }
 
+  method.updatedAt = mutationTs;
   platformCache.hasLocalPaymentEdits = true;
   savePlatformData();
+  const hydratedMethod = getPaymentMethods().find((m) => m.id === method.id) ?? { ...method };
   return {
     ok: true,
-    method: { ...method },
+    method: hydratedMethod,
     paymentMethods: getPaymentMethods(),
   };
 }
@@ -1171,6 +1320,9 @@ export function deletePaymentMethod(
   }
   deleteScannerImage(target.id);
   platformCache.paymentMethods.splice(idx, 1);
+  const deleted = new Set(platformCache.deletedPaymentMethodIds ?? []);
+  deleted.add(target.id);
+  platformCache.deletedPaymentMethodIds = Array.from(deleted).slice(-100);
   platformCache.hasLocalPaymentEdits = true;
   savePlatformData();
   return { ok: true, paymentMethods: getPaymentMethods() };
@@ -1635,16 +1787,43 @@ export function applyCloudPaymentMethods(
     ? false
     : Boolean(platformCache.hasLocalPaymentEdits);
 
+  const localHydrated = getPaymentMethods();
   const merged = mergePaymentMethodsWithCloud({
-    localMethods: platformCache.paymentMethods,
+    localMethods: localHydrated,
     cloudMethods,
     hasLocalPaymentEdits: effectiveLocalDirty,
+    deletedIds: platformCache.deletedPaymentMethodIds,
   });
 
-  if (JSON.stringify(merged) === JSON.stringify(platformCache.paymentMethods)) {
+  let scannerChanged = false;
+  const cleanedMerged: PaymentMethodConfig[] = merged.map((item) => {
+    const copy: PaymentMethodConfig = { ...item };
+    if (copy.hasCustomScanner && copy.scannerDataUrl) {
+      const existingDataUrl = platformCache.scannerFiles[copy.id]?.dataUrl;
+      if (existingDataUrl !== copy.scannerDataUrl) {
+        const parsedImg = parseBase64DataUrl(copy.scannerDataUrl, false);
+        if (parsedImg.valid) {
+          writeScannerImage(copy.id, parsedImg.mime, parsedImg.buffer, copy.scannerDataUrl);
+          scannerChanged = true;
+        }
+      }
+      delete copy.scannerDataUrl;
+    } else if (!copy.hasCustomScanner) {
+      if (platformCache.scannerFiles[copy.id]) {
+        deleteScannerImage(copy.id);
+        scannerChanged = true;
+      }
+      delete copy.scannerDataUrl;
+    }
+    return copy;
+  });
+
+  const methodsChanged =
+    JSON.stringify(cleanedMerged) !== JSON.stringify(platformCache.paymentMethods);
+  if (!methodsChanged && !scannerChanged) {
     return false;
   }
-  platformCache.paymentMethods = merged;
+  platformCache.paymentMethods = cleanedMerged;
   savePlatformData();
   return true;
 }

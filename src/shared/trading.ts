@@ -532,6 +532,8 @@ export interface PaymentMethodConfig {
   kind: PaymentMethodKind;
   hasCustomScanner: boolean;
   scannerUpdatedAt?: number;
+  scannerDataUrl?: string;
+  updatedAt?: number;
   category?: PaymentMethodCategory;
   popular?: boolean;
   iconKey?: string;
@@ -575,7 +577,7 @@ export const DEFAULT_PAYMENT_METHODS: PaymentMethodConfig[] = [
     id: 'binance-pay',
     label: 'Binance Pay',
     networkName: 'Binance Pay ID',
-    address: '884412009',
+    address: '1192955300',
     minAmount: 10,
     confirmations: 'Instant verification (~1 min)',
     enabled: true,

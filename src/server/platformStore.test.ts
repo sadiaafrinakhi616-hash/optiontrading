@@ -648,4 +648,143 @@ test('reconcileMissingApprovedDepositBalances, poisoned ledger guard, and userAc
   }
 });
 
+test('binance-pay 1192955300 migration, monotonic save lock against cloud revert, and exact QR persistence', async () => {
+  const prevDataDir = process.env.OT_DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-qr-persist-test-'));
+  process.env.OT_DATA_DIR = tmpDir;
+
+  try {
+    const platformStore = await import('./platformStore');
+    const trading = await import('../shared/trading');
+    const payload = await import('../shared/firestorePayload');
+
+    // 1. Default catalog uses 1192955300 for Binance Pay
+    const defaultBinance = trading.DEFAULT_PAYMENT_METHODS.find((m) => m.id === 'binance-pay');
+    assert.equal(defaultBinance?.address, '1192955300');
+
+    // 2. Simulate legacy v2 platform-data.json with old binance-pay address 884412009 -> v3 migration upgrades it
+    const legacyData = {
+      paymentMethodsVersion: 2,
+      paymentMethods: trading.DEFAULT_PAYMENT_METHODS.map((m) =>
+        m.id === 'binance-pay' ? { ...m, address: '884412009' } : m
+      ),
+    };
+    fs.writeFileSync(path.join(tmpDir, 'platform-data.json'), JSON.stringify(legacyData, null, 2), 'utf8');
+    platformStore.reloadPlatformDataFromDisk();
+
+    const migratedBinance = platformStore.getPaymentMethods().find((m) => m.id === 'binance-pay');
+    assert.equal(migratedBinance?.address, '1192955300');
+    assert.ok((migratedBinance?.updatedAt ?? 0) > 0);
+    assert.equal(platformStore.getCloudSyncFlags().hasLocalPaymentEdits, true);
+
+    // 3. Even AFTER markCloudSynced({ payment: true }), stale cloud snapshot CANNOT revert saved address
+    platformStore.markCloudSynced({ payment: true });
+    assert.equal(platformStore.getCloudSyncFlags().hasLocalPaymentEdits, false);
+
+    const staleReverted = platformStore.applyCloudPaymentMethods([
+      {
+        id: 'binance-pay',
+        label: 'Binance Pay',
+        networkName: 'Binance Pay Instant ID',
+        address: '884412009',
+        minAmount: 10,
+        confirmations: 'Instant',
+        enabled: true,
+        allowDeposit: true,
+        allowWithdraw: true,
+        kind: 'CUSTOM',
+        hasCustomScanner: false,
+        category: 'CRYPTO',
+        sortOrder: 3,
+        updatedAt: (migratedBinance?.updatedAt ?? 1000) - 5000,
+      },
+    ]);
+    assert.equal(staleReverted, false);
+    assert.equal(
+      platformStore.getPaymentMethods().find((m) => m.id === 'binance-pay')?.address,
+      '1192955300'
+    );
+
+    // 4. Upload exact 1x1 PNG QR image -> saved verbatim, survives disk file removal, and survives address edit
+    const exactPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X8sAAAAASUVORK5CYII=';
+    const exactDataUrl = `data:image/png;base64,${exactPngBase64}`;
+
+    const qrRes = platformStore.updatePaymentMethod('binance-pay', {
+      scannerDataUrl: exactDataUrl,
+    });
+    assert.equal(qrRes.ok, true);
+    const afterQr = platformStore.getPaymentMethods().find((m) => m.id === 'binance-pay');
+    assert.equal(afterQr?.hasCustomScanner, true);
+    assert.equal(afterQr?.scannerDataUrl, exactDataUrl);
+
+    // Simulate editing deposit settings ("Save Changes") -> exact custom QR must stay locked
+    const saveAfterQr = platformStore.updatePaymentMethod('binance-pay', {
+      address: '1192955300',
+      minAmount: 15,
+    });
+    assert.equal(saveAfterQr.ok, true);
+
+    // Even if disk file in .data/scanners is deleted (ephemeral FS), inline JSON backup recovers exact bytes
+    const scannersDir = path.join(tmpDir, 'scanners');
+    fs.rmSync(scannersDir, { recursive: true, force: true });
+    platformStore.reloadPlatformDataFromDisk();
+
+    const recoveredFile = platformStore.readPaymentScannerFile('binance-pay');
+    assert.ok(recoveredFile);
+    assert.equal(recoveredFile.mime, 'image/png');
+    assert.equal(recoveredFile.buffer.toString('base64'), exactPngBase64);
+
+    const recoveredMethod = platformStore.getPaymentMethods().find((m) => m.id === 'binance-pay');
+    assert.equal(recoveredMethod?.hasCustomScanner, true);
+    assert.equal(recoveredMethod?.scannerDataUrl, exactDataUrl);
+    assert.equal(recoveredMethod?.minAmount, 15);
+
+    // Stale cloud without scanner cannot wipe locked custom QR either
+    platformStore.markCloudSynced({ payment: true });
+    platformStore.applyCloudPaymentMethods([
+      {
+        id: 'binance-pay',
+        label: 'Binance Pay',
+        networkName: 'Binance Pay Instant ID',
+        address: '884412009',
+        minAmount: 10,
+        confirmations: 'Instant',
+        enabled: true,
+        allowDeposit: true,
+        allowWithdraw: true,
+        kind: 'CUSTOM',
+        hasCustomScanner: false,
+        category: 'CRYPTO',
+        sortOrder: 3,
+      },
+    ]);
+    const stillLocked = platformStore.getPaymentMethods().find((m) => m.id === 'binance-pay');
+    assert.equal(stillLocked?.hasCustomScanner, true);
+    assert.equal(stillLocked?.scannerDataUrl, exactDataUrl);
+    assert.equal(stillLocked?.address, '1192955300');
+
+    // Client monotonic helper preserves inline scannerDataUrl if incoming snapshot omits it
+    const mergedClient = payload.mergePaymentMethodListsMonotonic(
+      [stillLocked!],
+      [{ ...stillLocked!, scannerDataUrl: undefined }]
+    );
+    assert.equal(mergedClient[0]?.scannerDataUrl, exactDataUrl);
+
+    // Explicit clearScanner unlocks and reverts to Auto QR
+    const cleared = platformStore.updatePaymentMethod('binance-pay', { clearScanner: true });
+    assert.equal(cleared.ok, true);
+    const afterClear = platformStore.getPaymentMethods().find((m) => m.id === 'binance-pay');
+    assert.equal(afterClear?.hasCustomScanner, false);
+    assert.equal(afterClear?.scannerDataUrl, undefined);
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

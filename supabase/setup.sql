@@ -131,12 +131,15 @@ CREATE TABLE IF NOT EXISTS public.payment_methods (
   kind text NOT NULL DEFAULT 'CUSTOM',
   has_custom_scanner boolean NOT NULL DEFAULT false,
   scanner_updated_at bigint,
+  scanner_data_url text,
   category text NOT NULL DEFAULT 'CRYPTO',
   popular boolean NOT NULL DEFAULT false,
   icon_key text,
   sort_order integer NOT NULL DEFAULT 0,
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.payment_methods ADD COLUMN IF NOT EXISTS scanner_data_url text;
 
 -- 7. Deposit & Withdrawal Requests
 CREATE TABLE IF NOT EXISTS public.wallet_requests (

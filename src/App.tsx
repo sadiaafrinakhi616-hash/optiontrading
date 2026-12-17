@@ -39,6 +39,7 @@ import {
   decodePendingTradesJson,
   encodePendingTradesJson,
   getUtcDayKey,
+  mergePaymentMethodListsMonotonic,
   shouldBackfillUntradedCloudBalance,
 } from './shared/firestorePayload';
 import {
@@ -985,7 +986,8 @@ export default function App() {
         settingsUpdatedAt: data.settingsUpdatedAt,
       });
       if (Array.isArray(data.paymentMethods) && data.paymentMethods.length > 0) {
-        setPaymentMethods(data.paymentMethods);
+        const incomingMethods = data.paymentMethods;
+        setPaymentMethods((prev) => mergePaymentMethodListsMonotonic(prev, incomingMethods));
       }
       if (
         (typeof data.leaderboardResetAt === 'number' && Number.isFinite(data.leaderboardResetAt)) ||
@@ -1151,7 +1153,7 @@ export default function App() {
         loadNotificationsFromSupabase().catch(() => null),
       ]);
       if (cloudMethods && cloudMethods.length > 0) {
-        setPaymentMethods(cloudMethods);
+        setPaymentMethods((prev) => mergePaymentMethodListsMonotonic(prev, cloudMethods));
       }
       if (cloudSettings) {
         applySettingsWithTimestamp({
@@ -1205,7 +1207,8 @@ export default function App() {
         'Failed to load payment methods.'
       );
       if (parsed.ok && parsed.data && Array.isArray(parsed.data.paymentMethods) && parsed.data.paymentMethods.length > 0) {
-        setPaymentMethods(parsed.data.paymentMethods);
+        const incomingMethods = parsed.data.paymentMethods;
+        setPaymentMethods((prev) => mergePaymentMethodListsMonotonic(prev, incomingMethods));
       } else if (parsed.isBackendUnavailable) {
         void hydratePublicSupabaseFallback();
       }
@@ -2600,7 +2603,7 @@ export default function App() {
 
     const unsubMethods = subscribePaymentMethodsFromSupabase((methods) => {
       if (!active || methods.length === 0) return;
-      setPaymentMethods(methods);
+      setPaymentMethods((prev) => mergePaymentMethodListsMonotonic(prev, methods));
     });
 
     const unsubNotifications = subscribeNotificationsFromSupabase((cloudNotifs) => {

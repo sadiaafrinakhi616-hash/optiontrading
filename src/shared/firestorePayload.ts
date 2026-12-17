@@ -692,6 +692,19 @@ export function sanitizeAdminUserBackupForCloud(
   return payload;
 }
 
+export function sanitizeInlineScannerDataUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length < 32 ||
+    trimmed.length > 750_000 ||
+    !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 export function cloudMethodDocToConfig(
   raw: Record<string, unknown>
 ): (PaymentMethodConfig & { sortOrder?: number }) | null {
@@ -717,6 +730,19 @@ export function cloudMethodDocToConfig(
       ? Math.round(minRaw * 100) / 100
       : defaultMeta?.minAmount ?? 10;
 
+  const hasCustomScanner = Boolean(raw.hasCustomScanner);
+  const scannerUpdatedAt =
+    typeof raw.scannerUpdatedAt === 'number' && Number.isFinite(raw.scannerUpdatedAt)
+      ? raw.scannerUpdatedAt
+      : undefined;
+  const scannerDataUrl = hasCustomScanner
+    ? sanitizeInlineScannerDataUrl(raw.scannerDataUrl)
+    : undefined;
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+      ? Math.floor(raw.updatedAt)
+      : undefined;
+
   const item: PaymentMethodConfig & { sortOrder?: number } = {
     id,
     label,
@@ -732,11 +758,10 @@ export function cloudMethodDocToConfig(
     allowDeposit: typeof raw.allowDeposit === 'boolean' ? raw.allowDeposit : true,
     allowWithdraw: typeof raw.allowWithdraw === 'boolean' ? raw.allowWithdraw : true,
     kind,
-    hasCustomScanner: Boolean(raw.hasCustomScanner),
-    scannerUpdatedAt:
-      typeof raw.scannerUpdatedAt === 'number' && Number.isFinite(raw.scannerUpdatedAt)
-        ? raw.scannerUpdatedAt
-        : undefined,
+    hasCustomScanner,
+    scannerUpdatedAt,
+    ...(scannerDataUrl ? { scannerDataUrl } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
     category: cat,
     popular: typeof raw.popular === 'boolean' ? raw.popular : defaultMeta?.popular,
     iconKey:
@@ -756,17 +781,21 @@ export function mergePaymentMethodsWithCloud(params: {
   localMethods: PaymentMethodConfig[];
   cloudMethods: Array<PaymentMethodConfig & { sortOrder?: number }>;
   hasLocalPaymentEdits: boolean;
+  deletedIds?: readonly string[];
 }): PaymentMethodConfig[] {
-  const { localMethods, cloudMethods, hasLocalPaymentEdits } = params;
+  const { localMethods, cloudMethods, hasLocalPaymentEdits, deletedIds } = params;
   if (cloudMethods.length === 0) {
     return localMethods.map((m) => ({ ...m }));
   }
 
-  const orderedCloud = [...cloudMethods].sort((a, b) => {
-    const sa = typeof a.sortOrder === 'number' ? a.sortOrder : 9999;
-    const sb = typeof b.sortOrder === 'number' ? b.sortOrder : 9999;
-    return sa - sb;
-  });
+  const deletedSet = new Set(deletedIds ?? []);
+  const orderedCloud = [...cloudMethods]
+    .filter((cm) => !deletedSet.has(cm.id))
+    .sort((a, b) => {
+      const sa = typeof a.sortOrder === 'number' ? a.sortOrder : 9999;
+      const sb = typeof b.sortOrder === 'number' ? b.sortOrder : 9999;
+      return sa - sb;
+    });
 
   if (hasLocalPaymentEdits) {
     // Keep active local modifications while backfilling any custom Cloud channels absent locally
@@ -789,12 +818,46 @@ export function mergePaymentMethodsWithCloud(params: {
   for (const local of localMethods) {
     const cloudMatch = cloudMap.get(local.id);
     if (cloudMatch) {
-      merged.push({
-        ...local,
-        ...cloudMatch,
-        hasCustomScanner: local.hasCustomScanner || cloudMatch.hasCustomScanner,
-        scannerUpdatedAt: local.scannerUpdatedAt ?? cloudMatch.scannerUpdatedAt,
-      });
+      const localTs =
+        typeof local.updatedAt === 'number' && Number.isFinite(local.updatedAt)
+          ? local.updatedAt
+          : 0;
+      const cloudTs =
+        typeof cloudMatch.updatedAt === 'number' && Number.isFinite(cloudMatch.updatedAt)
+          ? cloudMatch.updatedAt
+          : 0;
+
+      if (localTs > 0 && localTs > cloudTs) {
+        // Local edit is strictly newer than cloud record — never revert!
+        merged.push({ ...local });
+      } else {
+        const useCloudScanner =
+          cloudTs > 0 || cloudTs >= localTs
+            ? Boolean(cloudMatch.hasCustomScanner)
+            : Boolean(local.hasCustomScanner || cloudMatch.hasCustomScanner);
+        const nextScannerUpdatedAt = useCloudScanner
+          ? (cloudMatch.scannerUpdatedAt ?? local.scannerUpdatedAt)
+          : (cloudMatch.scannerUpdatedAt ?? local.scannerUpdatedAt);
+        const nextScannerDataUrl = useCloudScanner
+          ? (cloudMatch.scannerDataUrl ??
+            (local.hasCustomScanner &&
+            (!cloudMatch.scannerUpdatedAt ||
+              !local.scannerUpdatedAt ||
+              cloudMatch.scannerUpdatedAt === local.scannerUpdatedAt)
+              ? local.scannerDataUrl
+              : undefined))
+          : undefined;
+        const maxUpdatedAt = Math.max(localTs, cloudTs);
+
+        merged.push({
+          ...local,
+          ...cloudMatch,
+          hasCustomScanner: useCloudScanner,
+          scannerUpdatedAt: nextScannerUpdatedAt,
+          ...(nextScannerDataUrl ? { scannerDataUrl: nextScannerDataUrl } : { scannerDataUrl: undefined }),
+          ...(maxUpdatedAt > 0 ? { updatedAt: maxUpdatedAt } : {}),
+        });
+      }
     } else {
       merged.push({ ...local });
     }
@@ -812,6 +875,35 @@ export function mergePaymentMethodsWithCloud(params: {
   return merged;
 }
 
+export function mergePaymentMethodListsMonotonic(
+  current: readonly PaymentMethodConfig[],
+  incoming: readonly PaymentMethodConfig[]
+): PaymentMethodConfig[] {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return current.map((m) => ({ ...m }));
+  }
+  const currentById = new Map(current.map((m) => [m.id, m]));
+  return incoming.map((next) => {
+    const prev = currentById.get(next.id);
+    if (!prev) return { ...next };
+    const prevTs =
+      typeof prev.updatedAt === 'number' && Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0;
+    const nextTs =
+      typeof next.updatedAt === 'number' && Number.isFinite(next.updatedAt) ? next.updatedAt : 0;
+    if (prevTs > 0 && prevTs > nextTs) {
+      return { ...prev };
+    }
+    if (next.hasCustomScanner && !next.scannerDataUrl && prev.hasCustomScanner && prev.scannerDataUrl) {
+      const sameScannerVersion =
+        !next.scannerUpdatedAt || !prev.scannerUpdatedAt || next.scannerUpdatedAt === prev.scannerUpdatedAt;
+      if (sameScannerVersion) {
+        return { ...next, scannerDataUrl: prev.scannerDataUrl };
+      }
+    }
+    return { ...next };
+  });
+}
+
 export function isSamePaymentMethodCatalogData(
   a: PaymentMethodConfig,
   b: PaymentMethodConfig
@@ -827,6 +919,8 @@ export function isSamePaymentMethodCatalogData(
     a.allowDeposit === b.allowDeposit &&
     a.allowWithdraw === b.allowWithdraw &&
     a.kind === b.kind &&
+    Boolean(a.hasCustomScanner) === Boolean(b.hasCustomScanner) &&
+    (a.scannerUpdatedAt ?? 0) === (b.scannerUpdatedAt ?? 0) &&
     inferPaymentMethodCategory(a) === inferPaymentMethodCategory(b) &&
     Boolean(a.popular) === Boolean(b.popular)
   );

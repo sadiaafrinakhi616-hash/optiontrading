@@ -513,6 +513,13 @@ function paymentMethodRowToConfig(
       ? raw.category
       : undefined;
 
+  const hasCustomScanner = Boolean(raw.has_custom_scanner);
+  const rawScannerUrl =
+    typeof raw.scanner_data_url === 'string' &&
+    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(raw.scanner_data_url.trim())
+      ? raw.scanner_data_url.trim()
+      : undefined;
+
   const item: PaymentMethodConfig & { sortOrder?: number } = {
     id,
     label,
@@ -530,8 +537,10 @@ function paymentMethodRowToConfig(
     allowDeposit: raw.allow_deposit !== false,
     allowWithdraw: raw.allow_withdraw !== false,
     kind,
-    hasCustomScanner: Boolean(raw.has_custom_scanner),
+    hasCustomScanner,
     scannerUpdatedAt: parseTimestampMs(raw.scanner_updated_at),
+    ...(hasCustomScanner && rawScannerUrl ? { scannerDataUrl: rawScannerUrl } : {}),
+    updatedAt: parseTimestampMs(raw.updated_at),
     category: cat,
     popular: Boolean(raw.popular),
     iconKey: typeof raw.icon_key === 'string' && raw.icon_key.trim() ? raw.icon_key.trim() : undefined,
@@ -2500,6 +2509,64 @@ export async function saveAdminSecurityToSupabase(
 // Payment Methods
 // ============================================================================
 
+async function syncPaymentScannerBackupsToPlatformSettings(
+  updates: Array<{ id: string; hasCustomScanner: boolean; scannerDataUrl?: string; scannerUpdatedAt?: number }>
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client || updates.length === 0) return;
+
+  try {
+    const { data: existing } = await client
+      .from('platform_settings')
+      .select('id,otp_settings')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    const prevOtp =
+      existing && existing.otp_settings && typeof existing.otp_settings === 'object'
+        ? { ...(existing.otp_settings as Record<string, unknown>) }
+        : {};
+    const prevScanners =
+      prevOtp._paymentScanners && typeof prevOtp._paymentScanners === 'object'
+        ? { ...(prevOtp._paymentScanners as Record<string, unknown>) }
+        : {};
+
+    let changed = false;
+    for (const u of updates) {
+      if (u.hasCustomScanner && u.scannerDataUrl) {
+        const prevEntry = prevScanners[u.id] as { dataUrl?: string; updatedAt?: number } | undefined;
+        if (!prevEntry || prevEntry.dataUrl !== u.scannerDataUrl) {
+          prevScanners[u.id] = {
+            dataUrl: u.scannerDataUrl,
+            updatedAt: u.scannerUpdatedAt ?? Date.now(),
+          };
+          changed = true;
+        }
+      } else if (!u.hasCustomScanner && u.id in prevScanners) {
+        delete prevScanners[u.id];
+        changed = true;
+      }
+    }
+
+    if (!changed) return;
+
+    const nextOtp = { ...prevOtp, _paymentScanners: prevScanners };
+    const nowIso = new Date().toISOString();
+    if (existing) {
+      await client
+        .from('platform_settings')
+        .update({ otp_settings: nextOtp, updated_at: nowIso })
+        .eq('id', 'default');
+    } else {
+      await client
+        .from('platform_settings')
+        .upsert({ id: 'default', otp_settings: nextOtp, updated_at: nowIso }, { onConflict: 'id' });
+    }
+  } catch {
+    // Non-fatal fallback mirror
+  }
+}
+
 export async function loadPaymentMethodsFromSupabase(): Promise<
   Array<PaymentMethodConfig & { sortOrder?: number }>
 > {
@@ -2519,88 +2586,179 @@ export async function loadPaymentMethodsFromSupabase(): Promise<
       const parsed = paymentMethodRowToConfig(row);
       if (parsed) out.push(parsed);
     }
+
+    if (out.some((m) => m.hasCustomScanner && !m.scannerDataUrl)) {
+      try {
+        const { data: settingsRow } = await client
+          .from('platform_settings')
+          .select('otp_settings')
+          .eq('id', 'default')
+          .maybeSingle();
+        const scanners =
+          settingsRow &&
+          settingsRow.otp_settings &&
+          typeof settingsRow.otp_settings === 'object'
+            ? (settingsRow.otp_settings as Record<string, unknown>)._paymentScanners
+            : null;
+        if (scanners && typeof scanners === 'object') {
+          const scannerMap = scanners as Record<string, { dataUrl?: unknown }>;
+          for (const m of out) {
+            if (!m.hasCustomScanner || m.scannerDataUrl) continue;
+            const candidate = scannerMap[m.id]?.dataUrl;
+            if (
+              typeof candidate === 'string' &&
+              /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(candidate.trim())
+            ) {
+              m.scannerDataUrl = candidate.trim();
+            }
+          }
+        }
+      } catch {
+        // Ignore fallback lookup failure
+      }
+    }
+
     return out;
   } catch {
     return [];
   }
 }
 
+function buildSupabasePaymentMethodRow(
+  method: PaymentMethodConfig,
+  sortOrder: number,
+  includeScannerDataUrl: boolean
+): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    id: method.id,
+    label: method.label,
+    network_name: method.networkName,
+    address: method.address,
+    min_amount: roundUsd(Math.max(1, method.minAmount)),
+    confirmations: method.confirmations,
+    enabled: method.enabled,
+    allow_deposit: method.allowDeposit,
+    allow_withdraw: method.allowWithdraw,
+    kind: method.kind,
+    has_custom_scanner: Boolean(method.hasCustomScanner),
+    scanner_updated_at: method.scannerUpdatedAt ? Math.floor(method.scannerUpdatedAt) : null,
+    category: inferPaymentMethodCategory(method),
+    popular: Boolean(method.popular),
+    icon_key: method.iconKey ?? null,
+    sort_order: sortOrder,
+    updated_at: new Date(
+      typeof method.updatedAt === 'number' && Number.isFinite(method.updatedAt) && method.updatedAt > 0
+        ? method.updatedAt
+        : Date.now()
+    ).toISOString(),
+  };
+  if (includeScannerDataUrl) {
+    row.scanner_data_url = method.hasCustomScanner ? (method.scannerDataUrl ?? null) : null;
+  }
+  return row;
+}
+
 export async function savePaymentMethodToSupabase(
   method: PaymentMethodConfig,
   sortOrder = 0
-): Promise<void> {
+): Promise<{ ok: boolean; error?: string }> {
   const client = getSupabaseClient();
-  if (!client) return;
+  if (!client) return { ok: false, error: 'Supabase is not configured.' };
 
   try {
-    await client.from('payment_methods').upsert(
-      {
-        id: method.id,
-        label: method.label,
-        network_name: method.networkName,
-        address: method.address,
-        min_amount: roundUsd(Math.max(1, method.minAmount)),
-        confirmations: method.confirmations,
-        enabled: method.enabled,
-        allow_deposit: method.allowDeposit,
-        allow_withdraw: method.allowWithdraw,
-        kind: method.kind,
-        has_custom_scanner: Boolean(method.hasCustomScanner),
-        scanner_updated_at: method.scannerUpdatedAt ? Math.floor(method.scannerUpdatedAt) : null,
-        category: inferPaymentMethodCategory(method),
-        popular: Boolean(method.popular),
-        icon_key: method.iconKey ?? null,
-        sort_order: sortOrder,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-  } catch {
-    // Non-fatal
+    let { error } = await client
+      .from('payment_methods')
+      .upsert(buildSupabasePaymentMethodRow(method, sortOrder, true), { onConflict: 'id' });
+
+    if (error && /scanner_data_url/i.test(error.message ?? '')) {
+      const retry = await client
+        .from('payment_methods')
+        .upsert(buildSupabasePaymentMethodRow(method, sortOrder, false), { onConflict: 'id' });
+      error = retry.error;
+    }
+
+    if (method.hasCustomScanner || method.scannerUpdatedAt) {
+      await syncPaymentScannerBackupsToPlatformSettings([
+        {
+          id: method.id,
+          hasCustomScanner: Boolean(method.hasCustomScanner),
+          scannerDataUrl: method.scannerDataUrl,
+          scannerUpdatedAt: method.scannerUpdatedAt,
+        },
+      ]);
+    }
+
+    if (error) {
+      return { ok: false, error: error.message || 'Failed to save payment method to Supabase.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to save payment method to Supabase.',
+    };
   }
 }
 
 export async function syncAllPaymentMethodsToSupabase(
   methods: PaymentMethodConfig[]
-): Promise<{ uploadedCount: number }> {
+): Promise<{ ok: boolean; uploadedCount: number; error?: string }> {
   const client = getSupabaseClient();
-  if (!client || methods.length === 0) return { uploadedCount: 0 };
-
-  const rows = methods.map((m, idx) => ({
-    id: m.id,
-    label: m.label,
-    network_name: m.networkName,
-    address: m.address,
-    min_amount: roundUsd(Math.max(1, m.minAmount)),
-    confirmations: m.confirmations,
-    enabled: m.enabled,
-    allow_deposit: m.allowDeposit,
-    allow_withdraw: m.allowWithdraw,
-    kind: m.kind,
-    has_custom_scanner: Boolean(m.hasCustomScanner),
-    scanner_updated_at: m.scannerUpdatedAt ? Math.floor(m.scannerUpdatedAt) : null,
-    category: inferPaymentMethodCategory(m),
-    popular: Boolean(m.popular),
-    icon_key: m.iconKey ?? null,
-    sort_order: idx,
-    updated_at: new Date().toISOString(),
-  }));
+  if (!client || methods.length === 0) {
+    return { ok: false, uploadedCount: 0, error: 'Supabase is not configured.' };
+  }
 
   try {
-    const { error } = await client.from('payment_methods').upsert(rows, { onConflict: 'id' });
-    return { uploadedCount: error ? 0 : rows.length };
-  } catch {
-    return { uploadedCount: 0 };
+    let rows = methods.map((m, idx) => buildSupabasePaymentMethodRow(m, idx, true));
+    let { error } = await client.from('payment_methods').upsert(rows, { onConflict: 'id' });
+
+    if (error && /scanner_data_url/i.test(error.message ?? '')) {
+      rows = methods.map((m, idx) => buildSupabasePaymentMethodRow(m, idx, false));
+      const retry = await client.from('payment_methods').upsert(rows, { onConflict: 'id' });
+      error = retry.error;
+    }
+
+    await syncPaymentScannerBackupsToPlatformSettings(
+      methods.map((m) => ({
+        id: m.id,
+        hasCustomScanner: Boolean(m.hasCustomScanner),
+        scannerDataUrl: m.scannerDataUrl,
+        scannerUpdatedAt: m.scannerUpdatedAt,
+      }))
+    );
+
+    if (error) {
+      return { ok: false, uploadedCount: 0, error: error.message };
+    }
+    return { ok: true, uploadedCount: rows.length };
+  } catch (err) {
+    return {
+      ok: false,
+      uploadedCount: 0,
+      error: err instanceof Error ? err.message : 'Failed to sync payment methods to Supabase.',
+    };
   }
 }
 
-export async function deletePaymentMethodFromSupabase(methodId: string): Promise<void> {
+export async function deletePaymentMethodFromSupabase(
+  methodId: string
+): Promise<{ ok: boolean; error?: string }> {
   const client = getSupabaseClient();
-  if (!client || !methodId) return;
+  if (!client || !methodId) return { ok: false, error: 'Supabase is not configured.' };
   try {
-    await client.from('payment_methods').delete().eq('id', methodId);
-  } catch {
-    // Non-fatal
+    const { error } = await client.from('payment_methods').delete().eq('id', methodId);
+    await syncPaymentScannerBackupsToPlatformSettings([
+      { id: methodId, hasCustomScanner: false },
+    ]);
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to delete payment method in Supabase.',
+    };
   }
 }
 

@@ -67,6 +67,7 @@ import {
   saveKycDocumentsForUser,
   saveUsersToDisk,
   setUserPassword,
+  signTokenPayload,
   toPublicUserProfile,
   touchUserLedger,
   verifyPassword,
@@ -192,6 +193,7 @@ import {
 } from './platformStore.ts';
 import {
   applyWalletDeltaInSupabaseRest,
+  deletePaymentMethodFromSupabaseRest,
   ensureUserProfileInSupabaseRest,
   extractCleanKycSubmissionFromProfileRow,
   extractPasswordHashFromProfileRow,
@@ -199,6 +201,7 @@ import {
   fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchAdminSecurityFromSupabaseRest,
   fetchDailyLeaderboardFromSupabaseRest,
+  fetchPaymentMethodsFromSupabaseRest,
   fetchPlatformSettingsFromSupabaseRest,
   fetchSingleProfileFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
@@ -208,9 +211,11 @@ import {
   runWithSupabaseRequestConfig,
   saveAdminSecurityToSupabaseRest,
   saveLeaderboardSettingsToSupabaseRest,
+  savePaymentMethodToSupabaseRest,
   savePlatformSettingsToSupabaseRest,
   saveUserPasswordHashToSupabaseRest,
   settleTradeAtomicInSupabaseRest,
+  syncAllPaymentMethodsToSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
   updateTraderKycInSupabaseRest,
@@ -1694,6 +1699,7 @@ export async function createBrokerApp(
     cloudHydrationPromise = (async () => {
       try {
         const [
+          sbPaymentMethods,
           cloudMethods,
           cloudSettings,
           sbPlatformSettings,
@@ -1702,6 +1708,9 @@ export async function createBrokerApp(
           affiliateHydrate,
           sbAdminData,
         ] = await Promise.all([
+          publicFresh
+            ? Promise.resolve(null)
+            : fetchPaymentMethodsFromSupabaseRest().catch(() => null),
           publicFresh ? Promise.resolve(null) : fetchCloudPaymentMethodsRest().catch(() => null),
           publicFresh ? Promise.resolve(null) : fetchCloudPlatformSettingsRest().catch(() => null),
           publicFresh
@@ -1716,7 +1725,10 @@ export async function createBrokerApp(
             ? Promise.resolve(null)
             : fetchAdminUsersAndWalletsFromSupabaseRest().catch(() => null),
         ]);
-        if (cloudMethods !== null) {
+        if (sbPaymentMethods !== null && sbPaymentMethods.length > 0) {
+          applyCloudPaymentMethods(sbPaymentMethods);
+          cloudHydratedOnce = true;
+        } else if (cloudMethods !== null) {
           applyCloudPaymentMethods(cloudMethods);
           cloudHydratedOnce = true;
         }
@@ -5234,39 +5246,71 @@ export async function createBrokerApp(
     });
   });
 
-  app.post('/api/admin/payment-methods', requireAdmin, (req, res) => {
+  app.post('/api/admin/payment-methods', requireAdmin, async (req, res) => {
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     const result = addPaymentMethod(req.body ?? {});
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    const idx = Math.max(0, result.paymentMethods.length - 1);
+    const cloudSynced = await syncAllPaymentMethodsToSupabaseRest(result.paymentMethods).catch(
+      async () => savePaymentMethodToSupabaseRest(result.method, idx).catch(() => false)
+    );
+    if (cloudSynced) {
+      markCloudSynced({ payment: true });
+      lastCloudHydrationAt = Date.now();
+    }
     res.status(201).json({
       method: result.method,
       paymentMethods: result.paymentMethods,
+      cloudSynced,
     });
   });
 
-  app.patch('/api/admin/payment-methods/:id', requireAdmin, (req, res) => {
+  app.patch('/api/admin/payment-methods/:id', requireAdmin, async (req, res) => {
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     const result = updatePaymentMethod(req.params.id, req.body ?? {});
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    const idx = Math.max(
+      0,
+      result.paymentMethods.findIndex((m) => m.id === result.method.id)
+    );
+    const cloudSynced = await savePaymentMethodToSupabaseRest(result.method, idx).catch(() => false);
+    if (cloudSynced) {
+      lastCloudHydrationAt = Date.now();
+    }
     res.json({
       method: result.method,
       paymentMethods: result.paymentMethods,
+      cloudSynced,
     });
   });
 
-  app.delete('/api/admin/payment-methods/:id', requireAdmin, (req, res) => {
+  app.delete('/api/admin/payment-methods/:id', requireAdmin, async (req, res) => {
+    if (!cloudHydratedOnce) {
+      await hydratePlatformFromCloud();
+    }
     const result = deletePaymentMethod(req.params.id);
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    const cloudSynced = await deletePaymentMethodFromSupabaseRest(req.params.id).catch(() => false);
+    if (cloudSynced) {
+      lastCloudHydrationAt = Date.now();
+    }
     res.json({
       deletedId: req.params.id,
       paymentMethods: result.paymentMethods,
+      cloudSynced,
     });
   });
 

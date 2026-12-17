@@ -17,6 +17,7 @@ import {
   DEFAULT_ASSET_PAYOUTS,
   DEFAULT_OTC_CONTROLS,
   OTC_SYMBOLS,
+  inferPaymentMethodCategory,
   type AccountMode,
   type ActiveTrade,
   type AdminLeaderboardSettings,
@@ -25,6 +26,7 @@ import {
   type CryptoDepositRequest,
   type CryptoWithdrawalRequest,
   type OtcControlMap,
+  type PaymentMethodConfig,
   type WalletTransaction,
 } from '../shared/trading.ts';
 import {
@@ -1702,3 +1704,276 @@ export async function updateTraderKycInSupabaseRest(params: {
     return false;
   }
 }
+
+function paymentMethodRestRowToConfig(
+  raw: Record<string, unknown> | null | undefined
+): (PaymentMethodConfig & { sortOrder?: number }) | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const label = typeof raw.label === 'string' ? raw.label.trim() : '';
+  const address = typeof raw.address === 'string' ? raw.address.trim() : '';
+  if (!id || !label || !address) return null;
+
+  const kind =
+    raw.kind === 'TRC20' || raw.kind === 'BEP20' || raw.kind === 'CUSTOM' ? raw.kind : 'CUSTOM';
+  const cat =
+    raw.category === 'E_PAY' || raw.category === 'BANKS' || raw.category === 'CRYPTO'
+      ? raw.category
+      : undefined;
+  const hasCustomScanner = Boolean(raw.has_custom_scanner);
+  const rawScannerUrl =
+    typeof raw.scanner_data_url === 'string' &&
+    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(raw.scanner_data_url.trim())
+      ? raw.scanner_data_url.trim()
+      : undefined;
+
+  const item: PaymentMethodConfig & { sortOrder?: number } = {
+    id,
+    label,
+    networkName:
+      typeof raw.network_name === 'string' && raw.network_name.trim()
+        ? raw.network_name.trim()
+        : 'Payment Channel',
+    address,
+    minAmount: roundUsd(Math.max(1, toNum(raw.min_amount, 10))),
+    confirmations:
+      typeof raw.confirmations === 'string' && raw.confirmations.trim()
+        ? raw.confirmations.trim()
+        : 'Manual verification',
+    enabled: raw.enabled !== false,
+    allowDeposit: raw.allow_deposit !== false,
+    allowWithdraw: raw.allow_withdraw !== false,
+    kind,
+    hasCustomScanner,
+    scannerUpdatedAt: parseTimestampMs(raw.scanner_updated_at),
+    ...(hasCustomScanner && rawScannerUrl ? { scannerDataUrl: rawScannerUrl } : {}),
+    updatedAt: parseTimestampMs(raw.updated_at),
+    category: cat,
+    popular: Boolean(raw.popular),
+    iconKey: typeof raw.icon_key === 'string' && raw.icon_key.trim() ? raw.icon_key.trim() : undefined,
+    sortOrder: typeof raw.sort_order === 'number' ? raw.sort_order : toNum(raw.sort_order, 0),
+  };
+  item.category = inferPaymentMethodCategory(item);
+  return item;
+}
+
+async function syncPaymentScannersInPlatformSettingsRest(
+  updates: Array<{ id: string; hasCustomScanner: boolean; scannerDataUrl?: string; scannerUpdatedAt?: number }>
+): Promise<void> {
+  if (!isServerSupabaseConfigured() || updates.length === 0) return;
+  try {
+    const checkRes = await supabaseRestFetch('platform_settings?id=eq.default&select=id,otp_settings');
+    const existingRows =
+      checkRes && checkRes.ok
+        ? ((await checkRes.json().catch(() => null)) as Array<Record<string, unknown>> | null)
+        : null;
+    const existingRow = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
+    const prevOtp =
+      existingRow && existingRow.otp_settings && typeof existingRow.otp_settings === 'object'
+        ? { ...(existingRow.otp_settings as Record<string, unknown>) }
+        : {};
+    const prevScanners =
+      prevOtp._paymentScanners && typeof prevOtp._paymentScanners === 'object'
+        ? { ...(prevOtp._paymentScanners as Record<string, unknown>) }
+        : {};
+
+    let changed = false;
+    for (const u of updates) {
+      if (u.hasCustomScanner && u.scannerDataUrl) {
+        const prevEntry = prevScanners[u.id] as { dataUrl?: string } | undefined;
+        if (!prevEntry || prevEntry.dataUrl !== u.scannerDataUrl) {
+          prevScanners[u.id] = {
+            dataUrl: u.scannerDataUrl,
+            updatedAt: u.scannerUpdatedAt ?? Date.now(),
+          };
+          changed = true;
+        }
+      } else if (!u.hasCustomScanner && u.id in prevScanners) {
+        delete prevScanners[u.id];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+
+    const nextOtp = { ...prevOtp, _paymentScanners: prevScanners };
+    const nowIso = new Date().toISOString();
+    if (existingRow) {
+      await supabaseRestFetch('platform_settings?id=eq.default', {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ otp_settings: nextOtp, updated_at: nowIso }),
+      });
+    } else {
+      await supabaseRestFetch('platform_settings?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({ id: 'default', otp_settings: nextOtp, updated_at: nowIso }),
+      });
+    }
+  } catch {
+    // Non-fatal fallback mirror
+  }
+}
+
+export async function fetchPaymentMethodsFromSupabaseRest(): Promise<
+  Array<PaymentMethodConfig & { sortOrder?: number }> | null
+> {
+  if (!isServerSupabaseConfigured()) return null;
+  try {
+    const res = await supabaseRestFetch('payment_methods?select=*&order=sort_order.asc&limit=100');
+    if (!res || !res.ok) return null;
+    const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+    if (!Array.isArray(rows)) return null;
+    const out: Array<PaymentMethodConfig & { sortOrder?: number }> = [];
+    for (const r of rows) {
+      const parsed = paymentMethodRestRowToConfig(r);
+      if (parsed) out.push(parsed);
+    }
+
+    if (out.some((m) => m.hasCustomScanner && !m.scannerDataUrl)) {
+      const settingsRes = await supabaseRestFetch('platform_settings?id=eq.default&select=otp_settings');
+      if (settingsRes && settingsRes.ok) {
+        const sRows = (await settingsRes.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+        const scanners =
+          Array.isArray(sRows) &&
+          sRows[0]?.otp_settings &&
+          typeof sRows[0].otp_settings === 'object'
+            ? (sRows[0].otp_settings as Record<string, unknown>)._paymentScanners
+            : null;
+        if (scanners && typeof scanners === 'object') {
+          const scannerMap = scanners as Record<string, { dataUrl?: unknown }>;
+          for (const m of out) {
+            if (!m.hasCustomScanner || m.scannerDataUrl) continue;
+            const candidate = scannerMap[m.id]?.dataUrl;
+            if (
+              typeof candidate === 'string' &&
+              /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(candidate.trim())
+            ) {
+              m.scannerDataUrl = candidate.trim();
+            }
+          }
+        }
+      }
+    }
+
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function buildRestPaymentMethodRow(
+  method: PaymentMethodConfig,
+  sortOrder: number,
+  includeScannerDataUrl: boolean
+): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    id: method.id,
+    label: method.label,
+    network_name: method.networkName,
+    address: method.address,
+    min_amount: roundUsd(Math.max(1, method.minAmount)),
+    confirmations: method.confirmations,
+    enabled: method.enabled,
+    allow_deposit: method.allowDeposit,
+    allow_withdraw: method.allowWithdraw,
+    kind: method.kind,
+    has_custom_scanner: Boolean(method.hasCustomScanner),
+    scanner_updated_at: method.scannerUpdatedAt ? Math.floor(method.scannerUpdatedAt) : null,
+    category: inferPaymentMethodCategory(method),
+    popular: Boolean(method.popular),
+    icon_key: method.iconKey ?? null,
+    sort_order: sortOrder,
+    updated_at: new Date(
+      typeof method.updatedAt === 'number' && Number.isFinite(method.updatedAt) && method.updatedAt > 0
+        ? method.updatedAt
+        : Date.now()
+    ).toISOString(),
+  };
+  if (includeScannerDataUrl) {
+    row.scanner_data_url = method.hasCustomScanner ? (method.scannerDataUrl ?? null) : null;
+  }
+  return row;
+}
+
+export async function savePaymentMethodToSupabaseRest(
+  method: PaymentMethodConfig,
+  sortOrder = 0
+): Promise<boolean> {
+  if (!isServerSupabaseConfigured()) return false;
+  try {
+    let res = await supabaseRestFetch('payment_methods?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify(buildRestPaymentMethodRow(method, sortOrder, true)),
+    });
+    if (res && !res.ok && res.status === 400) {
+      res = await supabaseRestFetch('payment_methods?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify(buildRestPaymentMethodRow(method, sortOrder, false)),
+      });
+    }
+    if (method.hasCustomScanner || method.scannerUpdatedAt) {
+      await syncPaymentScannersInPlatformSettingsRest([
+        {
+          id: method.id,
+          hasCustomScanner: Boolean(method.hasCustomScanner),
+          scannerDataUrl: method.scannerDataUrl,
+          scannerUpdatedAt: method.scannerUpdatedAt,
+        },
+      ]);
+    }
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function syncAllPaymentMethodsToSupabaseRest(
+  methods: PaymentMethodConfig[]
+): Promise<boolean> {
+  if (!isServerSupabaseConfigured() || methods.length === 0) return false;
+  try {
+    let res = await supabaseRestFetch('payment_methods?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify(methods.map((m, idx) => buildRestPaymentMethodRow(m, idx, true))),
+    });
+    if (res && !res.ok && res.status === 400) {
+      res = await supabaseRestFetch('payment_methods?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify(methods.map((m, idx) => buildRestPaymentMethodRow(m, idx, false))),
+      });
+    }
+    await syncPaymentScannersInPlatformSettingsRest(
+      methods.map((m) => ({
+        id: m.id,
+        hasCustomScanner: Boolean(m.hasCustomScanner),
+        scannerDataUrl: m.scannerDataUrl,
+        scannerUpdatedAt: m.scannerUpdatedAt,
+      }))
+    );
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function deletePaymentMethodFromSupabaseRest(methodId: string): Promise<boolean> {
+  if (!isServerSupabaseConfigured() || !methodId) return false;
+  try {
+    const res = await supabaseRestFetch(`payment_methods?id=eq.${encodeURIComponent(methodId)}`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=minimal' },
+    });
+    await syncPaymentScannersInPlatformSettingsRest([
+      { id: methodId, hasCustomScanner: false },
+    ]);
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+

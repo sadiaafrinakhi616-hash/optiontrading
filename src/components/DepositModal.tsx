@@ -224,12 +224,20 @@ export const DepositModal: React.FC<DepositModalProps> = ({
 
   if (!open) return null;
 
+  const inlineScannerUrl =
+    selectedMethod &&
+    selectedMethod.hasCustomScanner &&
+    typeof selectedMethod.scannerDataUrl === 'string' &&
+    selectedMethod.scannerDataUrl.startsWith('data:image/')
+      ? selectedMethod.scannerDataUrl
+      : '';
   const customScannerUrl =
-    selectedMethod && selectedMethod.hasCustomScanner && !scannerImgFailed
+    inlineScannerUrl ||
+    (selectedMethod && selectedMethod.hasCustomScanner && !scannerImgFailed
       ? resolveApiUrl(
           `/api/payment-methods/${selectedMethod.id}/scanner?v=${selectedMethod.scannerUpdatedAt ?? 1}`
         )
-      : '';
+      : '');
   const displayedQrSrc = customScannerUrl || qrDataUrl;
 
   const activeCategoryMeta =

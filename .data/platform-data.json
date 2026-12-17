@@ -126,7 +126,7 @@
     }
   },
   "otcControlVersion": 2,
-  "paymentMethodsVersion": 2,
+  "paymentMethodsVersion": 3,
   "paymentMethods": [
     {
       "id": "bybit-pay",
@@ -164,7 +164,7 @@
       "id": "binance-pay",
       "label": "Binance Pay",
       "networkName": "Binance Pay ID",
-      "address": "884412009",
+      "address": "1192955300",
       "minAmount": 10,
       "confirmations": "Instant verification (~1 min)",
       "enabled": true,
@@ -172,6 +172,7 @@
       "allowWithdraw": true,
       "kind": "CUSTOM",
       "hasCustomScanner": false,
+      "updatedAt": 1797498600000,
       "category": "CRYPTO",
       "popular": true,
       "iconKey": "binance"
@@ -693,7 +694,7 @@
     "loginOtpEnabled": false,
     "withdrawOtpEnabled": false
   },
-  "hasLocalPaymentEdits": false,
+  "hasLocalPaymentEdits": true,
   "hasLocalSettingsEdits": false,
   "settingsUpdatedAt": 1797498557736
 }
