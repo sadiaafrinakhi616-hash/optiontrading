@@ -25,6 +25,7 @@ import {
   type OtpChallengePrompt,
 } from '../shared/emailAlerts';
 import { Logo } from './Logo';
+import { ThreeTradingChartBackground } from './ThreeTradingChartBackground';
 
 export type AuthMode = 'login' | 'signup';
 
@@ -225,14 +226,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-auto p-4 sm:p-8 flex items-center justify-center bg-[#0b0e11]">
-      <div className="w-full max-w-md bg-[#151a21] border border-white/[0.08] rounded-2xl p-6 sm:p-8 flex flex-col gap-5">
+    <div className="relative flex-1 overflow-auto p-4 sm:p-8 flex items-center justify-center bg-[#04060b]">
+      <ThreeTradingChartBackground />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-[1]"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 45%, rgba(4, 6, 11, 0.14) 0%, rgba(4, 6, 11, 0.44) 65%, rgba(2, 3, 7, 0.78) 100%)',
+        }}
+      />
+
+      <div className="relative z-10 overflow-hidden w-full max-w-md rounded-2xl bg-gradient-to-b from-[#111723] via-[#090d14] to-[#05070b] border border-white/[0.11] p-6 sm:p-8 flex flex-col gap-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_28px_80px_rgba(0,0,0,0.92)]">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-[#00e676] via-[#38bdf8] to-[#f59e0b]"
+        />
+
         <div className="flex items-center justify-between gap-4">
           <Logo />
           <button
             type="button"
             onClick={onCancelToTrade}
-            className="text-xs font-medium text-slate-400 hover:text-white transition-colors cursor-pointer"
+            className="px-3 py-1.5 rounded-lg btn-3d-black text-xs font-semibold text-slate-300 hover:text-white transition-all cursor-pointer"
           >
             Back to Chart
           </button>
@@ -247,7 +263,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
             <div>
               {otpPrompt.deliveryMode === 'SENT' ? (
                 <>
-                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#00c853] mb-1">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#00e676] mb-1">
                     <MailCheck className="w-4 h-4" />
                     <span>Gmail OTP Verification</span>
                   </div>
@@ -282,10 +298,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     Enter Login OTP Code
                   </h1>
                   <p
-                    className={`text-xs mt-2 rounded-lg border px-3 py-2 leading-relaxed ${
+                    className={`text-xs mt-2 rounded-xl border px-3 py-2 leading-relaxed ${
                       otpPrompt.deliveryMode === 'PREVIEW_ONLY'
                         ? 'border-amber-500/35 bg-amber-500/10 text-amber-100/90'
-                        : 'border-[#ff1744]/35 bg-[#ff1744]/10 text-rose-100/90'
+                        : 'border-[#ff2e54]/35 bg-[#ff2e54]/10 text-rose-100/90'
                     }`}
                   >
                     {otpPrompt.deliveryMode === 'PREVIEW_ONLY'
@@ -297,11 +313,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
 
             <div>
-              <label htmlFor="login-otp-code" className="block text-xs font-medium text-slate-300 mb-1.5">
+              <label htmlFor="login-otp-code" className="block text-xs font-semibold text-slate-300 mb-1.5">
                 6-Digit Gmail OTP Code
               </label>
               <div className="relative flex items-center">
-                <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5" aria-hidden="true" />
+                <KeyRound className="w-4 h-4 text-[#38bdf8] absolute left-3.5" aria-hidden="true" />
                 <input
                   ref={otpInputRef}
                   id="login-otp-code"
@@ -314,7 +330,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   value={otpCode}
                   onChange={(e) => setOtpCode(normalizeOtpInput(e.target.value))}
                   placeholder="Enter 6-digit OTP"
-                  className="w-full h-12 bg-[#0b0e11] border border-white/[0.12] focus:border-[#00c853] rounded-xl pl-10 pr-4 text-lg font-mono tracking-[0.3em] text-white placeholder:text-slate-500 placeholder:text-sm placeholder:tracking-normal focus:outline-none"
+                  className="w-full h-12 well-3d-black focus:border-[#00e676] rounded-xl pl-10 pr-4 text-lg font-mono tracking-[0.3em] text-white placeholder:text-slate-500 placeholder:text-sm placeholder:tracking-normal focus:outline-none"
                 />
               </div>
             </div>
@@ -323,7 +339,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               <div
                 role="alert"
                 data-testid="auth-error-banner"
-                className="text-xs text-[#ff6b81] bg-[#ff1744]/10 border border-[#ff1744]/30 rounded-lg px-3 py-2.5"
+                className="text-xs text-[#ff6b81] bg-[#ff2e54]/10 border border-[#ff2e54]/35 rounded-xl px-3 py-2.5"
               >
                 {error}
               </div>
@@ -333,7 +349,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               type="submit"
               disabled={submitting}
               data-testid="verify-login-otp-btn"
-              className="h-12 rounded-xl bg-[#00c853] hover:bg-[#00db5b] disabled:opacity-50 text-[#04140a] font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="h-12 rounded-xl bg-gradient-to-r from-[#00c853] via-[#00e676] to-[#10b981] hover:brightness-110 disabled:opacity-50 text-[#031409] font-extrabold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_10px_24px_rgba(0,200,83,0.35)]"
             >
               <MailCheck className="w-4 h-4" aria-hidden="true" />
               <span>{submitting ? 'Verifying OTP...' : 'Verify OTP & Sign In'}</span>
@@ -358,7 +374,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 disabled={resendCooldown > 0 || resendingOtp}
                 data-testid="resend-login-otp-btn"
                 onClick={() => void handleResendOtp()}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#00c853] disabled:text-slate-500 hover:underline cursor-pointer disabled:cursor-not-allowed"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#38bdf8] disabled:text-slate-500 hover:underline cursor-pointer disabled:cursor-not-allowed"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${resendingOtp ? 'animate-spin' : ''}`} />
                 <span>
@@ -375,7 +391,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
           <>
             <div>
               <h1
-                className="text-2xl font-bold text-white"
+                className="text-2xl font-extrabold bg-gradient-to-r from-white via-slate-100 to-cyan-200 bg-clip-text text-transparent"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 {mode === 'login' ? 'Sign in to your account' : 'Create your trading account'}
@@ -388,25 +404,25 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
 
             {noticeMessage && (
-              <div className="text-xs text-slate-200 bg-[#0b0e11] border border-white/[0.1] rounded-xl px-3.5 py-2.5">
+              <div className="text-xs text-slate-200 well-3d-black rounded-xl px-3.5 py-2.5">
                 {noticeMessage}
               </div>
             )}
 
-            {/* Login / Sign Up Switcher */}
+            {/* 3D Login / Sign Up Switcher */}
             <div
               role="tablist"
               aria-label="Authentication mode"
-              className="grid grid-cols-2 gap-1 p-1 bg-[#0b0e11] border border-white/[0.08] rounded-xl"
+              className="grid grid-cols-2 gap-1 p-1 well-3d-black rounded-xl"
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={mode === 'login'}
                 onClick={() => handleSwitchMode('login')}
-                className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                   mode === 'login'
-                    ? 'bg-white/[0.12] text-white'
+                    ? 'bg-gradient-to-b from-[#0ea5e9] to-[#0284c7] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_4px_14px_rgba(14,165,233,0.35)]'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
@@ -417,9 +433,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 role="tab"
                 aria-selected={mode === 'signup'}
                 onClick={() => handleSwitchMode('signup')}
-                className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                   mode === 'signup'
-                    ? 'bg-white/[0.12] text-white'
+                    ? 'bg-gradient-to-b from-[#00e676] to-[#00b84a] text-[#031409] shadow-[inset_0_1px_0_rgba(255,255,255,0.4),0_4px_14px_rgba(0,200,83,0.35)]'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
@@ -431,11 +447,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
             {mode === 'login' && savedAccounts.length > 0 && (
               <div
                 data-testid="saved-accounts-section"
-                className="bg-[#0b0e11] border border-white/[0.09] rounded-xl p-3 flex flex-col gap-2"
+                className="well-3d-black rounded-xl p-3 flex flex-col gap-2"
               >
                 <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                    <UserCheck className="w-3.5 h-3.5 text-[#00c853]" aria-hidden="true" />
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                    <UserCheck className="w-3.5 h-3.5 text-[#00e676]" aria-hidden="true" />
                     Saved Gmail Accounts
                   </span>
                 </div>
@@ -445,10 +461,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     <div
                       key={saved.userId}
                       data-testid={`saved-account-card-${idx}`}
-                      className="flex items-center justify-between gap-2 bg-[#151a21] border border-white/[0.08] rounded-lg px-3 py-2"
+                      className="flex items-center justify-between gap-2 btn-3d-black rounded-lg px-3 py-2"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-white truncate">
+                        <div className="text-xs font-bold text-white truncate">
                           {saved.fullName}
                         </div>
                         <div className="text-[11px] text-slate-400 truncate">{saved.email}</div>
@@ -459,7 +475,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                           type="button"
                           data-testid={`quick-login-btn-${idx}`}
                           onClick={() => handleSelectSavedGmail(saved)}
-                          className="px-3 py-1.5 rounded-lg bg-[#00c853] hover:bg-[#00e676] text-[#04140a] text-xs font-bold cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg bg-gradient-to-b from-[#00e676] to-[#00b84a] hover:brightness-110 text-[#031409] text-xs font-extrabold cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
                         >
                           Use Gmail
                         </button>
@@ -468,7 +484,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                           onClick={() => onRemoveSavedAccount(saved.userId)}
                           aria-label={`Remove saved account ${saved.email}`}
                           data-testid={`remove-saved-btn-${idx}`}
-                          className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-[#ff1744] hover:bg-white/[0.05] cursor-pointer"
+                          className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-[#ff2e54] hover:bg-white/[0.06] cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
@@ -483,7 +499,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               {mode === 'signup' && (
                 <>
                   <div>
-                    <label htmlFor="auth-fullname" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    <label htmlFor="auth-fullname" className="block text-xs font-semibold text-slate-300 mb-1.5">
                       Username / Full Name
                     </label>
                     <input
@@ -495,12 +511,12 @@ export const AuthView: React.FC<AuthViewProps> = ({
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Enter your username or full name"
-                      className="w-full h-11 bg-[#0b0e11] border border-white/[0.09] focus:border-[#00c853]/60 rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                      className="w-full h-11 well-3d-black focus:border-[#00e676] rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none transition-colors"
                     />
                   </div>
 
                   <div>
-                    <label htmlFor="auth-country" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    <label htmlFor="auth-country" className="block text-xs font-semibold text-slate-300 mb-1.5">
                       Country of Residence
                     </label>
                     <select
@@ -508,10 +524,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
                       name="country"
                       value={country}
                       onChange={(e) => setCountry(e.target.value)}
-                      className="w-full h-11 bg-[#0b0e11] border border-white/[0.09] focus:border-[#00c853]/60 rounded-xl px-3.5 text-sm text-white focus:outline-none"
+                      className="w-full h-11 well-3d-black bg-[#06080d] focus:border-[#00e676] rounded-xl px-3.5 text-sm text-white focus:outline-none transition-colors"
                     >
                       {COUNTRIES.map((c) => (
-                        <option key={c} value={c}>
+                        <option key={c} value={c} className="bg-[#090d14] text-white">
                           {c}
                         </option>
                       ))}
@@ -521,7 +537,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
               )}
 
               <div>
-                <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300 mb-1.5">
+                <label htmlFor="auth-email" className="block text-xs font-semibold text-slate-300 mb-1.5">
                   Gmail / Email Address
                 </label>
                 <input
@@ -533,12 +549,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="yourname@gmail.com"
-                  className="w-full h-11 bg-[#0b0e11] border border-white/[0.09] focus:border-[#00c853]/60 rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                  className={`w-full h-11 well-3d-black rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none transition-colors ${
+                    mode === 'signup' ? 'focus:border-[#00e676]' : 'focus:border-[#38bdf8]'
+                  }`}
                 />
               </div>
 
               <div>
-                <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300 mb-1.5">
+                <label htmlFor="auth-password" className="block text-xs font-semibold text-slate-300 mb-1.5">
                   Password
                 </label>
                 <div className="relative flex items-center">
@@ -552,7 +570,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder={mode === 'signup' ? 'Minimum 8 characters' : 'Enter your password'}
-                    className="w-full h-11 bg-[#0b0e11] border border-white/[0.09] focus:border-[#00c853]/60 rounded-xl pl-3.5 pr-11 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                    className={`w-full h-11 well-3d-black rounded-xl pl-3.5 pr-11 text-sm text-white placeholder:text-slate-500 focus:outline-none transition-colors ${
+                      mode === 'signup' ? 'focus:border-[#00e676]' : 'focus:border-[#38bdf8]'
+                    }`}
                   />
                   <button
                     type="button"
@@ -567,7 +587,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
               {mode === 'signup' && (
                 <div>
-                  <label htmlFor="auth-confirm-password" className="block text-xs font-medium text-slate-300 mb-1.5">
+                  <label htmlFor="auth-confirm-password" className="block text-xs font-semibold text-slate-300 mb-1.5">
                     Confirm Password
                   </label>
                   <input
@@ -579,7 +599,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter your password"
-                    className="w-full h-11 bg-[#0b0e11] border border-white/[0.09] focus:border-[#00c853]/60 rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                    className="w-full h-11 well-3d-black focus:border-[#00e676] rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none transition-colors"
                   />
                 </div>
               )}
@@ -593,7 +613,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   type="checkbox"
                   checked={rememberMe}
                   onChange={(e) => setRememberMe(e.target.checked)}
-                  className="w-4 h-4 rounded border-white/20 bg-[#0b0e11] accent-[#00c853] cursor-pointer"
+                  className={`w-4 h-4 rounded border-white/20 bg-[#06080d] cursor-pointer ${
+                    mode === 'signup' ? 'accent-[#00e676]' : 'accent-[#0ea5e9]'
+                  }`}
                 />
                 <span>Keep me signed in on this device across page refreshes</span>
               </label>
@@ -602,7 +624,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 <div
                   role="alert"
                   data-testid="auth-error-banner"
-                  className="text-xs text-[#ff6b81] bg-[#ff1744]/10 border border-[#ff1744]/30 rounded-lg px-3 py-2.5 flex flex-col gap-2"
+                  className="text-xs text-[#ff6b81] bg-[#ff2e54]/10 border border-[#ff2e54]/35 rounded-xl px-3 py-2.5 flex flex-col gap-2"
                 >
                   <span>{error}</span>
                   {duplicateEmailHint && (
@@ -613,7 +635,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                         handleSwitchMode('login');
                         setTimeout(() => passwordInputRef.current?.focus(), 0);
                       }}
-                      className="self-start px-3 py-1.5 rounded-md bg-[#00c853] hover:bg-[#00e676] text-[#04140a] text-xs font-bold cursor-pointer"
+                      className="self-start px-3 py-1.5 rounded-lg bg-gradient-to-b from-[#0ea5e9] to-[#0284c7] text-white text-xs font-bold cursor-pointer"
                     >
                       Log in with {email} instead
                     </button>
@@ -624,7 +646,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
               <button
                 type="submit"
                 disabled={submitting}
-                className="h-12 rounded-xl bg-[#00c853] hover:bg-[#00db5b] disabled:opacity-50 text-[#04140a] font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer mt-1"
+                className={`h-12 rounded-xl disabled:opacity-50 text-sm flex items-center justify-center gap-2 transition-all cursor-pointer mt-1 ${
+                  mode === 'login'
+                    ? 'bg-gradient-to-r from-[#0ea5e9] via-[#06b6d4] to-[#00c853] hover:brightness-110 text-white font-bold shadow-[inset_0_1px_0_rgba(255,255,255,0.38),0_10px_28px_rgba(14,165,233,0.36)]'
+                    : 'bg-gradient-to-r from-[#00c853] via-[#00e676] to-[#10b981] hover:brightness-110 text-[#031409] font-extrabold shadow-[inset_0_1px_0_rgba(255,255,255,0.45),0_10px_28px_rgba(0,200,83,0.38)]'
+                }`}
               >
                 {mode === 'login' ? (
                   <>
@@ -643,7 +669,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 <button
                   type="button"
                   onClick={handleFillDemo}
-                  className="h-10 rounded-xl bg-[#0b0e11] hover:bg-white/[0.05] border border-white/[0.08] text-xs font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
+                  className="h-10 rounded-xl btn-3d-black text-xs font-semibold text-slate-300 hover:text-white transition-all cursor-pointer"
                 >
                   Fill Demo Account (demo@optiontrading.app)
                 </button>
@@ -658,7 +684,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                       setError(err instanceof Error ? err.message : 'Google sign-in failed.');
                     });
                   }}
-                  className="h-11 rounded-xl bg-[#0b0e11] hover:bg-white/[0.06] border border-white/[0.12] text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  className="h-11 rounded-xl btn-3d-black text-xs font-semibold text-white flex items-center justify-center gap-2 transition-all cursor-pointer"
                 >
                   <svg viewBox="0 0 24 24" className="w-4 h-4" aria-hidden="true">
                     <path
