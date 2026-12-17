@@ -71,7 +71,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     <nav
       aria-label="Mobile Bottom Navigation"
       data-testid="mobile-bottom-nav"
-      className="lg:hidden h-[56px] shrink-0 bg-[#0f131b] border-t border-white/[0.08] grid grid-cols-5 items-center px-1 z-30"
+      className="lg:hidden h-[56px] shrink-0 bg-gradient-to-t from-[#050709] via-[#080b10] to-[#0f131b] border-t border-white/[0.09] shadow-[0_-8px_24px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.06)] grid grid-cols-5 items-center px-1 z-30"
     >
       {items.map((item) => {
         const Icon = item.icon;

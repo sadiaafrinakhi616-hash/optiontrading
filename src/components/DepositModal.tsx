@@ -376,7 +376,7 @@ export const DepositModal: React.FC<DepositModalProps> = ({
         aria-modal="true"
         aria-labelledby="deposit-modal-title"
         data-testid="deposit-modal"
-        className="relative z-10 w-full max-w-[780px] max-h-[92vh] bg-[#222733] border border-white/[0.08] rounded-xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
+        className="relative z-10 w-full max-w-[780px] max-h-[92vh] card-3d-black rounded-2xl shadow-[0_28px_72px_rgba(0,0,0,0.85)] flex flex-col overflow-hidden"
       >
         {/* Modal Header */}
         <div className="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
@@ -388,7 +388,7 @@ export const DepositModal: React.FC<DepositModalProps> = ({
             >
               Deposit
             </h2>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#181c25] border border-white/[0.07] text-[11px] text-slate-300">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md well-3d-black text-[11px] text-slate-300">
               <span>Live:</span>
               <span
                 data-testid="deposit-modal-live-balance"
@@ -459,10 +459,10 @@ export const DepositModal: React.FC<DepositModalProps> = ({
                       setShowHistory(false);
                     }}
                     aria-pressed={isActive}
-                    className={`w-full rounded-[7px] px-3 py-2.5 md:px-4 md:py-3 text-left transition-all cursor-pointer border ${
+                    className={`w-full rounded-[9px] px-3 py-2.5 md:px-4 md:py-3 text-left transition-all cursor-pointer border ${
                       isActive
-                        ? 'bg-[#0caf52] border-[#18c764] text-white shadow-[0_6px_18px_rgba(12,175,82,0.26)]'
-                        : 'bg-[#2a303d] hover:bg-[#323949] border-white/[0.06] text-white'
+                        ? 'bg-gradient-to-b from-[#0fd663] to-[#089e47] border-[#26f07a]/40 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_8px_20px_rgba(12,175,82,0.32)]'
+                        : 'btn-3d-black text-white'
                     }`}
                   >
                     <div className="flex items-center gap-2">
@@ -536,13 +536,14 @@ export const DepositModal: React.FC<DepositModalProps> = ({
                   {recentDeposits.map((dep) => (
                     <div
                       key={dep.id}
-                      className="bg-[#181c25] border border-white/[0.08] rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                      className="well-3d-black rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
                     >
                       <div className="min-w-0">
                         <div className="font-mono tabular-nums font-semibold text-white flex flex-wrap items-center gap-1.5">
-                          <span>
-                            {formatCurrency(dep.amount)} · {dep.network}
+                          <span className="text-[#00c853] font-bold">
+                            +{formatCurrency(Math.abs(dep.amount))}
                           </span>
+                          <span className="text-slate-300">· {dep.network}</span>
                           {(dep.bonusAmount ?? 0) > 0 && (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#0caf52]/20 text-[#19e674]">
                               +{formatCurrency(dep.bonusAmount!)} ({dep.promoCode})
@@ -895,13 +896,14 @@ export const DepositModal: React.FC<DepositModalProps> = ({
                   {recentDeposits.slice(0, 4).map((dep) => (
                     <div
                       key={dep.id}
-                      className="bg-[#181c25] border border-white/[0.07] rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      className="well-3d-black rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
                         <div className="font-mono tabular-nums font-semibold text-white flex flex-wrap items-center gap-1.5">
-                          <span>
-                            {formatCurrency(dep.amount)} · {dep.network}
+                          <span className="text-[#00c853] font-bold">
+                            +{formatCurrency(Math.abs(dep.amount))}
                           </span>
+                          <span className="text-slate-300">· {dep.network}</span>
                           {(dep.bonusAmount ?? 0) > 0 && (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#0caf52]/20 text-[#19e674]">
                               +{formatCurrency(dep.bonusAmount!)} ({dep.promoCode})

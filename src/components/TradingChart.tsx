@@ -2244,15 +2244,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ? 'bg-[#f8fafc]'
       : themeTemplate === 'twilight'
         ? 'bg-[#161e2e]'
-        : 'bg-[#131722]';
+        : 'bg-[#030508]';
   const chartCanvasBg =
     themeTemplate === 'light'
       ? 'bg-[#f8fafc]'
       : themeTemplate === 'twilight'
         ? 'bg-gradient-to-b from-[#172033] to-[#131a29]'
-        : isRealPair
-          ? 'bg-[#131722]'
-          : 'bg-gradient-to-b from-[#131822] to-[#0e131b]';
+        : 'bg-[#030508] shadow-[inset_0_2px_22px_rgba(0,0,0,0.95),inset_0_0_60px_rgba(0,0,0,0.7)]';
 
   return (
     <section
@@ -2263,13 +2261,61 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       <div
         className={`relative flex-1 min-h-[240px] md:min-h-[280px] overflow-hidden ${chartCanvasBg}`}
       >
-        {/* Subtle, non-distracting background watermark (opacity 0.05) */}
+        {/* Sleek Black 3D HD Studio Backdrop (default dark theme only) */}
+        {!isLightTheme && themeTemplate !== 'twilight' && (
+          <>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute inset-0 z-0"
+              style={{
+                background:
+                  'radial-gradient(ellipse 74% 60% at 50% 42%, rgba(16, 27, 46, 0.72) 0%, rgba(7, 10, 17, 0.94) 58%, #020305 100%)',
+              }}
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute -top-24 right-[8%] w-[440px] h-[300px] rounded-full blur-[110px] z-0"
+              style={{
+                background: 'radial-gradient(circle, rgba(0, 200, 83, 0.075) 0%, transparent 72%)',
+              }}
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute -bottom-24 left-[10%] w-[460px] h-[300px] rounded-full blur-[120px] z-0"
+              style={{
+                background: 'radial-gradient(circle, rgba(56, 189, 248, 0.065) 0%, transparent 72%)',
+              }}
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute inset-x-0 bottom-0 h-[42%] overflow-hidden z-0"
+              style={{
+                maskImage:
+                  'linear-gradient(to top, rgba(0,0,0,0.75) 0%, rgba(0,0,0,0.22) 52%, transparent 100%)',
+                WebkitMaskImage:
+                  'linear-gradient(to top, rgba(0,0,0,0.75) 0%, rgba(0,0,0,0.22) 52%, transparent 100%)',
+              }}
+            >
+              <div
+                className="w-[140%] -ml-[20%] h-[200%] origin-bottom"
+                style={{
+                  transform: 'perspective(560px) rotateX(68deg)',
+                  backgroundImage:
+                    'linear-gradient(to right, rgba(56, 189, 248, 0.075) 1px, transparent 1px), linear-gradient(to bottom, rgba(148, 163, 184, 0.085) 1px, transparent 1px)',
+                  backgroundSize: '48px 36px',
+                }}
+              />
+            </div>
+          </>
+        )}
+
+        {/* Subtle, non-distracting background watermark (opacity 0.045) */}
         <div
           aria-hidden="true"
-          className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0 opacity-[0.05]"
+          className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0 opacity-[0.045]"
         >
           <div className="text-center">
-            <div className={`text-6xl sm:text-8xl font-black tracking-[0.2em] ${isLightTheme ? 'text-slate-900' : 'text-slate-200'}`}>
+            <div className={`text-6xl sm:text-8xl font-black tracking-[0.2em] drop-shadow-[0_6px_18px_rgba(0,0,0,0.85)] ${isLightTheme ? 'text-slate-900' : 'text-slate-200'}`}>
               {accountMode}
             </div>
             <div className={`text-xs sm:text-sm font-mono uppercase tracking-[0.28em] mt-1 ${isLightTheme ? 'text-slate-700' : 'text-slate-300'}`}>
@@ -2294,7 +2340,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {showOfficialTvWidget && isRealMarketSymbol(selectedSymbol) && (
           <div
             data-testid="tradingview-widget-container"
-            className="absolute inset-0 z-[6] bg-[#131722] flex flex-col"
+            className="absolute inset-0 z-[6] bg-[#040609] flex flex-col"
           >
             <div className="px-3 py-1.5 bg-[#1b202d] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="font-semibold text-slate-200">
@@ -2345,14 +2391,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               aria-pressed={showSupportResistance}
               title="Toggle Support & Resistance lines"
               onClick={() => setShowSupportResistance((prev) => !prev)}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold border transition-colors cursor-pointer whitespace-nowrap shadow-md ${
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold border transition-all cursor-pointer whitespace-nowrap ${
                 isLightTheme
                   ? showSupportResistance
-                    ? 'bg-white/95 border-slate-300 text-slate-900'
-                    : 'bg-slate-100/95 hover:bg-slate-200 border-slate-300 text-slate-500'
+                    ? 'bg-white/95 border-slate-300 text-slate-900 shadow-md'
+                    : 'bg-slate-100/95 hover:bg-slate-200 border-slate-300 text-slate-500 shadow-md'
                   : showSupportResistance
-                    ? 'bg-[#171e2b]/95 border-slate-400/35 text-slate-100'
-                    : 'bg-[#0e131b]/90 hover:bg-[#171e2b] border-white/[0.08] text-slate-400'
+                    ? 'btn-3d-black text-white border-white/20'
+                    : 'bg-[#080b10]/90 hover:bg-[#121721] border-white/[0.08] text-slate-400 shadow-lg'
               }`}
             >
               S/R
@@ -2794,10 +2840,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {!showOfficialTvWidget && (
           <div
             data-testid="chart-zoom-controls"
-            className={`hidden lg:inline-flex items-center absolute bottom-7 2xl:bottom-9 left-1/2 -translate-x-1/2 z-[16] border rounded-md overflow-hidden shadow-md ${
+            className={`hidden lg:inline-flex items-center absolute bottom-7 2xl:bottom-9 left-1/2 -translate-x-1/2 z-[16] border rounded-lg overflow-hidden ${
               isLightTheme
-                ? 'bg-white/95 border-slate-300'
-                : 'bg-[#202736]/90 border-white/[0.09]'
+                ? 'bg-white/95 border-slate-300 shadow-md'
+                : 'btn-3d-black'
             }`}
           >
             <button
@@ -2843,12 +2889,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               title="Drawing tools"
               aria-label="Chart drawing tools"
               aria-expanded={drawingMenuOpen}
-              className={`w-9 h-9 2xl:w-10 2xl:h-10 rounded-[7px] border flex items-center justify-center transition-colors cursor-pointer shadow-sm ${
+              className={`w-9 h-9 2xl:w-10 2xl:h-10 rounded-[8px] border flex items-center justify-center transition-all cursor-pointer ${
                 drawingMenuOpen || activeDrawingTool !== null
-                  ? 'bg-white border-white text-[#1e2433]'
+                  ? 'bg-white border-white text-[#1e2433] shadow-lg'
                   : isLightTheme
-                    ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-700'
-                    : 'bg-[#222938]/90 hover:bg-[#2b3447] border-white/[0.09] text-slate-200'
+                    ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-700 shadow-sm'
+                    : 'btn-3d-black text-slate-200'
               }`}
             >
               <Pencil className="w-3.5 h-3.5 2xl:w-4 2xl:h-4" aria-hidden="true" />
@@ -2912,12 +2958,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               title="Candle timeframe"
               aria-label="Quick candle timeframe"
               aria-expanded={showQuickTfMenu}
-              className={`w-9 h-9 2xl:w-10 2xl:h-10 rounded-[7px] border text-[12px] 2xl:text-[13px] font-mono font-bold flex items-center justify-center transition-colors cursor-pointer shadow-sm ${
+              className={`w-9 h-9 2xl:w-10 2xl:h-10 rounded-[8px] border text-[12px] 2xl:text-[13px] font-mono font-bold flex items-center justify-center transition-all cursor-pointer ${
                 showQuickTfMenu
-                  ? 'bg-white border-white text-[#1e2433]'
+                  ? 'bg-white border-white text-[#1e2433] shadow-lg'
                   : isLightTheme
-                    ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-800'
-                    : 'bg-[#222938]/95 hover:bg-[#2b3447] border-white/[0.12] text-white'
+                    ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-800 shadow-sm'
+                    : 'btn-3d-black text-white'
               }`}
             >
               {timeframe}
@@ -2962,12 +3008,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               title="Chart candle type"
               aria-label="Chart candle type"
               aria-expanded={chartTypeMenuOpen}
-              className={`relative w-9 h-9 2xl:w-10 2xl:h-10 rounded-[7px] border flex items-center justify-center transition-colors cursor-pointer shadow-sm ${
+              className={`relative w-9 h-9 2xl:w-10 2xl:h-10 rounded-[8px] border flex items-center justify-center transition-all cursor-pointer ${
                 chartTypeMenuOpen
-                  ? 'bg-white border-white text-[#1e2433]'
+                  ? 'bg-white border-white text-[#1e2433] shadow-lg'
                   : isLightTheme
-                    ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-700'
-                    : 'bg-[#222938]/90 hover:bg-[#2b3447] border-white/[0.09] text-slate-200'
+                    ? 'bg-white/95 hover:bg-slate-100 border-slate-300 text-slate-700 shadow-sm'
+                    : 'btn-3d-black text-slate-200'
               }`}
             >
               {renderChartStyleIcon(chartStyle, 'w-[17px] h-[17px] 2xl:w-[19px] 2xl:h-[19px]')}

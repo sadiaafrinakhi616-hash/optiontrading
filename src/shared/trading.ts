@@ -1954,16 +1954,23 @@ export function reconcileTransactionsWithWalletRequests(
   const seenWithdrawalIds = new Set<string>();
 
   const reconciled = transactions.map((tx) => {
-    if (!tx.requestId) return tx;
+    const normalizedTx =
+      tx.type === 'WITHDRAWAL' && tx.amount > 0
+        ? { ...tx, amount: -Math.abs(tx.amount) }
+        : tx.type === 'DEPOSIT' && tx.amount < 0
+          ? { ...tx, amount: Math.abs(tx.amount) }
+          : tx;
 
-    const noteLower = (tx.note || '').toLowerCase();
-    const assetLower = (tx.methodOrAsset || '').toLowerCase();
+    if (!normalizedTx.requestId) return normalizedTx;
+
+    const noteLower = (normalizedTx.note || '').toLowerCase();
+    const assetLower = (normalizedTx.methodOrAsset || '').toLowerCase();
     const isRefundTx =
-      tx.type === 'DEPOSIT' &&
+      normalizedTx.type === 'DEPOSIT' &&
       (noteLower.includes('refund') || assetLower.includes('refund'));
 
-    if (tx.type === 'DEPOSIT' && !isRefundTx) {
-      const dep = depositById.get(tx.requestId);
+    if (normalizedTx.type === 'DEPOSIT' && !isRefundTx) {
+      const dep = depositById.get(normalizedTx.requestId);
       if (dep) {
         seenDepositIds.add(dep.id);
         const mappedStatus: TransactionStatus =
@@ -1972,33 +1979,33 @@ export function reconcileTransactionsWithWalletRequests(
             : dep.status === 'REJECTED'
               ? 'REJECTED'
               : 'PENDING';
-        const txRank = getTxStatusRank(tx.status);
+        const txRank = getTxStatusRank(normalizedTx.status);
         const reqRank = getTxStatusRank(mappedStatus);
-        if (reqRank >= txRank && mappedStatus !== tx.status) {
+        if (reqRank >= txRank && mappedStatus !== normalizedTx.status) {
           const updatedNote =
             dep.status === 'APPROVED'
               ? `Approved ${dep.network} deposit${dep.txHash ? ` · TxID ${dep.txHash}` : ''}`
               : dep.status === 'REJECTED'
                 ? `Rejected ${dep.network} deposit${dep.reviewNote ? ` (${dep.reviewNote})` : ''}`
-                : tx.note;
+                : normalizedTx.note;
           return {
-            ...tx,
+            ...normalizedTx,
             status: mappedStatus,
             note: updatedNote,
-            network: tx.network || dep.network,
-            txHash: tx.txHash || dep.txHash,
+            network: normalizedTx.network || dep.network,
+            txHash: normalizedTx.txHash || dep.txHash,
           };
         }
         return {
-          ...tx,
-          network: tx.network || dep.network,
-          txHash: tx.txHash || dep.txHash,
+          ...normalizedTx,
+          network: normalizedTx.network || dep.network,
+          txHash: normalizedTx.txHash || dep.txHash,
         };
       }
     }
 
-    if (tx.type === 'WITHDRAWAL') {
-      const wd = withdrawalById.get(tx.requestId);
+    if (normalizedTx.type === 'WITHDRAWAL') {
+      const wd = withdrawalById.get(normalizedTx.requestId);
       if (wd) {
         seenWithdrawalIds.add(wd.id);
         const mappedStatus: TransactionStatus =
@@ -2007,30 +2014,30 @@ export function reconcileTransactionsWithWalletRequests(
             : wd.status === 'REJECTED'
               ? 'REJECTED'
               : 'PENDING';
-        const txRank = getTxStatusRank(tx.status);
+        const txRank = getTxStatusRank(normalizedTx.status);
         const reqRank = getTxStatusRank(mappedStatus);
-        if (reqRank >= txRank && mappedStatus !== tx.status) {
+        if (reqRank >= txRank && mappedStatus !== normalizedTx.status) {
           const updatedNote =
             wd.status === 'APPROVED'
               ? `Approved ${wd.network} withdrawal to ${wd.destinationAddress}`
               : wd.status === 'REJECTED'
                 ? `Rejected ${wd.network} withdrawal${wd.reviewNote ? ` (${wd.reviewNote})` : ''} — funds refunded`
-                : tx.note;
+                : normalizedTx.note;
           return {
-            ...tx,
+            ...normalizedTx,
             status: mappedStatus,
             note: updatedNote,
-            network: tx.network || wd.network,
+            network: normalizedTx.network || wd.network,
           };
         }
         return {
-          ...tx,
-          network: tx.network || wd.network,
+          ...normalizedTx,
+          network: normalizedTx.network || wd.network,
         };
       }
     }
 
-    return tx;
+    return normalizedTx;
   });
 
   const additions: WalletTransaction[] = [];

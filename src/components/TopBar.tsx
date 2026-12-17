@@ -137,7 +137,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
-    <header className="h-[48px] md:h-[50px] 2xl:h-14 shrink-0 bg-[#151a21] border-b border-white/[0.07] px-2 sm:px-3.5 lg:px-4 2xl:px-5 flex items-center justify-between gap-1.5 sm:gap-2 z-30">
+    <header className="h-[48px] md:h-[50px] 2xl:h-14 shrink-0 bg-gradient-to-b from-[#11151d] via-[#090c11] to-[#050709] border-b border-white/[0.09] shadow-[0_8px_24px_rgba(0,0,0,0.8),inset_0_1px_0_rgba(255,255,255,0.08)] px-2 sm:px-3.5 lg:px-4 2xl:px-5 flex items-center justify-between gap-1.5 sm:gap-2 z-30">
       <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
         <button
           type="button"
@@ -166,8 +166,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             aria-expanded={switcherOpen}
             aria-label={`Switch account, currently ${isLive ? 'Live' : 'Demo'} account with balance ${formatCurrency(balance)}`}
             data-testid="account-switcher-trigger"
-            className={`flex items-center gap-1.5 sm:gap-2.5 bg-[#0b0e11] hover:bg-[#0f1419] border rounded-lg min-h-[34px] px-2 sm:px-3 py-1 sm:py-1.5 transition-colors cursor-pointer ${
-              isLive ? 'border-[#00c853]/40' : 'border-[#38bdf8]/40'
+            className={`flex items-center gap-1.5 sm:gap-2.5 bg-gradient-to-b from-[#121721] to-[#05070a] hover:from-[#171e2b] hover:to-[#080b10] border rounded-lg min-h-[34px] px-2 sm:px-3 py-1 sm:py-1.5 transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_4px_12px_rgba(0,0,0,0.75)] ${
+              isLive ? 'border-[#00c853]/45' : 'border-[#38bdf8]/45'
             }`}
           >
             <div className="flex flex-col sm:flex-row sm:items-baseline sm:gap-2 text-left leading-none">
@@ -210,7 +210,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 role="menu"
                 aria-label="Trading accounts"
                 data-testid="account-switcher-menu"
-                className="fixed inset-x-3 top-[54px] mx-auto w-auto max-w-sm sm:mx-0 sm:max-w-none sm:absolute sm:inset-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 bg-[#151a21] border border-white/[0.14] rounded-xl shadow-2xl shadow-black/80 p-3 sm:p-2.5 z-50 flex flex-col gap-2"
+                className="fixed inset-x-3 top-[54px] mx-auto w-auto max-w-sm sm:mx-0 sm:max-w-none sm:absolute sm:inset-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 card-3d-black rounded-xl shadow-[0_24px_48px_rgba(0,0,0,0.92)] p-3 sm:p-2.5 z-50 flex flex-col gap-2"
               >
                 <div className="px-1.5 pt-0.5 pb-1 flex items-center justify-between">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -340,7 +340,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             aria-label="Open notifications"
             aria-expanded={notificationsOpen}
             data-testid="topbar-notifications-btn"
-            className="inline-flex items-center justify-center gap-1.5 h-[34px] sm:h-9 px-2 sm:px-2.5 rounded-lg bg-[#242b38] hover:bg-[#2d3646] border border-white/[0.08] text-white transition-colors cursor-pointer shrink-0"
+            className="btn-3d-black inline-flex items-center justify-center gap-1.5 h-[34px] sm:h-9 px-2 sm:px-2.5 rounded-lg text-white transition-all cursor-pointer shrink-0"
           >
             <Bell className="w-4 h-4 text-white shrink-0" aria-hidden="true" />
             {unreadNotificationsCount > 0 && (
@@ -369,7 +369,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onNavigateDeposit}
           data-testid="topbar-deposit-btn"
-          className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-[#00c853] hover:bg-[#00e676] active:scale-[0.98] text-[#04140a] text-[12px] sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer leading-none min-h-[34px]"
+          className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 md:px-3.5 md:py-2 rounded-lg bg-gradient-to-b from-[#00e660] via-[#00c853] to-[#009c40] hover:from-[#00f266] hover:to-[#00b048] active:translate-y-[1px] border border-[#3bff8c]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.38),0_4px_14px_rgba(0,200,83,0.32),0_2px_0_#006d2c] text-[#031409] text-[12px] sm:text-sm font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer leading-none min-h-[34px]"
         >
           <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" aria-hidden="true" />
           <span>Deposit</span>
@@ -381,7 +381,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onNavigateProfile}
             aria-label={`Open profile for ${user.fullName}`}
             data-testid="topbar-profile-btn"
-            className="inline-flex items-center justify-center gap-2 w-8 h-8 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 rounded-lg bg-[#0b0e11] hover:bg-white/[0.06] border border-white/[0.1] text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="btn-3d-black inline-flex items-center justify-center gap-2 w-8 h-8 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 rounded-lg text-xs font-semibold text-white transition-all cursor-pointer whitespace-nowrap shrink-0"
           >
             <span className="w-5 h-5 rounded-md bg-[#00c853]/15 text-[#00c853] text-[10px] font-bold flex items-center justify-center shrink-0">
               {initials || <User className="w-3.5 h-3.5" />}
@@ -404,7 +404,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={() => onNavigateAuth('login')}
               aria-label="Log in to account"
               data-testid="topbar-login-btn"
-              className="inline-flex items-center justify-center gap-1.5 w-8 h-8 sm:w-auto sm:h-auto sm:px-3 sm:py-2 rounded-lg bg-[#0b0e11] hover:bg-white/[0.06] border border-white/[0.1] text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="btn-3d-black inline-flex items-center justify-center gap-1.5 w-8 h-8 sm:w-auto sm:h-auto sm:px-3 sm:py-2 rounded-lg text-xs font-semibold text-slate-200 hover:text-white transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               <User className="w-3.5 h-3.5 sm:hidden" aria-hidden="true" />
               <span className="hidden sm:inline">Log In</span>
@@ -413,7 +413,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={() => onNavigateAuth('signup')}
               data-testid="topbar-signup-btn"
-              className="hidden sm:inline-flex items-center px-3 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="btn-3d-black hidden sm:inline-flex items-center px-3 py-2 rounded-lg text-xs font-semibold text-white transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               Sign Up
             </button>

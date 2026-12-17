@@ -202,7 +202,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
       <aside
         aria-label="Mobile Trade Execution Dock"
         data-testid="mobile-trade-dock"
-        className="relative flex lg:hidden w-full shrink-0 bg-[#12161f] border-t border-white/[0.08] px-3 pt-2.5 pb-2.5 flex-col gap-2 z-20"
+        className="relative flex lg:hidden w-full shrink-0 bg-gradient-to-b from-[#0f131b] via-[#080b10] to-[#050709] border-t border-white/[0.1] shadow-[0_-8px_24px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.06)] px-3 pt-2.5 pb-2.5 flex-col gap-2 z-20"
       >
         {(errorMessage || !marketEnabled || isRealWeekendClosed) && (
           <div
@@ -282,7 +282,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
               data-testid="mobile-time-picker-btn"
               onClick={() => setMobileTimeMenuOpen((prev) => !prev)}
               aria-expanded={mobileTimeMenuOpen}
-              className="w-full h-[43px] bg-[#161b26] hover:bg-[#1b2230] border border-white/[0.09] rounded-lg px-2.5 flex items-center justify-between gap-1.5 cursor-pointer transition-colors"
+              className="well-3d-black w-full h-[43px] rounded-lg px-2.5 flex items-center justify-between gap-1.5 cursor-pointer transition-all hover:border-white/20"
             >
               <div className="flex flex-col items-start leading-none">
                 <span className="text-[9px] uppercase tracking-wider text-slate-400">Time</span>
@@ -375,7 +375,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
           </div>
 
           {/* Right: Investment Stepper (- | amount | +) with SWITCH label */}
-          <div className="relative h-[43px] bg-[#161b26] border border-white/[0.09] focus-within:border-[#00c853]/60 rounded-lg flex items-center overflow-hidden">
+          <div className="well-3d-black relative h-[43px] focus-within:border-[#00c853]/60 rounded-lg flex items-center overflow-hidden">
             <button
               type="button"
               onClick={() => handleStep(-mobileStepSize)}
@@ -479,7 +479,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
             disabled={!canAfford}
             onClick={() => handleActionClick('UP')}
             data-testid="mobile-buy-btn"
-            className="h-[46px] px-3.5 rounded-[8px] bg-[#00c853] hover:bg-[#00db5b] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#00c853]/15"
+            className="h-[46px] px-3.5 rounded-[9px] bg-gradient-to-b from-[#00e660] via-[#00c853] to-[#009c40] hover:from-[#00f266] hover:to-[#00b048] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#3bff8c]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_6px_18px_rgba(0,200,83,0.3),0_2px_0_#006d2c] text-white font-bold text-[15px] flex items-center justify-between transition-all cursor-pointer"
           >
             <span>{labels.buy}</span>
             <span className="w-5 h-5 rounded-full bg-white/25 flex items-center justify-center shrink-0">
@@ -492,7 +492,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
             disabled={!canAfford}
             onClick={() => handleActionClick('DOWN')}
             data-testid="mobile-sell-btn"
-            className="h-[46px] px-3.5 rounded-[8px] bg-[#ff4757] hover:bg-[#ff5b69] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#ff4757]/15"
+            className="h-[46px] px-3.5 rounded-[9px] bg-gradient-to-b from-[#ff5c6a] via-[#ff3b4e] to-[#d41e30] hover:from-[#ff6b78] hover:to-[#e02437] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#ff8b96]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_6px_18px_rgba(255,59,78,0.3),0_2px_0_#961421] text-white font-bold text-[15px] flex items-center justify-between transition-all cursor-pointer"
           >
             <span>{labels.sell}</span>
             <span className="w-5 h-5 rounded-full bg-white/25 flex items-center justify-center shrink-0">
@@ -505,7 +505,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
       {/* Desktop Right-Hand Quotex Trade Execution & Docked Trade History Panel (lg+) */}
       <aside
         aria-label="Trade Execution Panel"
-        className="hidden lg:flex w-[262px] 2xl:w-[292px] shrink-0 bg-[#1a202c] border-l border-white/[0.07] flex-col min-h-0"
+        className="hidden lg:flex w-[262px] 2xl:w-[292px] shrink-0 bg-gradient-to-b from-[#0d1118] via-[#080a0f] to-[#050709] border-l border-white/[0.09] shadow-[-8px_0_28px_rgba(0,0,0,0.85),inset_1px_0_0_rgba(255,255,255,0.05)] flex-col min-h-0"
       >
         {/* Top Ticket Controls */}
         <div className="p-3 2xl:p-3.5 flex flex-col gap-2.5 2xl:gap-3 shrink-0">
@@ -554,15 +554,15 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
           {/* Time Box (Quotex Outlined Field + SWITCH TIME + Preset Grid Popover) */}
           <div className="relative flex flex-col items-center gap-1">
             <div className="relative w-full">
-              <span className="absolute -top-2 left-2.5 px-1 bg-[#1a202c] text-[10px] font-medium text-slate-400 z-10">
+              <span className="absolute -top-2 left-2.5 px-1.5 rounded bg-[#0a0d13] text-[10px] font-medium text-slate-400 z-10">
                 Time
               </span>
-              <div className="h-[38px] 2xl:h-[42px] w-full rounded-[7px] border border-white/[0.14] bg-[#151a24] flex items-center justify-between px-1.5">
+              <div className="well-3d-black h-[38px] 2xl:h-[42px] w-full rounded-[8px] flex items-center justify-between px-1.5">
                 <button
                   type="button"
                   onClick={() => handleStepDuration(-1)}
                   aria-label="Decrease expiration time"
-                  className="w-6 h-6 2xl:w-7 2xl:h-7 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                  className="btn-3d-black w-6 h-6 2xl:w-7 2xl:h-7 rounded-full text-slate-200 flex items-center justify-center transition-all cursor-pointer shrink-0"
                 >
                   <Minus className="w-3 2xl:w-3.5 h-3 2xl:h-3.5" aria-hidden="true" />
                 </button>
@@ -580,7 +580,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                   type="button"
                   onClick={() => handleStepDuration(1)}
                   aria-label="Increase expiration time"
-                  className="w-6 h-6 2xl:w-7 2xl:h-7 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                  className="btn-3d-black w-6 h-6 2xl:w-7 2xl:h-7 rounded-full text-slate-200 flex items-center justify-center transition-all cursor-pointer shrink-0"
                 >
                   <Plus className="w-3 2xl:w-3.5 h-3 2xl:h-3.5" aria-hidden="true" />
                 </button>
@@ -599,7 +599,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
             {desktopTimeMenuOpen && (
               <div
                 data-testid="desktop-time-menu"
-                className="absolute left-0 right-0 top-full mt-1.5 bg-[#252b38] border border-white/[0.12] rounded-xl p-2 shadow-2xl z-30 flex flex-col gap-1.5"
+                className="card-3d-black absolute left-0 right-0 top-full mt-1.5 rounded-xl p-2 shadow-2xl z-30 flex flex-col gap-1.5"
               >
                 <div className="grid grid-cols-4 gap-1.5">
                   {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
@@ -677,15 +677,15 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
           {/* Investment Box (Quotex Outlined Field + SWITCH) */}
           <div className="flex flex-col items-center gap-1">
             <div className="relative w-full">
-              <span className="absolute -top-2 left-2.5 px-1 bg-[#1a202c] text-[10px] font-medium text-slate-400">
+              <span className="absolute -top-2 left-2.5 px-1.5 rounded bg-[#0a0d13] text-[10px] font-medium text-slate-400 z-10">
                 Investment
               </span>
-              <div className="h-[38px] 2xl:h-[42px] w-full rounded-[7px] border border-white/[0.14] focus-within:border-[#00c853]/60 bg-[#151a24] flex items-center justify-between px-1.5">
+              <div className="well-3d-black h-[38px] 2xl:h-[42px] w-full rounded-[8px] focus-within:border-[#00c853]/60 flex items-center justify-between px-1.5">
                 <button
                   type="button"
                   onClick={() => handleStep(-mobileStepSize)}
                   aria-label={`Decrease investment by $${mobileStepSize}`}
-                  className="w-6 h-6 2xl:w-7 2xl:h-7 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                  className="btn-3d-black w-6 h-6 2xl:w-7 2xl:h-7 rounded-full text-slate-200 flex items-center justify-center transition-all cursor-pointer shrink-0"
                 >
                   <Minus className="w-3 2xl:w-3.5 h-3 2xl:h-3.5" aria-hidden="true" />
                 </button>
@@ -706,7 +706,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                   type="button"
                   onClick={() => handleStep(mobileStepSize)}
                   aria-label={`Increase investment by $${mobileStepSize}`}
-                  className="w-6 h-6 2xl:w-7 2xl:h-7 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                  className="btn-3d-black w-6 h-6 2xl:w-7 2xl:h-7 rounded-full text-slate-200 flex items-center justify-center transition-all cursor-pointer shrink-0"
                 >
                   <Plus className="w-3 2xl:w-3.5 h-3 2xl:h-3.5" aria-hidden="true" />
                 </button>
@@ -806,13 +806,13 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
           )}
 
           {/* Quotex Buy / Sell Stacked Buttons */}
-          <div className="flex flex-col gap-1.5 2xl:gap-2">
+          <div className="flex flex-col gap-2 2xl:gap-2.5">
             <button
               type="button"
               disabled={!canAfford}
               onClick={() => handleActionClick('UP')}
               data-testid="desktop-buy-btn"
-              className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[7px] bg-[#00c853] hover:bg-[#00db5b] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#00c853]/15"
+              className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[9px] bg-gradient-to-b from-[#00e660] via-[#00c853] to-[#009c40] hover:from-[#00f266] hover:to-[#00b048] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#3bff8c]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_6px_18px_rgba(0,200,83,0.3),0_2px_0_#006d2c] text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer"
             >
               <span>{labels.buy}</span>
               <span className="w-5 h-5 2xl:w-6 2xl:h-6 rounded-full bg-white/20 flex items-center justify-center">
@@ -825,7 +825,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
               disabled={!canAfford}
               onClick={() => handleActionClick('DOWN')}
               data-testid="desktop-sell-btn"
-              className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[7px] bg-[#ff3b30] hover:bg-[#ff5147] active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer shadow-md shadow-[#ff3b30]/15"
+              className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[9px] bg-gradient-to-b from-[#ff5247] via-[#ff3b30] to-[#cc1c12] hover:from-[#ff665c] hover:to-[#db2218] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#ff867f]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_6px_18px_rgba(255,59,48,0.3),0_2px_0_#8f110a] text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer"
             >
               <span>{labels.sell}</span>
               <span className="w-5 h-5 2xl:w-6 2xl:h-6 rounded-full bg-white/20 flex items-center justify-center">
@@ -839,7 +839,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
         <div
           aria-label="Trades History"
           data-testid="desktop-right-history"
-          className="flex-1 min-h-0 flex flex-col border-t border-white/[0.08] bg-[#141821]"
+          className="flex-1 min-h-0 flex flex-col border-t border-white/[0.09] bg-[#040608] shadow-[inset_0_2px_8px_rgba(0,0,0,0.85)]"
         >
           {/* 2-Tab Header: Trades (active) | History Clock (closed) */}
           <div role="tablist" aria-label="Trade history tabs" className="grid grid-cols-2 border-b border-white/[0.07] shrink-0">
@@ -900,7 +900,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                   const isExpanded = expandedTradeId === trade.id;
 
                   return (
-                    <div key={trade.id} className="bg-[#141821] hover:bg-white/[0.02] transition-colors">
+                    <div key={trade.id} className="bg-[#06080c] hover:bg-[#0d1118] transition-colors">
                       <button
                         type="button"
                         onClick={() =>
@@ -993,7 +993,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                       return (
                         <div
                           key={`recent-${trade.id}`}
-                          className="bg-[#141821] hover:bg-white/[0.02] transition-colors"
+                          className="bg-[#06080c] hover:bg-[#0d1118] transition-colors"
                         >
                           <button
                             type="button"
@@ -1096,7 +1096,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 return (
                   <div
                     key={`hist-${trade.id}`}
-                    className="bg-[#141821] hover:bg-white/[0.02] transition-colors"
+                    className="bg-[#06080c] hover:bg-[#0d1118] transition-colors"
                   >
                     <button
                       type="button"

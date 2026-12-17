@@ -1727,7 +1727,7 @@ export async function loadUserSubcollectionsFromSupabase(
         transactions.push({
           id: `tx_${item.id}`,
           type: 'WITHDRAWAL',
-          amount: item.amount,
+          amount: -Math.abs(item.amount),
           balanceAfter: resolvedLiveBalance,
           methodOrAsset: item.network,
           status:

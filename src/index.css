@@ -5,9 +5,9 @@
   --font-display: "Outfit", "Plus Jakarta Sans", system-ui, sans-serif;
   --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  --color-terminal-bg: #0b0e11;
-  --color-terminal-surface: #151a21;
-  --color-terminal-elevated: #1c232d;
+  --color-terminal-bg: #050709;
+  --color-terminal-surface: #0a0d12;
+  --color-terminal-elevated: #11161f;
   --color-up: #00c853;
   --color-down: #ff1744;
 }
@@ -19,7 +19,7 @@
     min-height: 100%;
     overflow-x: hidden;
     color-scheme: dark;
-    background-color: #0b0e11;
+    background-color: #050709;
     color: #f1f5f9;
     font-family: var(--font-sans);
   }
@@ -27,6 +27,46 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Sleek Obsidian Black 3D Surfaces */
+.surface-3d-black {
+  background: linear-gradient(180deg, #10141c 0%, #080b10 55%, #040608 100%);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 12px 28px -8px rgba(0, 0, 0, 0.85);
+}
+
+.card-3d-black {
+  background: linear-gradient(180deg, #11161f 0%, #080b10 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+    0 14px 32px -10px rgba(0, 0, 0, 0.9);
+}
+
+.well-3d-black {
+  background: linear-gradient(180deg, #040507 0%, #0b0e14 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.9),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.btn-3d-black {
+  background: linear-gradient(180deg, #181e29 0%, #0b0e14 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 4px 10px rgba(0, 0, 0, 0.65),
+    0 1px 0 rgba(0, 0, 0, 0.9);
+}
+
+.btn-3d-black:hover {
+  background: linear-gradient(180deg, #202736 0%, #10141c 100%);
+  border-color: rgba(255, 255, 255, 0.18);
 }
 
 /* Theme surface overrides for Twilight & Light Mode */
@@ -37,13 +77,15 @@ html[data-theme='twilight'] #root {
 
 html[data-theme='twilight'] header,
 html[data-theme='twilight'] aside.lg\:flex {
-  background-color: #1a2335 !important;
+  background: #1a2335 !important;
   border-color: rgba(148, 163, 184, 0.14) !important;
+  box-shadow: none !important;
 }
 
 html[data-theme='twilight'] aside[aria-label='Trade Execution Panel'] {
-  background-color: #1e283b !important;
+  background: #1e283b !important;
   border-color: rgba(148, 163, 184, 0.14) !important;
+  box-shadow: none !important;
 }
 
 html[data-theme='light'],
@@ -57,30 +99,34 @@ html[data-theme='light'] #root {
 html[data-theme='light'] header,
 html[data-theme='light'] aside.lg\:flex,
 html[data-theme='light'] aside[aria-label='Mobile Trade Execution Dock'],
-html[data-theme='light'] nav[aria-label='Mobile Navigation'] {
-  background-color: #ffffff !important;
+html[data-theme='light'] nav[aria-label='Mobile Navigation'],
+html[data-theme='light'] nav[aria-label='Mobile Bottom Navigation'] {
+  background: #ffffff !important;
   color: #0f172a !important;
   border-color: rgba(15, 23, 42, 0.12) !important;
+  box-shadow: none !important;
 }
 
 html[data-theme='light'] aside[aria-label='Trade Execution Panel'] {
-  background-color: #f1f5f9 !important;
+  background: #f1f5f9 !important;
   color: #0f172a !important;
   border-color: rgba(15, 23, 42, 0.12) !important;
+  box-shadow: none !important;
 }
 
 html[data-theme='light'] aside[aria-label='Trade Execution Panel'] [data-testid='desktop-right-history'],
 html[data-theme='light'] aside[aria-label='Trade Execution Panel'] [data-testid='desktop-right-history'] > div > div {
-  background-color: #ffffff !important;
+  background: #ffffff !important;
   border-color: rgba(15, 23, 42, 0.1) !important;
 }
 
 html[data-theme='light'] header [data-testid='account-switcher-trigger'],
 html[data-theme='light'] header [data-testid='topbar-profile-btn'],
 html[data-theme='light'] header [data-testid='topbar-login-btn'] {
-  background-color: #f1f5f9 !important;
+  background: #f1f5f9 !important;
   color: #0f172a !important;
   border-color: rgba(15, 23, 42, 0.15) !important;
+  box-shadow: none !important;
 }
 
 html[data-theme='light'] aside[aria-label='Trade Execution Panel'] .text-white,
@@ -94,14 +140,11 @@ html[data-theme='light'] aside[aria-label='Trade Execution Panel'] [data-testid=
   color: #ffffff !important;
 }
 
-html[data-theme='light'] aside[aria-label='Trade Execution Panel'] .bg-\[\#1a202c\] {
-  background-color: #f1f5f9 !important;
-  color: #475569 !important;
-}
-
+html[data-theme='light'] aside[aria-label='Trade Execution Panel'] .well-3d-black,
 html[data-theme='light'] aside[aria-label='Trade Execution Panel'] .bg-\[\#151a24\] {
-  background-color: #ffffff !important;
+  background: #ffffff !important;
   border-color: rgba(15, 23, 42, 0.16) !important;
+  box-shadow: none !important;
 }
 
 html[data-theme='light'] [data-testid='desktop-chart-toolbar'] [data-testid='asset-selector-trigger'] {
@@ -129,7 +172,7 @@ html[data-theme='light'] [data-testid='desktop-chart-toolbar'] [data-testid='ass
 }
 
 ::-webkit-scrollbar-track {
-  background: #0b0e11;
+  background: #050709;
 }
 
 html[data-theme='light'] ::-webkit-scrollbar-track {
@@ -137,7 +180,7 @@ html[data-theme='light'] ::-webkit-scrollbar-track {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #27313f;
+  background: #1f2733;
   border-radius: 3px;
 }
 
@@ -146,6 +189,5 @@ html[data-theme='light'] ::-webkit-scrollbar-thumb {
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #374457;
+  background: #303c4d;
 }
-

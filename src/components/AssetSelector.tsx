@@ -326,8 +326,8 @@ export const AssetSelector: React.FC<AssetSelectorProps> = ({
         data-testid="asset-selector-trigger"
         className={
           isCompactCard
-            ? 'flex items-center justify-between gap-2 2xl:gap-3 px-2.5 2xl:px-3 py-1 2xl:py-1.5 rounded-lg bg-[#0c1017]/95 hover:bg-[#151c27] border border-white/[0.1] shadow-xl transition-colors cursor-pointer min-w-[162px] 2xl:min-w-[178px]'
-            : 'flex items-center gap-1.5 sm:gap-2.5 px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg bg-[#151a21] hover:bg-[#1c232d] border border-white/[0.08] transition-colors cursor-pointer whitespace-nowrap shrink-0 max-w-full'
+            ? 'btn-3d-black flex items-center justify-between gap-2 2xl:gap-3 px-2.5 2xl:px-3 py-1 2xl:py-1.5 rounded-lg transition-all cursor-pointer min-w-[162px] 2xl:min-w-[178px]'
+            : 'btn-3d-black flex items-center gap-1.5 sm:gap-2.5 px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 max-w-full'
         }
       >
         {isCompactCard ? (

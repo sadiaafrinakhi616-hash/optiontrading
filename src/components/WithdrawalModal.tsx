@@ -306,7 +306,7 @@ export const WithdrawalModal: React.FC<WithdrawalModalProps> = ({
         aria-modal="true"
         aria-labelledby="withdraw-modal-title"
         data-testid="withdraw-modal"
-        className="relative z-10 w-full max-w-[660px] max-h-[92vh] overflow-y-auto bg-[#222733] border border-white/[0.08] rounded-xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col"
+        className="relative z-10 w-full max-w-[660px] max-h-[92vh] overflow-y-auto card-3d-black rounded-2xl shadow-[0_28px_72px_rgba(0,0,0,0.85)] flex flex-col"
       >
         <div className="px-6 pt-5 pb-4 flex items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
@@ -317,7 +317,7 @@ export const WithdrawalModal: React.FC<WithdrawalModalProps> = ({
             >
               Withdrawal
             </h2>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#181c25] border border-white/[0.07] text-[11px] text-slate-300">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md well-3d-black text-[11px] text-slate-300">
               <span>Available Live:</span>
               <span
                 data-testid="withdraw-modal-live-balance"
@@ -747,11 +747,14 @@ export const WithdrawalModal: React.FC<WithdrawalModalProps> = ({
                 {recentWithdrawals.slice(0, 4).map((wd) => (
                   <div
                     key={wd.id}
-                    className="bg-[#181c25] border border-white/[0.07] rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    className="well-3d-black rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs"
                   >
                     <div className="min-w-0">
-                      <div className="font-mono tabular-nums font-semibold text-white">
-                        {formatCurrency(wd.amount)} · {wd.network}
+                      <div className="font-mono tabular-nums font-semibold text-white flex items-center gap-1.5">
+                        <span className="text-[#ff4b4b] font-bold">
+                          -{formatCurrency(Math.abs(wd.amount))}
+                        </span>
+                        <span className="text-slate-300">· {wd.network}</span>
                       </div>
                       <div className="text-[11px] font-mono text-slate-400 truncate">
                         To: {wd.destinationAddress}

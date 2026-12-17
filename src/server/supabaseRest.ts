@@ -935,7 +935,7 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
             transactions.push({
               id: `tx_${id}`,
               type: 'WITHDRAWAL',
-              amount,
+              amount: -Math.abs(amount),
               balanceAfter: liveBalance,
               methodOrAsset: network,
               status:

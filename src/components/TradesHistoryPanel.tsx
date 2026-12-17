@@ -41,10 +41,10 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
     <section
       aria-label="Trades History"
       data-expanded={isExpanded ? 'true' : 'false'}
-      className={`bg-[#151a21] flex flex-col transition-[height] duration-150 ${
+      className={`bg-gradient-to-b from-[#0b0e14] to-[#050709] flex flex-col transition-[height] duration-150 ${
         drawerMode
           ? 'flex-1 min-h-0'
-          : `border-t border-white/[0.07] shrink-0 ${
+          : `border-t border-white/[0.08] shrink-0 ${
               isExpanded ? 'h-[220px] sm:h-[235px]' : 'h-[45px]'
             }`
       }`}

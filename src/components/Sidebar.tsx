@@ -107,10 +107,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={() => handleSelect(item.id)}
             aria-label={item.label}
             aria-current={isActive ? 'page' : undefined}
-            className={`group relative flex lg:flex-col items-center lg:justify-center gap-3 lg:gap-1 px-3.5 py-2.5 lg:px-1 lg:py-1.5 2xl:py-2.5 rounded-xl text-left lg:text-center transition-colors cursor-pointer whitespace-nowrap lg:whitespace-normal shrink-0 ${
+            className={`group relative flex lg:flex-col items-center lg:justify-center gap-3 lg:gap-1 px-3.5 py-2.5 lg:px-1 lg:py-1.5 2xl:py-2.5 rounded-xl text-left lg:text-center transition-all cursor-pointer whitespace-nowrap lg:whitespace-normal shrink-0 ${
               isActive
-                ? 'bg-[#00c853]/12 text-[#00c853] border border-[#00c853]/30'
-                : 'text-slate-400 hover:text-white hover:bg-white/[0.05] border border-transparent'
+                ? 'bg-gradient-to-b from-[#0b2316] to-[#05110a] text-[#00e676] border border-[#00c853]/45 shadow-[inset_0_1px_0_rgba(0,230,118,0.24),0_6px_16px_rgba(0,200,83,0.18)]'
+                : 'text-slate-400 hover:text-white hover:bg-gradient-to-b hover:from-[#151a24] hover:to-[#0a0d13] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_4px_10px_rgba(0,0,0,0.65)] border border-transparent hover:border-white/[0.08]'
             }`}
           >
             <Icon className="w-[18px] h-[18px] 2xl:w-5 2xl:h-5 shrink-0" aria-hidden="true" />
@@ -145,7 +145,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
               aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
               aria-pressed={isFullscreen}
-              className="h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.07] transition-colors cursor-pointer"
+              className="btn-3d-black h-9 rounded-lg flex items-center justify-center text-slate-300 hover:text-white transition-all cursor-pointer"
             >
               {isFullscreen ? (
                 <Minimize2 className="w-4 h-4" aria-hidden="true" />
@@ -163,10 +163,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               title={soundEnabled ? 'Mute sound' : 'Unmute sound'}
               aria-label={soundEnabled ? 'Mute trade sounds' : 'Unmute trade sounds'}
               aria-pressed={!soundEnabled}
-              className={`h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+              className={`btn-3d-black h-9 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
                 soundEnabled
-                  ? 'text-slate-300 hover:text-white hover:bg-white/[0.07]'
-                  : 'text-slate-500 hover:text-white hover:bg-white/[0.07]'
+                  ? 'text-slate-200 hover:text-white'
+                  : 'text-slate-500 hover:text-white'
               }`}
             >
               {soundEnabled ? (
@@ -188,10 +188,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               title={labels.settings}
               aria-label="Open platform settings"
               aria-pressed={settingsOpen}
-              className={`h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+              className={`h-9 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
                 settingsOpen
-                  ? 'bg-[#0284c7]/20 text-white border border-[#0284c7]/50'
-                  : 'text-slate-300 hover:text-white hover:bg-white/[0.07]'
+                  ? 'bg-gradient-to-b from-[#0b2540] to-[#061424] text-white border border-[#0ea5e9]/50 shadow-[inset_0_1px_0_rgba(56,189,248,0.25),0_4px_12px_rgba(2,132,199,0.25)]'
+                  : 'btn-3d-black text-slate-300 hover:text-white'
               }`}
             >
               <Settings className="w-4 h-4" aria-hidden="true" />
@@ -208,7 +208,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }}
               title={labels.admin}
               aria-label="Open owner admin panel"
-              className="hidden lg:flex h-9 rounded-lg items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.07] transition-colors cursor-pointer"
+              className="btn-3d-black hidden lg:flex h-9 rounded-lg items-center justify-center text-slate-300 hover:text-white transition-all cursor-pointer"
             >
               <ShieldCheck className="w-4 h-4" aria-hidden="true" />
             </button>
@@ -257,7 +257,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <>
       {/* Desktop rail */}
-      <aside className="hidden lg:flex lg:flex-col w-[74px] 2xl:w-[84px] shrink-0 bg-[#151a21] border-r border-white/[0.07]">
+      <aside className="hidden lg:flex lg:flex-col w-[74px] 2xl:w-[84px] shrink-0 bg-gradient-to-r from-[#0b0e14] via-[#070a0f] to-[#050709] border-r border-white/[0.08] shadow-[6px_0_24px_rgba(0,0,0,0.8),inset_-1px_0_0_rgba(255,255,255,0.04)]">
         {navContent}
       </aside>
 
@@ -265,11 +265,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-black/70"
+            className="fixed inset-0 bg-black/75 backdrop-blur-[2px]"
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative w-64 max-w-[80vw] bg-[#151a21] border-r border-white/[0.08] flex flex-col h-full z-10">
+          <aside className="relative w-64 max-w-[80vw] bg-gradient-to-b from-[#0f131b] via-[#080b10] to-[#050709] border-r border-white/[0.1] shadow-[12px_0_32px_rgba(0,0,0,0.9)] flex flex-col h-full z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-white/[0.07]">
               <span
                 className="text-base font-bold text-white"
