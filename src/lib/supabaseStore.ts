@@ -3010,6 +3010,10 @@ function consolidateProfileRowsByEmail(
 
     let bestVerifiedKyc = primary.kyc_status === 'VERIFIED' ? 'VERIFIED' : primary.kyc_status;
     let bestKycSubmission = primary.kyc_submission;
+    let bestPasswordHash =
+      typeof primary.password_hash === 'string' && primary.password_hash.trim().includes(':')
+        ? primary.password_hash.trim()
+        : '';
     let bestLedgerAt = Math.max(0, Math.floor(toNum(primary.ledger_updated_at, 0)));
     const methodSet = new Set<string>(
       Array.isArray(primary.deposited_method_ids)
@@ -3024,6 +3028,20 @@ function consolidateProfileRowsByEmail(
       if (!bestKycSubmission && row.kyc_submission) {
         bestKycSubmission = row.kyc_submission;
       }
+      if (!bestPasswordHash) {
+        if (typeof row.password_hash === 'string' && row.password_hash.trim().includes(':')) {
+          bestPasswordHash = row.password_hash.trim();
+        } else if (
+          row.kyc_submission &&
+          typeof row.kyc_submission === 'object' &&
+          typeof (row.kyc_submission as Record<string, unknown>)._authPasswordHash === 'string' &&
+          String((row.kyc_submission as Record<string, unknown>)._authPasswordHash).includes(':')
+        ) {
+          bestPasswordHash = String(
+            (row.kyc_submission as Record<string, unknown>)._authPasswordHash
+          ).trim();
+        }
+      }
       const rowLedgerAt = Math.max(0, Math.floor(toNum(row.ledger_updated_at, 0)));
       if (rowLedgerAt > bestLedgerAt) bestLedgerAt = rowLedgerAt;
       if (Array.isArray(row.deposited_method_ids)) {
@@ -3037,6 +3055,7 @@ function consolidateProfileRowsByEmail(
       ...primary,
       kyc_status: bestVerifiedKyc,
       ...(bestKycSubmission ? { kyc_submission: bestKycSubmission } : {}),
+      ...(bestPasswordHash ? { password_hash: bestPasswordHash } : {}),
       ledger_updated_at: bestLedgerAt,
       deposited_method_ids: Array.from(methodSet),
     });

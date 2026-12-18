@@ -2116,6 +2116,35 @@ export async function createBrokerApp(
     );
   }
 
+  function schedulePasswordHashCloudRetry(params: {
+    uid: string;
+    email: string;
+    passwordHash: string;
+    supabaseCfg: ReturnType<typeof extractValidSupabaseHeaderConfig>;
+    attempt?: number;
+  }): void {
+    const attempt = params.attempt ?? 0;
+    const delaysMs = [1500, 4000, 10000];
+    if (attempt >= delaysMs.length) return;
+    if (!params.passwordHash || !params.email) return;
+    const timer = setTimeout(() => {
+      void runWithSupabaseRequestConfig(params.supabaseCfg, async () => {
+        if (!isServerSupabaseConfigured()) return;
+        const ok = await saveUserPasswordHashToSupabaseRest({
+          uid: params.uid,
+          email: params.email,
+          passwordHash: params.passwordHash,
+        }).catch(() => false);
+        if (!ok) {
+          schedulePasswordHashCloudRetry({ ...params, attempt: attempt + 1 });
+        }
+      });
+    }, delaysMs[attempt]);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+  }
+
   app.post('/api/auth/signup', async (req, res) => {
     const {
       fullName,
@@ -2140,17 +2169,21 @@ export async function createBrokerApp(
     }
 
     const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
     if (!findUserByEmail(cleanEmail)) {
       await Promise.race([
-        Promise.all([
-          isServerSupabaseConfigured()
-            ? fetchSingleProfileFromSupabaseRest(undefined, cleanEmail)
-                .then((row) => mergeSingleSupabaseProfileRow(row))
-                .catch(() => {})
-            : Promise.resolve(),
-          hydratePlatformFromCloud().catch(() => {}),
-        ]),
-        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        (async () => {
+          if (isServerSupabaseConfigured()) {
+            const row = await fetchSingleProfileFromSupabaseRest(undefined, cleanEmail).catch(
+              () => null
+            );
+            mergeSingleSupabaseProfileRow(row);
+          }
+          if (!findUserByEmail(cleanEmail)) {
+            await hydratePlatformFromCloud().catch(() => {});
+          }
+        })(),
+        new Promise<void>((resolve) => setTimeout(resolve, 3500)),
       ]);
     }
     if (findUserByEmail(cleanEmail)) {
@@ -2187,10 +2220,12 @@ export async function createBrokerApp(
         campaignSlug: effectiveCmp,
       });
     }
+    let cloudPasswordSaved = !isServerSupabaseConfigured();
     await Promise.all([
       syncUserKycFromCloudIfNeeded(user, true),
       Promise.race([
         (async () => {
+          if (!isServerSupabaseConfigured()) return;
           const row = await ensureUserProfileInSupabaseRest({
             uid: user.id,
             email: user.email,
@@ -2201,17 +2236,32 @@ export async function createBrokerApp(
             demoBalance: 10000,
             liveBalance: 0,
           }).catch(() => null);
-          if (user.passwordHash && (!row || !extractPasswordHashFromProfileRow(row))) {
-            await saveUserPasswordHashToSupabaseRest({
+          if (row && extractPasswordHashFromProfileRow(row)) {
+            cloudPasswordSaved = true;
+            return;
+          }
+          if (user.passwordHash) {
+            const patched = await saveUserPasswordHashToSupabaseRest({
               uid: typeof row?.id === 'string' ? row.id : user.id,
               email: user.email,
               passwordHash: user.passwordHash,
             }).catch(() => false);
+            if (patched) {
+              cloudPasswordSaved = true;
+            }
           }
         })(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
       ]),
     ]);
+    if (!cloudPasswordSaved && isServerSupabaseConfigured() && user.passwordHash) {
+      schedulePasswordHashCloudRetry({
+        uid: user.id,
+        email: user.email,
+        passwordHash: user.passwordHash,
+        supabaseCfg: reqSbCfg,
+      });
+    }
     const token = createSessionToken(user.id);
     const rememberToken = rememberMe !== false ? createRememberToken(user.id) : undefined;
     setUserAuthCookies(req, res, token, rememberToken);
@@ -2233,12 +2283,15 @@ export async function createBrokerApp(
       return;
     }
     const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
     let user = findUserByEmail(cleanEmail);
+    let checkedSupabaseDirectly = false;
     if (!user || !user.passwordHash) {
       await Promise.race([
         (async () => {
           if (isServerSupabaseConfigured()) {
-            const sbRow = await fetchSingleProfileFromSupabaseRest(undefined, cleanEmail).catch(
+            checkedSupabaseDirectly = true;
+            const sbRow = await fetchSingleProfileFromSupabaseRest(user?.id, cleanEmail).catch(
               () => null
             );
             mergeSingleSupabaseProfileRow(sbRow);
@@ -2248,12 +2301,34 @@ export async function createBrokerApp(
             await hydratePlatformFromCloud(true).catch(() => {});
           }
         })(),
-        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
       ]);
       user = findUserByEmail(cleanEmail);
     } else {
       void hydratePlatformFromCloud().catch(() => {});
     }
+
+    // If local password check fails, verify against latest cloud password hash before rejecting
+    // (handles cross-instance password resets and cold-start cache desync).
+    let passwordMatched = Boolean(user && user.passwordHash && verifyPassword(password, user.passwordHash));
+    if (user && !passwordMatched && isServerSupabaseConfigured() && !checkedSupabaseDirectly) {
+      const sbRow = await Promise.race([
+        fetchSingleProfileFromSupabaseRest(user.id, cleanEmail).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+      ]);
+      const cloudHash = extractPasswordHashFromProfileRow(sbRow);
+      if (cloudHash && cloudHash !== user.passwordHash && verifyPassword(password, cloudHash)) {
+        user.passwordHash = cloudHash;
+        user.passwordUpdatedAt = Date.now();
+        saveUsersToDisk();
+        passwordMatched = true;
+      } else if (!user.passwordHash && cloudHash) {
+        user.passwordHash = cloudHash;
+        saveUsersToDisk();
+        passwordMatched = verifyPassword(password, cloudHash);
+      }
+    }
+
     if (user && !user.passwordHash) {
       res.status(401).json({
         error:
@@ -2261,7 +2336,7 @@ export async function createBrokerApp(
       });
       return;
     }
-    if (!user || !verifyPassword(password, user.passwordHash)) {
+    if (!user || !passwordMatched) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
@@ -2281,18 +2356,26 @@ export async function createBrokerApp(
         ]),
         Promise.race([
           fetchUserProfileAndTradesFromSupabaseRest(loggedInUser.id, loggedInUser.email)
-            .then((sbSnap) => {
+            .then(async (sbSnap) => {
               if (sbSnap) {
                 applySupabaseSnapshotToUser(loggedInUser, sbSnap);
-                if (loggedInUser.passwordHash) {
-                  void saveUserPasswordHashToSupabaseRest({
+                if (loggedInUser.passwordHash && !sbSnap.passwordHash) {
+                  const ok = await saveUserPasswordHashToSupabaseRest({
                     uid: sbSnap.account.uid || loggedInUser.id,
                     email: loggedInUser.email,
                     passwordHash: loggedInUser.passwordHash,
                   }).catch(() => false);
+                  if (!ok) {
+                    schedulePasswordHashCloudRetry({
+                      uid: sbSnap.account.uid || loggedInUser.id,
+                      email: loggedInUser.email,
+                      passwordHash: loggedInUser.passwordHash,
+                      supabaseCfg: reqSbCfg,
+                    });
+                  }
                 }
               } else {
-                return ensureUserProfileInSupabaseRest({
+                const ensured = await ensureUserProfileInSupabaseRest({
                   uid: loggedInUser.id,
                   email: loggedInUser.email,
                   passwordHash: loggedInUser.passwordHash,
@@ -2300,12 +2383,23 @@ export async function createBrokerApp(
                   country: loggedInUser.country,
                   demoBalance: loggedInUser.account.demo.balance,
                   liveBalance: loggedInUser.account.live.balance,
-                });
+                }).catch(() => null);
+                if (
+                  loggedInUser.passwordHash &&
+                  (!ensured || !extractPasswordHashFromProfileRow(ensured))
+                ) {
+                  schedulePasswordHashCloudRetry({
+                    uid: loggedInUser.id,
+                    email: loggedInUser.email,
+                    passwordHash: loggedInUser.passwordHash,
+                    supabaseCfg: reqSbCfg,
+                  });
+                }
               }
               return null;
             })
             .catch(() => null),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
         ]),
       ]);
       const token = createSessionToken(loggedInUser.id);
@@ -2377,23 +2471,32 @@ export async function createBrokerApp(
       return;
     }
 
+    const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
     await Promise.all([
       settleExpiredTradesForAccount(user.account, () => saveUsersToDisk(), undefined, user.id),
       syncUserKycFromCloudIfNeeded(user, true),
       Promise.race([
         fetchUserProfileAndTradesFromSupabaseRest(user.id, user.email)
-          .then((sbSnap) => {
+          .then(async (sbSnap) => {
             if (sbSnap) {
               applySupabaseSnapshotToUser(user, sbSnap);
-              if (user.passwordHash) {
-                void saveUserPasswordHashToSupabaseRest({
+              if (user.passwordHash && !sbSnap.passwordHash) {
+                const ok = await saveUserPasswordHashToSupabaseRest({
                   uid: sbSnap.account.uid || user.id,
                   email: user.email,
                   passwordHash: user.passwordHash,
                 }).catch(() => false);
+                if (!ok) {
+                  schedulePasswordHashCloudRetry({
+                    uid: sbSnap.account.uid || user.id,
+                    email: user.email,
+                    passwordHash: user.passwordHash,
+                    supabaseCfg: reqSbCfg,
+                  });
+                }
               }
             } else {
-              return ensureUserProfileInSupabaseRest({
+              const ensured = await ensureUserProfileInSupabaseRest({
                 uid: user.id,
                 email: user.email,
                 passwordHash: user.passwordHash,
@@ -2401,12 +2504,20 @@ export async function createBrokerApp(
                 country: user.country,
                 demoBalance: user.account.demo.balance,
                 liveBalance: user.account.live.balance,
-              });
+              }).catch(() => null);
+              if (user.passwordHash && (!ensured || !extractPasswordHashFromProfileRow(ensured))) {
+                schedulePasswordHashCloudRetry({
+                  uid: user.id,
+                  email: user.email,
+                  passwordHash: user.passwordHash,
+                  supabaseCfg: reqSbCfg,
+                });
+              }
             }
             return null;
           })
           .catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
       ]),
     ]);
     const token = createSessionToken(user.id);
@@ -2494,15 +2605,27 @@ export async function createBrokerApp(
       return;
     }
 
+    const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
     setUserPassword(user, cleanNew);
-    await Promise.race([
-      saveUserPasswordHashToSupabaseRest({
-        uid: user.id,
-        email: user.email,
-        passwordHash: user.passwordHash,
-      }).catch(() => false),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2500)),
-    ]);
+    let resetSaved = !isServerSupabaseConfigured();
+    if (isServerSupabaseConfigured()) {
+      resetSaved = await Promise.race([
+        saveUserPasswordHashToSupabaseRest({
+          uid: user.id,
+          email: user.email,
+          passwordHash: user.passwordHash,
+        }).catch(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
+      ]);
+      if (!resetSaved) {
+        schedulePasswordHashCloudRetry({
+          uid: user.id,
+          email: user.email,
+          passwordHash: user.passwordHash,
+          supabaseCfg: reqSbCfg,
+        });
+      }
+    }
 
     res.json({
       ok: true,

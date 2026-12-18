@@ -21,6 +21,7 @@ import {
   extractPasswordHashFromProfileRow,
   extractValidSupabaseHeaderConfig,
   getServerSupabaseConfig,
+  pickAuthoritativeProfileRowRest,
   runWithSupabaseRequestConfig,
 } from '../server/supabaseRest.ts';
 import { shouldBackfillUntradedCloudBalance } from '../shared/firestorePayload.ts';
@@ -409,6 +410,32 @@ test('extractPasswordHashFromProfileRow, extractCleanKycSubmissionFromProfileRow
   const inside = runWithSupabaseRequestConfig(validCfg, () => getServerSupabaseConfig());
   assert.equal(inside.configured, true);
   assert.equal(inside.url, 'https://syzsbptsqwsjvbkmqmkm.supabase.co');
+
+  // Duplicate rows: primary with live balance & empty password_hash recovers hash from sibling row
+  const siblingHash = `${'e'.repeat(32)}:${'f'.repeat(128)}`;
+  const picked = pickAuthoritativeProfileRowRest([
+    {
+      id: 'active-no-hash',
+      email: 'dup@gmail.com',
+      live_balance: 500,
+      wins: 10,
+      losses: 5,
+      password_hash: '',
+      updated_at: '2026-12-18T10:00:00.000Z',
+    },
+    {
+      id: 'older-with-hash',
+      email: 'dup@gmail.com',
+      live_balance: 0,
+      wins: 0,
+      losses: 0,
+      kyc_submission: { _authPasswordHash: siblingHash },
+      updated_at: '2026-12-18T09:00:00.000Z',
+    },
+  ]);
+  assert.ok(picked);
+  assert.equal(picked.id, 'active-no-hash');
+  assert.equal(extractPasswordHashFromProfileRow(picked), siblingHash);
 });
 
 

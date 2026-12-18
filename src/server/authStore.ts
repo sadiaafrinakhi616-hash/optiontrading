@@ -57,6 +57,7 @@ export interface StoredUser {
   fullName: string;
   email: string;
   passwordHash: string;
+  passwordUpdatedAt?: number;
   country: string;
   phone: string;
   dateOfBirth: string;
@@ -475,6 +476,7 @@ export function createUser(params: {
     fullName: params.fullName.trim().slice(0, 80),
     email: normalizeEmail(params.email),
     passwordHash: hashPassword(params.password),
+    passwordUpdatedAt: Date.now(),
     country: params.country?.trim().slice(0, 60) || 'United States',
     phone: '',
     dateOfBirth: '',
@@ -491,6 +493,7 @@ export function createUser(params: {
 
 export function setUserPassword(user: StoredUser, newPassword: string): StoredUser {
   user.passwordHash = hashPassword(newPassword);
+  user.passwordUpdatedAt = Date.now();
   saveUsersToDisk();
   return user;
 }
@@ -672,6 +675,7 @@ export interface CloudTraderImportItem {
   fullName: string;
   email: string;
   passwordHash: string;
+  passwordUpdatedAt?: number;
   country?: string;
   phone?: string;
   dateOfBirth?: string;
@@ -819,8 +823,24 @@ export function restoreOrMergeCloudTraders(
     }
 
     let userModified = false;
-    if ((!existing.passwordHash || existing.passwordHash.length < 10) && hasValidPasswordHash) {
+    const cloudPasswordAt =
+      typeof cu.passwordUpdatedAt === 'number' && Number.isFinite(cu.passwordUpdatedAt)
+        ? cu.passwordUpdatedAt
+        : 0;
+    const localPasswordAt =
+      typeof existing.passwordUpdatedAt === 'number' && Number.isFinite(existing.passwordUpdatedAt)
+        ? existing.passwordUpdatedAt
+        : 0;
+    if (
+      hasValidPasswordHash &&
+      (!existing.passwordHash ||
+        existing.passwordHash.length < 10 ||
+        (cloudPasswordAt > localPasswordAt && cu.passwordHash !== existing.passwordHash))
+    ) {
       existing.passwordHash = cu.passwordHash;
+      if (cloudPasswordAt > 0) {
+        existing.passwordUpdatedAt = cloudPasswordAt;
+      }
       userModified = true;
     }
     if (cloudKycStatus === 'VERIFIED' && existing.kycStatus !== 'VERIFIED') {

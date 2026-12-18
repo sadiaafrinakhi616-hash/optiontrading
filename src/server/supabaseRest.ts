@@ -216,7 +216,23 @@ export function pickAuthoritativeProfileRowRest(
     return a.id.localeCompare(b.id);
   });
 
-  return scored[0]?.row ?? rows[0];
+  const primary = scored[0]?.row ?? rows[0];
+  if (!extractPasswordHashFromProfileRow(primary)) {
+    const withHash = scored.filter((item) => Boolean(extractPasswordHashFromProfileRow(item.row)));
+    if (withHash.length > 0) {
+      withHash.sort((a, b) => {
+        const aUpd = parseTimestampMs(a.row.updated_at) ?? a.ledgerAt;
+        const bUpd = parseTimestampMs(b.row.updated_at) ?? b.ledgerAt;
+        if (bUpd !== aUpd) return bUpd - aUpd;
+        return a.id.localeCompare(b.id);
+      });
+      const recoveredHash = extractPasswordHashFromProfileRow(withHash[0].row);
+      if (recoveredHash) {
+        return { ...primary, password_hash: recoveredHash };
+      }
+    }
+  }
+  return primary;
 }
 
 export function isValidScryptPasswordHash(value: unknown): value is string {
@@ -645,6 +661,7 @@ function encodeInFilter(values: readonly string[]): string {
 
 export interface SupabaseServerHydratedUserSnapshot {
   account: CloudRestoredUserAccount;
+  passwordHash?: string;
   wins: number;
   losses: number;
   totalTurnover: number;
@@ -971,6 +988,9 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
           ? { pendingLiveTradesJson: encodePendingTradesJson(pendingLiveTrades) }
           : {}),
       },
+      ...(extractPasswordHashFromProfileRow(primary)
+        ? { passwordHash: extractPasswordHashFromProfileRow(primary) }
+        : {}),
       wins: Math.max(0, Math.floor(toNum(primary.wins, 0))),
       losses: Math.max(0, Math.floor(toNum(primary.losses, 0))),
       totalTurnover: roundUsd(Math.max(0, toNum(primary.total_turnover, 0))),
@@ -1028,6 +1048,38 @@ export async function saveUserPasswordHashToSupabaseRest(params: {
       }
     }
 
+    if (canonEmail && canonEmail.endsWith('@gmail.com') && matchedRows.size === 0) {
+      const gmailRes = await supabaseRestFetch(
+        'profiles?email=ilike.*%40gmail.com&select=id,email,kyc_submission&limit=500'
+      );
+      if (gmailRes && gmailRes.ok) {
+        const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const rowEmail = normalizeEmail(row.email as string | undefined);
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+              matchedRows.set(id, row);
+            }
+          }
+        }
+      }
+    } else if (cleanEmail && matchedRows.size === 0) {
+      const ilikeEmail = cleanEmail.replace(/[%_\\]/g, '\\$&');
+      const ciRes = await supabaseRestFetch(
+        `profiles?email=ilike.${encodeURIComponent(ilikeEmail)}&select=id,email,kyc_submission&limit=5`
+      );
+      if (ciRes && ciRes.ok) {
+        const rows = (await ciRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            if (id) matchedRows.set(id, row);
+          }
+        }
+      }
+    }
+
     const idsToUpdate = Array.from(matchedRows.keys());
     if (idsToUpdate.length === 0 && cleanId) {
       idsToUpdate.push(cleanId);
@@ -1035,10 +1087,10 @@ export async function saveUserPasswordHashToSupabaseRest(params: {
     if (idsToUpdate.length === 0) return false;
 
     const directPatchRes = await supabaseRestFetch(
-      `profiles?id=in.(${encodeInFilter(idsToUpdate)})`,
+      `profiles?id=in.(${encodeURIComponent(encodeInFilter(idsToUpdate))})`,
       {
         method: 'PATCH',
-        headers: { Prefer: 'return=minimal' },
+        headers: { Prefer: 'return=representation' },
         body: JSON.stringify({
           password_hash: cleanHash,
           updated_at: nowIso,
@@ -1046,7 +1098,12 @@ export async function saveUserPasswordHashToSupabaseRest(params: {
       }
     );
     if (directPatchRes && directPatchRes.ok) {
-      return true;
+      const updatedRows = (await directPatchRes.json().catch(() => null)) as
+        | Record<string, unknown>[]
+        | null;
+      if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+        return true;
+      }
     }
 
     // Fallback if profiles.password_hash column has not yet been migrated in Supabase:
@@ -1060,7 +1117,7 @@ export async function saveUserPasswordHashToSupabaseRest(params: {
           : {};
       const fallbackRes = await supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(targetId)}`, {
         method: 'PATCH',
-        headers: { Prefer: 'return=minimal' },
+        headers: { Prefer: 'return=representation' },
         body: JSON.stringify({
           kyc_submission: {
             ...prevSub,
@@ -1070,7 +1127,12 @@ export async function saveUserPasswordHashToSupabaseRest(params: {
         }),
       });
       if (fallbackRes && fallbackRes.ok) {
-        anyFallbackSaved = true;
+        const updatedRows = (await fallbackRes.json().catch(() => null)) as
+          | Record<string, unknown>[]
+          | null;
+        if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+          anyFallbackSaved = true;
+        }
       }
     }
     return anyFallbackSaved;
@@ -1099,26 +1161,19 @@ export async function ensureUserProfileInSupabaseRest(params: {
 
   const nowMs = Date.now();
   try {
-    const existingRes = await supabaseRestFetch(
-      `profiles?or=${encodeURIComponent(
-        `(id.eq."${cleanId}",email.eq."${cleanEmail}")`
-      )}&select=*&limit=5`
-    );
-    if (existingRes && existingRes.ok) {
-      const rows = (await existingRes.json().catch(() => null)) as
-        | Record<string, unknown>[]
-        | null;
-      if (Array.isArray(rows) && rows.length > 0) {
-        const primary = pickAuthoritativeProfileRowRest(rows);
-        if (primary && validHash && !extractPasswordHashFromProfileRow(primary)) {
-          await saveUserPasswordHashToSupabaseRest({
-            uid: typeof primary.id === 'string' ? primary.id : cleanId,
-            email: cleanEmail,
-            passwordHash: validHash,
-          }).catch(() => false);
+    const existing = await fetchSingleProfileFromSupabaseRest(cleanId, cleanEmail);
+    if (existing) {
+      if (validHash && !extractPasswordHashFromProfileRow(existing)) {
+        const saved = await saveUserPasswordHashToSupabaseRest({
+          uid: typeof existing.id === 'string' ? existing.id : cleanId,
+          email: cleanEmail,
+          passwordHash: validHash,
+        }).catch(() => false);
+        if (saved) {
+          return { ...existing, password_hash: validHash };
         }
-        return primary;
       }
+      return existing;
     }
 
     const basePayload = {
@@ -1169,6 +1224,22 @@ export async function ensureUserProfileInSupabaseRest(params: {
           return inserted[0];
         }
       }
+    }
+
+    // If insert hit an existing row conflict (e.g. client race or unique email), look up and patch hash
+    const afterConflict = await fetchSingleProfileFromSupabaseRest(cleanId, cleanEmail);
+    if (afterConflict) {
+      if (validHash && !extractPasswordHashFromProfileRow(afterConflict)) {
+        const saved = await saveUserPasswordHashToSupabaseRest({
+          uid: typeof afterConflict.id === 'string' ? afterConflict.id : cleanId,
+          email: cleanEmail,
+          passwordHash: validHash,
+        }).catch(() => false);
+        if (saved) {
+          return { ...afterConflict, password_hash: validHash };
+        }
+      }
+      return afterConflict;
     }
     return null;
   } catch {
@@ -1574,7 +1645,9 @@ export async function fetchSingleProfileFromSupabaseRest(
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
-        supabaseRestFetch(`profiles?email=in.(${encodeInFilter(candidates)})&select=*&limit=10`)
+        supabaseRestFetch(
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=*&limit=10`
+        )
       );
     }
     const responses = await Promise.all(queries);
@@ -1588,9 +1661,9 @@ export async function fetchSingleProfileFromSupabaseRest(
         if (id) byId.set(id, row);
       }
     }
-    if (byId.size === 0 && canonEmail && canonEmail.endsWith('@gmail.com')) {
+    if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
       const gmailRes = await supabaseRestFetch(
-        'profiles?email=ilike.*@gmail.com&select=*&limit=250'
+        'profiles?email=ilike.*%40gmail.com&select=*&limit=500'
       );
       if (gmailRes && gmailRes.ok) {
         const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
@@ -1601,6 +1674,20 @@ export async function fetchSingleProfileFromSupabaseRest(
             if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
               byId.set(id, row);
             }
+          }
+        }
+      }
+    } else if (cleanEmail && byId.size === 0) {
+      const ilikeEmail = cleanEmail.replace(/[%_\\]/g, '\\$&');
+      const ciRes = await supabaseRestFetch(
+        `profiles?email=ilike.${encodeURIComponent(ilikeEmail)}&select=*&limit=5`
+      );
+      if (ciRes && ciRes.ok) {
+        const rows = (await ciRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            if (id) byId.set(id, row);
           }
         }
       }

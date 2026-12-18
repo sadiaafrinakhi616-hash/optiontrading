@@ -598,6 +598,43 @@ test('restoreOrMergeCloudTraders preserves/backfills passwordHash across reloads
     assert.ok(afterReset);
     assert.equal(authStore.verifyPassword('MySecretPassword123!', afterReset.passwordHash), false);
     assert.equal(authStore.verifyPassword('UpdatedPass456!', afterReset.passwordHash), true);
+
+    // Older cloud hash must NOT overwrite newer local password
+    const olderHash = authStore.hashPassword('StaleOldPass789!');
+    authStore.restoreOrMergeCloudTraders(
+      [
+        {
+          id: afterReset.id,
+          fullName: afterReset.fullName,
+          email: afterReset.email,
+          passwordHash: olderHash,
+          passwordUpdatedAt: (afterReset.passwordUpdatedAt ?? Date.now()) - 60_000,
+          demoBalance: 10000,
+          liveBalance: 0,
+        },
+      ],
+      { allowMissingPasswordHash: true }
+    );
+    assert.equal(authStore.verifyPassword('UpdatedPass456!', afterReset.passwordHash), true);
+    assert.equal(authStore.verifyPassword('StaleOldPass789!', afterReset.passwordHash), false);
+
+    // Strictly newer cloud passwordUpdatedAt updates local hash
+    const newerHash = authStore.hashPassword('NewCloudResetPass999!');
+    authStore.restoreOrMergeCloudTraders(
+      [
+        {
+          id: afterReset.id,
+          fullName: afterReset.fullName,
+          email: afterReset.email,
+          passwordHash: newerHash,
+          passwordUpdatedAt: (afterReset.passwordUpdatedAt ?? Date.now()) + 60_000,
+          demoBalance: 10000,
+          liveBalance: 0,
+        },
+      ],
+      { allowMissingPasswordHash: true }
+    );
+    assert.equal(authStore.verifyPassword('NewCloudResetPass999!', afterReset.passwordHash), true);
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.OT_DATA_DIR;
