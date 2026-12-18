@@ -263,15 +263,24 @@ export function computeRegimeStep(params: {
       return baseImpulse + microChop * baseVol * 0.22 + clampedNoise * baseVol * 0.48 + oversoldBounce;
     }
     case 'RANGING': {
-      // Dynamic W / M channel swings between resistance & support with counter-bars inside each leg
-      const maxBand = Math.max(tickSize * 18, baseVol * 10);
-      const bouncePush =
-        offset > maxBand
-          ? -baseVol * 0.95
-          : offset < -maxBand
-            ? baseVol * 0.95
-            : Math.sin(stepIndex * 0.28) * baseVol * 0.72 + counterSwing * baseVol * 0.34;
-      return bouncePush + microChop * baseVol * 0.22 + clampedNoise * baseVol * 0.65 + softAnchorPull;
+      // Natural horizontal range-bound price action: smooth multi-bar swings between
+      // resistance (+maxBand) and support (-maxBand) with gentle rejections (no barcode snap).
+      const maxBand = Math.max(tickSize * 20, baseVol * 12);
+      const upperZone = maxBand * 0.82;
+      const lowerZone = -maxBand * 0.82;
+      const slowWave = Math.sin(stepIndex * 0.14) * baseVol * 0.42;
+      const centerRestore = (-offset / Math.max(maxBand, tickSize)) * baseVol * 0.22;
+
+      let zoneReject = 0;
+      if (offset > upperZone) {
+        const excess = Math.min(1.5, (offset - upperZone) / Math.max(maxBand * 0.22, tickSize));
+        zoneReject = -baseVol * (0.28 + 0.36 * excess);
+      } else if (offset < lowerZone) {
+        const excess = Math.min(1.5, (lowerZone - offset) / Math.max(maxBand * 0.22, tickSize));
+        zoneReject = baseVol * (0.28 + 0.36 * excess);
+      }
+
+      return slowWave + counterSwing * baseVol * 0.28 + microChop * baseVol * 0.18 + clampedNoise * baseVol * 0.38 + centerRestore + zoneReject;
     }
     case 'SIDEWAYS':
     default: {
@@ -952,10 +961,9 @@ function computeForwardControlDelta(
   }
 
   if (t0 > 0 && evalMs < t0) {
-    if (carry === 0) return 0;
-    const bridgeWindowMs = 180_000;
-    const weight = Math.max(0, Math.min(1, 1 - (t0 - evalMs) / bridgeWindowMs));
-    return carry * weight;
+    // Keep historical carry offset flat before t0 so switching any OTC control button
+    // never draws multi-candle vertical cliff spikes bridging from 0 to carryOffset.
+    return carry;
   }
 
   const dtSec = t0 > 0 ? Math.max(0, (evalMs - t0) / 1000) : Math.max(0, (evalMs % SEC_6H) / 1000);
@@ -981,7 +989,8 @@ function computeForwardControlDelta(
   } else if (control.marketPattern === 'DOWNTREND') {
     offset -= unitVol * smoothScale * (0.17 * barsElapsed + 1.45 * organicSwing * rampIn);
   } else if (control.marketPattern === 'RANGING') {
-    offset += unitVol * smoothScale * 2.8 * organicSwing * rampIn;
+    // Range-bound Support/Resistance oscillation is generated directly in getRawAdjusted15sEndpoint
+    // so there is zero trend drift added on top of the horizontal channel.
   } else if (control.marketPattern === 'SIDEWAYS') {
     offset += unitVol * smoothScale * 0.85 * Math.sin(dtSec * 0.022) * rampIn;
   }
@@ -1173,21 +1182,112 @@ function getRawAdjusted15sEndpoint(
   const effectiveWaveScale = sizeScale * smoothWeights.ampScale * patternAmp;
   let adjusted = linear15m + (smoothedRaw - linear15m) * effectiveWaveScale;
 
-  // Keep RANGING and SIDEWAYS anchored gently around horizontal channel when active after t0
-  if (
-    t0 > 0 &&
-    barMs > t0 &&
-    (control.marketPattern === 'SIDEWAYS' || control.marketPattern === 'RANGING')
-  ) {
+  // Natural clean horizontal ranging market (no barcode, no rigid sinewave):
+  // price alternates between Resistance (upper boundary) and Support (lower boundary)
+  // via multi-candle swing legs, pauses in consolidation shelves near boundaries,
+  // mixes organic green/red pullbacks from the base 15s walk, and allows rare tiny
+  // fakeout wicks before rejecting back inside the horizontal channel.
+  if (control.marketPattern === 'RANGING' && (t0 === 0 || barMs >= t0)) {
+    const asset = ASSET_MAP[symbol];
+    const symSeed = getDeterministicSymbolSeed(symbol);
+    const tickSize = Math.pow(10, -asset.decimals);
+    const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+
+    let rangeCenter = asset.basePrice;
+    let ramp = 1;
+    if (t0 > 0) {
+      const t015s = t0 / (SEC_15S * 1000);
+      const idx0 = Math.floor(t015s);
+      const f0 = t015s - idx0;
+      rangeCenter =
+        getRawUnscaled15sPrice(symbol, idx0) * (1 - f0) +
+        getRawUnscaled15sPrice(symbol, idx0 + 1) * f0;
+      const rawRamp = Math.min(1, Math.max(0, (barMs - t0) / 45_000));
+      ramp = (1 - Math.cos(rawRamp * Math.PI)) * 0.5;
+    }
+
+    // Wide enough channel so 15s, 1m, AND 5m candles each form clean multi-bar legs (never a barcode)
+    const halfBand = unitVol * 6.8 * sizeScale * smoothWeights.ampScale;
+    const relBar = t0 > 0 ? Math.max(0, bar15sIdx - Math.floor(t0 / (SEC_15S * 1000))) : bar15sIdx;
+    const SEG_BARS = 72; // ~18 min per leg + boundary consolidation shelf (clean on 15s, 1m, and 5m)
+
+    const getRangingWaypoint = (segIdx: number): number => {
+      if (t0 > 0 && segIdx <= 0) return 0; // Seamless start at rangeCenter when toggled ON
+      const hLvl = hashUnit(symSeed, 1401, segIdx);
+      const hMid = hashUnit(symSeed, 1402, segIdx);
+      const isUpper = segIdx % 2 === 0;
+      // Occasional shallower swing toward mid-range so peaks/troughs never look stamped flat
+      if (hMid < 0.2) {
+        return (isUpper ? 1 : -1) * (0.44 + hLvl * 0.24);
+      }
+      // Normal touch near boundary (0.76..0.98) with rare slight fakeout test (up to ~1.04)
+      const level = 0.76 + hLvl * 0.22 + (hMid > 0.82 ? 0.06 : 0);
+      return (isUpper ? 1 : -1) * level;
+    };
+
+    const sampleRangingMacro = (posBar: number): number => {
+      const segIdx = Math.floor(posBar / SEG_BARS);
+      const u = (posBar - segIdx * SEG_BARS) / SEG_BARS;
+      const fromLvl = getRangingWaypoint(segIdx);
+      const toLvl = getRangingWaypoint(segIdx + 1);
+
+      // Variable swing speed: first 48%-72% moves across the range with natural pullbacks,
+      // remaining time consolidates horizontally near Support or Resistance.
+      const moveFrac = 0.48 + hashUnit(symSeed, 1403, segIdx) * 0.24;
+      const legProgress = Math.max(0, Math.min(1, u / moveFrac));
+      const easedLeg = (1 - Math.cos(legProgress * Math.PI)) * 0.5;
+      const legPullback =
+        u < moveFrac
+          ? Math.sin(legProgress * Math.PI * 3.5 + hashUnit(symSeed, 1405, segIdx) * Math.PI) *
+            0.095 *
+            Math.sin(Math.PI * legProgress)
+          : 0;
+      const macroBase = fromLvl + (toLvl - fromLvl) * easedLeg + legPullback;
+
+      // Subtle intra-shelf drift/retest at the boundary
+      const shelfPhase = u > moveFrac ? (u - moveFrac) / Math.max(0.01, 1 - moveFrac) : 0;
+      const shelfWave =
+        u > moveFrac
+          ? Math.sin(shelfPhase * Math.PI * 2 * (1.2 + hashUnit(symSeed, 1404, segIdx) * 1.1)) *
+            0.1 *
+            Math.sin(Math.PI * shelfPhase)
+          : 0;
+      return macroBase + shelfWave;
+    };
+
+    // Soft-average macro path across neighboring 15s bars to eliminate sharp corner kinks
+    const macroVal =
+      sampleRangingMacro(relBar) * 0.44 +
+      (sampleRangingMacro(relBar - 2) + sampleRangingMacro(relBar + 2)) * 0.2 +
+      (sampleRangingMacro(relBar - 4) + sampleRangingMacro(relBar + 4)) * 0.08;
+
+    // Layer authentic multi-candle bodies, pullbacks, and consolidation texture from base OTC walk
+    const baseDeviation = (smoothedRaw - linear15m) * effectiveWaveScale * 1.45;
+    const clampedTexture =
+      Math.tanh(baseDeviation / Math.max(halfBand * 0.46, tickSize)) * (halfBand * 0.42);
+
+    // Gentle soft boundary envelope (rejects past Support/Resistance without artificial flat clipping)
+    const rawOffset = macroVal * halfBand + clampedTexture;
+    const maxEnvelope = halfBand * 1.08;
+    const softBoundedOffset =
+      Math.abs(rawOffset) > halfBand * 0.88
+        ? Math.sign(rawOffset) *
+          (halfBand * 0.88 +
+            (maxEnvelope - halfBand * 0.88) *
+              Math.tanh((Math.abs(rawOffset) - halfBand * 0.88) / Math.max(halfBand * 0.32, tickSize)))
+        : rawOffset;
+
+    const rangeTarget = rangeCenter + softBoundedOffset;
+    adjusted = adjusted + (rangeTarget - adjusted) * ramp;
+  } else if (t0 > 0 && barMs > t0 && control.marketPattern === 'SIDEWAYS') {
     const t015s = t0 / (SEC_15S * 1000);
     const idx0 = Math.floor(t015s);
     const f0 = t015s - idx0;
     const pStart =
       getRawUnscaled15sPrice(symbol, idx0) * (1 - f0) +
       getRawUnscaled15sPrice(symbol, idx0 + 1) * f0;
-    const dampStrength = control.marketPattern === 'SIDEWAYS' ? 0.58 : 0.34;
     const ramp = Math.min(1, (barMs - t0) / 30_000);
-    adjusted = adjusted + (pStart - adjusted) * (dampStrength * ramp * 0.45);
+    adjusted = adjusted + (pStart - adjusted) * (0.58 * ramp * 0.45);
   }
 
   adjusted += computeForwardControlDelta(symbol, barMs, control);
@@ -1209,6 +1309,11 @@ function getBase15sEndpointWithControl(
       ? control.controlUpdatedAt
       : 0;
   const barMs = bar15sIdx * SEC_15S * 1000;
+  // RANGING already implements a strict horizontal Support/Resistance channel;
+  // bypass the drifting SR/TR breakout overlay so it never trends out of range.
+  if (control.marketPattern === 'RANGING' && (t0 === 0 || barMs > t0)) {
+    return rawAdjusted;
+  }
   if (t0 > 0 && barMs <= t0) {
     return rawAdjusted;
   }

@@ -183,6 +183,196 @@ test('market patterns produce uptrend, downtrend, ranging, sideways, and mixed r
   assert.ok(Math.abs(sideEnd - 159.732) < 0.15, `Expected SIDEWAYS end ${sideEnd} tight near 159.732`);
 });
 
+test('RANGING market mood stays sideways inside horizontal Support/Resistance with repeated bounces and zero trend drift', () => {
+  const t0 = 1_776_000_000_000;
+  const nowMs = t0 + 180 * 60_000; // 180 minutes of organic 1m ranging swings (~18 min legs)
+  const bars = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 180,
+    nowMs,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      marketPattern: 'RANGING',
+      smoothnessMode: 'SMOOTH',
+      candleSizeMode: 'REALISTIC',
+      srtrMode: true,
+      controlUpdatedAt: t0,
+    },
+  });
+
+  // Skip the first 2 ramp-in bars so we test the established horizontal range
+  const activeBars = bars.slice(2);
+  const maxHigh = Math.max(...activeBars.map((b) => b.high));
+  const minLow = Math.min(...activeBars.map((b) => b.low));
+  const rangeSpan = maxHigh - minLow;
+  const resistanceZone = maxHigh - rangeSpan * 0.25;
+  const supportZone = minLow + rangeSpan * 0.25;
+
+  // Defined horizontal channel should remain compact (no trend runaway)
+  assert.ok(rangeSpan > 0.00035 && rangeSpan < 0.00095, `Expected defined horizontal range span, got ${rangeSpan}`);
+
+  // Net drift from start to end must be small relative to the range
+  const netDrift = Math.abs(activeBars[activeBars.length - 1].close - activeBars[0].open);
+  assert.ok(netDrift <= rangeSpan * 0.78, `Expected minimal net drift in RANGING: drift=${netDrift}, span=${rangeSpan}`);
+
+  // Price must repeatedly hit Resistance and Support across distinct swings
+  let upperTouches = 0;
+  let lowerTouches = 0;
+  let inUpper = false;
+  let inLower = false;
+  for (const bar of activeBars) {
+    if (bar.high >= resistanceZone) {
+      if (!inUpper) {
+        upperTouches += 1;
+        inUpper = true;
+      }
+    } else if (bar.high < resistanceZone - rangeSpan * 0.14) {
+      inUpper = false;
+    }
+
+    if (bar.low <= supportZone) {
+      if (!inLower) {
+        lowerTouches += 1;
+        inLower = true;
+      }
+    } else if (bar.low > supportZone + rangeSpan * 0.14) {
+      inLower = false;
+    }
+  }
+  assert.ok(upperTouches >= 4, `Expected repeated resistance rejections (>=4), got ${upperTouches}`);
+  assert.ok(lowerTouches >= 4, `Expected repeated support bounces (>=4), got ${lowerTouches}`);
+
+  // Exact open-to-previous-close continuity
+  for (let i = 1; i < bars.length; i += 1) {
+    assert.equal(bars[i].open, bars[i - 1].close);
+  }
+
+  // Anti-barcode check on USDJPY_OTC for BOTH 1m and 5m timeframes
+  for (const tf of ['1m', '5m'] as const) {
+    const jpyBars = buildDeterministicOtcCandles({
+      symbol: 'USDJPY_OTC',
+      timeframe: tf,
+      count: 60,
+      nowMs: t0 + 6 * 60 * 60_000,
+      control: {
+        ...DEFAULT_OTC_CONTROLS.USDJPY_OTC,
+        marketPattern: 'RANGING',
+        smoothnessMode: 'SMOOTH',
+        candleSizeMode: 'REALISTIC',
+        srtrMode: true,
+        controlUpdatedAt: t0,
+      },
+    });
+    const jpySpan = Math.max(...jpyBars.map((b) => b.high)) - Math.min(...jpyBars.map((b) => b.low));
+    const sortedRanges = jpyBars.map((b) => b.high - b.low).sort((a, b) => a - b);
+    const medRange = sortedRanges[Math.floor(sortedRanges.length / 2)];
+    const maxRange = sortedRanges[sortedRanges.length - 1];
+    const maxAllowedMedRatio = tf === '1m' ? 0.2 : 0.45;
+    assert.ok(
+      medRange / jpySpan <= maxAllowedMedRatio,
+      `Expected clean multi-bar ${tf} ranging candles (not barcode): med=${medRange}, span=${jpySpan}`
+    );
+    assert.ok(
+      maxRange / jpySpan <= 0.82,
+      `Expected no full-channel barcode candle on ${tf}: max=${maxRange}, span=${jpySpan}`
+    );
+  }
+
+  // Step-by-step live tick engine must also reject resistance and bounce off support cleanly
+  const anchor = 1.09135;
+  const control = { ...DEFAULT_OTC_CONTROLS.EURUSD_OTC, marketPattern: 'RANGING' as const };
+  const exposure = summarizeOtcExposure('EURUSD_OTC', [], control, t0);
+  let price = anchor;
+  let maxSeen = anchor;
+  let minSeen = anchor;
+  for (let i = 0; i < 120; i += 1) {
+    price = computeNextOtcPrice({
+      symbol: 'EURUSD_OTC',
+      currentPrice: price,
+      anchorPrice: anchor,
+      control,
+      exposure,
+      nowMs: t0 + i * 500,
+      stepIndex: i,
+      noiseSample: i % 5 === 0 ? 0.85 : i % 3 === 0 ? -0.85 : 0.15,
+    });
+    if (price > maxSeen) maxSeen = price;
+    if (price < minSeen) minSeen = price;
+  }
+  assert.ok(Math.abs(maxSeen - anchor) < 0.0006, `Expected upper resistance hold near ${anchor}, got max=${maxSeen}`);
+  assert.ok(Math.abs(anchor - minSeen) < 0.0006, `Expected lower support hold near ${anchor}, got min=${minSeen}`);
+  assert.ok(Math.abs(price - anchor) < 0.0006, `Expected end price near anchor ${anchor}, got ${price}`);
+});
+
+test('switching any OTC control button with large carryOffset never creates vertical cliff or giant spike candles', () => {
+  const t0 = 1_797_622_000_000;
+  // Exact scenario from EURUSD_OTC live state: large accumulated carryOffset (-82.1 pips)
+  let ctrl: typeof DEFAULT_OTC_CONTROLS.EURUSD_OTC = {
+    ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+    marketPattern: 'AUTO_MIXED',
+    smoothnessMode: 'SMOOTH',
+    candleSizeMode: 'REALISTIC',
+    srtrMode: true,
+    controlUpdatedAt: t0 - 3_600_000,
+    carryOffset: -0.00821,
+  };
+
+  const switches: Array<{ label: string; patch: Partial<typeof ctrl> }> = [
+    { label: 'UPTREND', patch: { marketPattern: 'UPTREND' } },
+    { label: 'DOWNTREND', patch: { marketPattern: 'DOWNTREND' } },
+    { label: 'RANGING', patch: { marketPattern: 'RANGING' } },
+    { label: 'SIDEWAYS', patch: { marketPattern: 'SIDEWAYS' } },
+    { label: 'AUTO_MIXED', patch: { marketPattern: 'AUTO_MIXED' } },
+    { label: 'ULTRA_SLOW', patch: { smoothnessMode: 'ULTRA_SLOW' } },
+    { label: 'NORMAL', patch: { smoothnessMode: 'NORMAL' } },
+    { label: 'SMOOTH', patch: { smoothnessMode: 'SMOOTH' } },
+    { label: 'SMALL', patch: { candleSizeMode: 'SMALL' } },
+    { label: 'REALISTIC', patch: { candleSizeMode: 'REALISTIC' } },
+    { label: 'SRTR_OFF', patch: { srtrMode: false } },
+    { label: 'SRTR_ON', patch: { srtrMode: true } },
+    { label: 'FORCE_UP', patch: { controlMode: 'FORCE_UP' } },
+    { label: 'FORCE_DOWN', patch: { controlMode: 'FORCE_DOWN' } },
+    { label: 'AUTO_MINOR_SIDE', patch: { controlMode: 'AUTO_MINOR_SIDE' } },
+    { label: 'NEUTRAL', patch: { controlMode: 'NEUTRAL' } },
+  ];
+
+  let now = t0;
+  for (const { label, patch } of switches) {
+    const prevPrice = computeDeterministicOtcPrice({ symbol: 'EURUSD_OTC', nowMs: now, control: ctrl });
+    const nextNoCarry = { ...ctrl, ...patch, controlUpdatedAt: now };
+    delete (nextNoCarry as { carryOffset?: number }).carryOffset;
+    const nextBase = computeDeterministicOtcPrice({ symbol: 'EURUSD_OTC', nowMs: now, control: nextNoCarry });
+    const nextCtrl = { ...nextNoCarry, carryOffset: prevPrice - nextBase };
+
+    const afterPrice = computeDeterministicOtcPrice({ symbol: 'EURUSD_OTC', nowMs: now, control: nextCtrl });
+    assert.ok(
+      Math.abs(afterPrice - prevPrice) <= 0.00003,
+      `Expected seamless continuity switching to ${label}: prev=${prevPrice}, after=${afterPrice}`
+    );
+
+    // Check 10 candles spanning right BEFORE and right AFTER the button switch (no vertical cliff!)
+    const bars = buildDeterministicOtcCandles({
+      symbol: 'EURUSD_OTC',
+      timeframe: '1m',
+      count: 10,
+      nowMs: now + 120_000,
+      control: nextCtrl,
+    });
+    const maxBarRange = Math.max(...bars.map((b) => b.high - b.low));
+    assert.ok(
+      maxBarRange <= 0.0005,
+      `Expected no vertical cliff candle when switching to ${label}: maxBarRange=${maxBarRange}`
+    );
+    for (let i = 1; i < bars.length; i += 1) {
+      assert.equal(bars[i].open, bars[i - 1].close);
+    }
+
+    ctrl = nextCtrl;
+    now += 180_000;
+  }
+});
+
 test('computeNextOtcPrice and resolveOtcSettlementPrice ensure smaller side profits in Up/Down Move mode', () => {
   const now = 1_700_000_000_000;
   const trades: ActiveTrade[] = [
