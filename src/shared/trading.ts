@@ -455,8 +455,8 @@ export const DEFAULT_OTC_CONTROLS: OtcControlMap = Object.fromEntries(
       controlMode: 'NEUTRAL',
       biasStrength: 4,
       marketPattern: 'AUTO_MIXED',
-      smoothnessMode: 'ULTRA_SLOW',
-      candleSizeMode: 'MEDIUM',
+      smoothnessMode: 'SMOOTH',
+      candleSizeMode: 'REALISTIC',
       srtrMode: false,
     },
   ])

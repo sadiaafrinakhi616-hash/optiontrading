@@ -32,10 +32,12 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
   const [isExpanded, setIsExpanded] = useState(true);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  const hasActiveTrades = activeTrades.length > 0;
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 250);
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), hasActiveTrades ? 100 : 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [hasActiveTrades]);
 
   return (
     <section

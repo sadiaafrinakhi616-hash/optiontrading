@@ -117,6 +117,7 @@ import {
   quotexUsersToLeaderboardEntries,
   reconcileDailyBalancesFromClosedTrades,
   roundUsd,
+  shouldAcceptRealtimeProfileSnapshot,
   type DailyBalanceDoc,
   type QuotexTradeDoc,
   type QuotexUserDoc,
@@ -495,6 +496,9 @@ export default function App() {
   const uncloudedOpenTradeIdsRef = useRef<Set<string>>(new Set());
   const lastLocalLiveSettleAtRef = useRef<number>(0);
   const lastLocalLiveOpenAtRef = useRef<number>(0);
+  const lastConfirmedCloudUpdatedAtMsRef = useRef<number>(0);
+  const settleCloudQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const serverTradeMirrorQueueRef = useRef<Promise<void>>(Promise.resolve());
   const hasExplicitlyLoggedOutRef = useRef<boolean>(readExplicitLogoutFlag());
   const authRequestEpochRef = useRef<number>(0);
   const ledgerUpdatedAtRef = useRef<number>(0);
@@ -1305,9 +1309,22 @@ export default function App() {
         const cloudAccount = fresh.snapshot.account;
         const cloudQuotexUser = fresh.snapshot.quotexUser;
         if (cloudQuotexUser) {
-          quotexHydratedUidRef.current = activeUid || cloudQuotexUser.uid;
-          quotexUserRef.current = cloudQuotexUser;
-          setQuotexUser(cloudQuotexUser);
+          const incomingUpdatedAt = cloudQuotexUser.updatedAtMs ?? 0;
+          const isStaleCloudUser =
+            !options?.ignoreLocalGuard &&
+            incomingUpdatedAt > 0 &&
+            lastConfirmedCloudUpdatedAtMsRef.current > incomingUpdatedAt;
+          if (!isStaleCloudUser) {
+            if (incomingUpdatedAt > 0) {
+              lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+                lastConfirmedCloudUpdatedAtMsRef.current,
+                incomingUpdatedAt
+              );
+            }
+            quotexHydratedUidRef.current = activeUid || cloudQuotexUser.uid;
+            quotexUserRef.current = cloudQuotexUser;
+            setQuotexUser(cloudQuotexUser);
+          }
         }
 
         if (cloudAccount) {
@@ -1336,10 +1353,23 @@ export default function App() {
               });
             }
           }
-          const nextLiveActive = pendingLive.filter((t) => !closedIds.has(t.id));
+          const pendingIdsFromCloud = new Set(pendingLive.map((t) => t.id));
+          const localUncommittedOpens =
+            accountRef.current.accountMode === 'LIVE'
+              ? accountRef.current.activeTrades.filter(
+                  (t) =>
+                    pendingCloudOpenIdsRef.current.has(t.id) &&
+                    !pendingIdsFromCloud.has(t.id) &&
+                    !closedIds.has(t.id)
+                )
+              : [];
+          const nextLiveActive = [...localUncommittedOpens, ...pendingLive].filter(
+            (t) => !closedIds.has(t.id)
+          );
           const availableLive = computeAvailableLiveBalance(
             cloudAccount.liveBalance,
-            nextLiveActive
+            nextLiveActive,
+            pendingCloudOpenIdsRef.current
           );
 
           if (
@@ -1855,8 +1885,11 @@ export default function App() {
         }
 
         if (cloudQuotexUser) {
+          lastConfirmedCloudUpdatedAtMsRef.current = cloudQuotexUser.updatedAtMs ?? 0;
           quotexUserRef.current = cloudQuotexUser;
           setQuotexUser(cloudQuotexUser);
+        } else {
+          lastConfirmedCloudUpdatedAtMsRef.current = 0;
         }
 
         if (cloudAccount) {
@@ -2954,34 +2987,30 @@ export default function App() {
       (docData) => {
         quotexHydratedUidRef.current = uid;
         quotexServerMissingUidRef.current = null;
-        const prevQ = quotexUserRef.current;
-        const isEmptySwitchDoc =
-          prevQ &&
-          docData.balance === 0 &&
-          docData.wins === 0 &&
-          docData.losses === 0 &&
-          docData.totalProfit === 0 &&
-          (prevQ.balance > 0 || prevQ.wins > 0 || prevQ.losses > 0 || prevQ.totalProfit !== 0);
-        const hasStaleLowerTradeCount =
-          prevQ &&
-          docData.wins + docData.losses < prevQ.wins + prevQ.losses &&
-          (docData.updatedAtMs ?? 0) <= (prevQ.updatedAtMs ?? 0);
-        const localMutAt = Math.max(
-          lastLocalLiveSettleAtRef.current,
-          lastLocalLiveOpenAtRef.current
-        );
-        const hasPendingCloudMutation =
-          pendingCloudSettlementIdsRef.current.size > 0 ||
-          pendingCloudOpenIdsRef.current.size > 0;
-        const isSignificantlyOlderThanLocalMutation =
-          hasPendingCloudMutation || (localMutAt > 0 && (docData.updatedAtMs ?? 0) + 10_000 < localMutAt);
-        if (
-          (isEmptySwitchDoc || hasStaleLowerTradeCount || isSignificantlyOlderThanLocalMutation) &&
-          !hasExplicitlyLoggedOutRef.current &&
-          currentUserRef.current
-        ) {
+        const shouldAccept = shouldAcceptRealtimeProfileSnapshot({
+          incoming: docData,
+          prevDoc: quotexUserRef.current,
+          hasPendingCloudOpen: pendingCloudOpenIdsRef.current.size > 0,
+          hasPendingCloudSettlement: pendingCloudSettlementIdsRef.current.size > 0,
+          isSettling: settlingRef.current,
+          lastLocalMutationAtMs: Math.max(
+            lastLocalLiveSettleAtRef.current,
+            lastLocalLiveOpenAtRef.current
+          ),
+          lastConfirmedCloudUpdatedAtMs: lastConfirmedCloudUpdatedAtMsRef.current,
+          isLoggedOut: hasExplicitlyLoggedOutRef.current,
+          hasCurrentUser: Boolean(currentUserRef.current),
+        });
+        if (!shouldAccept) {
           return;
         }
+        if (typeof docData.updatedAtMs === 'number' && docData.updatedAtMs > 0) {
+          lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+            lastConfirmedCloudUpdatedAtMsRef.current,
+            docData.updatedAtMs
+          );
+        }
+        quotexUserRef.current = docData;
         setQuotexUser(docData);
       }
     );
@@ -3052,7 +3081,14 @@ export default function App() {
       .then((initialized) => {
         const activeId = firebaseActiveUserRef.current?.uid ?? currentUserRef.current?.id;
         if (initialized && activeId === uid) {
+          if (typeof initialized.updatedAtMs === 'number' && initialized.updatedAtMs > 0) {
+            lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+              lastConfirmedCloudUpdatedAtMsRef.current,
+              initialized.updatedAtMs
+            );
+          }
           quotexHydratedUidRef.current = uid;
+          quotexUserRef.current = initialized;
           setQuotexUser(initialized);
         }
       })
@@ -3075,9 +3111,12 @@ export default function App() {
       email: user?.email ?? quotexUser.email,
     });
     if (
+      settlingRef.current ||
       pendingCloudSettlementIdsRef.current.size > 0 ||
       pendingCloudOpenIdsRef.current.size > 0 ||
-      queuedPending.length > 0
+      queuedPending.length > 0 ||
+      ((quotexUser.updatedAtMs ?? 0) > 0 &&
+        lastConfirmedCloudUpdatedAtMsRef.current > (quotexUser.updatedAtMs ?? 0))
     ) {
       return;
     }
@@ -3160,7 +3199,8 @@ export default function App() {
       );
       const availableLive = computeAvailableLiveBalance(
         quotexUser.balance,
-        prev.accountMode === 'LIVE' ? nextActive : liveLedgerRef.current.activeTrades
+        prev.accountMode === 'LIVE' ? nextActive : liveLedgerRef.current.activeTrades,
+        pendingCloudOpenIdsRef.current
       );
       let nextClosed = prev.closedTrades;
       if (prev.accountMode === 'LIVE' && convertedClosed.length > 0) {
@@ -3464,7 +3504,7 @@ export default function App() {
   }, [applySettingsWithTimestamp, bootstrapSessionAndMarket]);
 
   const settleExpiredTradesLocally = useCallback(() => {
-    const now = Date.now();
+    const now = Date.now() + clockOffsetMsRef.current;
     ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, now);
     setAccount((prev) => {
       if (prev.activeTrades.length === 0) return prev;
@@ -3559,7 +3599,7 @@ export default function App() {
 
     let cancelled = false;
 
-    const runSettlementCheck = async () => {
+    const runSettlementCheck = () => {
       if (cancelled || settlingRef.current) return;
       const now = Date.now() + clockOffsetMsRef.current;
       const activeModeSnapshot = accountRef.current.accountMode;
@@ -3571,8 +3611,28 @@ export default function App() {
       if (expiredTrades.length === 0) return;
 
       settlingRef.current = true;
+      let bgJob:
+        | {
+            expiredTrades: ActiveTrade[];
+            optimisticOutputs: Array<ReturnType<typeof computeAtomicQuotexSettlement>>;
+            resolvedExitPrices: Record<string, number>;
+            resolvedSymbolPrices: Partial<Record<AssetSymbol, number>>;
+            currentPrices: Record<AssetSymbol, number>;
+            now: number;
+            seedLiveBalance: number;
+            remainingOpenDeductedStakes: number;
+            activeUid: string;
+            effectiveCloudUid: string | null;
+            curUser: UserProfile | null;
+            activeEmail: string | undefined;
+            isEmailVerified: boolean;
+            displayName: string;
+            country: string;
+          }
+        | null = null;
+
       try {
-        // DEMO trades settle strictly locally into localStorage (0 Firestore reads/writes)
+        // DEMO trades settle strictly locally into localStorage (0 cloud reads/writes)
         if (activeModeSnapshot === 'DEMO') {
           settleExpiredTradesLocally();
           return;
@@ -3798,7 +3858,8 @@ export default function App() {
           let availableLiveAfterSettle = roundUsd(
             computeAvailableLiveBalance(
               lastOptimistic.nextUser.balance,
-              accountRef.current.activeTrades.filter((t) => !settledIds.has(t.id))
+              accountRef.current.activeTrades.filter((t) => !settledIds.has(t.id)),
+              pendingCloudOpenIdsRef.current
             )
           );
 
@@ -3819,7 +3880,8 @@ export default function App() {
             );
             const availableLive = computeAvailableLiveBalance(
               lastOptimistic.nextUser.balance,
-              prev.accountMode === 'LIVE' ? remainingActive : []
+              prev.accountMode === 'LIVE' ? remainingActive : [],
+              pendingCloudOpenIdsRef.current
             );
             availableLiveAfterSettle = availableLive;
             const mergedAllLiveClosed = mergeLiveClosedTradesList(
@@ -3905,236 +3967,299 @@ export default function App() {
           );
         }
 
-        // 2) Persist atomically to Supabase (`settle_trade_atomic`) & backend in background
-        const settledOutputs: Array<
-          NonNullable<Awaited<ReturnType<typeof settleTradeAtomicallyInSupabase>>>
-        > = [];
         const effectiveCloudUid = activeFb?.uid ?? curUser?.id ?? quotexUserRef.current?.uid ?? null;
-
-        if (effectiveCloudUid) {
-          for (let idx = 0; idx < expiredTrades.length; idx += 1) {
-            const trade = expiredTrades[idx];
-            const tradeDeducted =
-              !uncloudedOpenTradeIdsRef.current.has(trade.id) && isStakeDeducted(trade);
-            const otherUnsettledDeductedInBatch = expiredTrades
-              .slice(idx + 1)
-              .reduce(
-                (s, item) =>
-                  !uncloudedOpenTradeIdsRef.current.has(item.id) && isStakeDeducted(item)
-                    ? s + item.amount
-                    : s,
-                0
-              );
-            const exitPrice = resolvedExitPrices[trade.id] ?? currentPrices[trade.symbol] ?? trade.entryPrice;
-            const settled = await settleTradeAtomicallyInSupabase({
-              uid: effectiveCloudUid,
-              tradeId: trade.id,
-              email: activeEmail,
-              emailVerified: isEmailVerified,
-              displayName,
-              country,
-              symbol: trade.symbol,
-              pair: trade.pair,
-              direction: trade.direction,
-              amount: trade.amount,
-              payoutPercent: trade.payoutPercent,
-              entryPrice: trade.entryPrice,
-              exitPrice,
-              openedAt: trade.openedAt,
-              expiresAt: trade.expiresAt,
-              settledAtMs: now,
-              seedInitialBalance: seedLiveBalance,
-              stakeAlreadyDeducted: tradeDeducted,
-              otherOpenDeductedStakes: remainingOpenDeductedStakes + otherUnsettledDeductedInBatch,
-            }).catch(() => null);
-            if (settled) {
-              removePendingCloudTradeSync({
-                userId: curUser?.id ?? effectiveCloudUid,
-                email: activeEmail,
-                tradeId: trade.id,
-              });
-              pendingCloudSettlementIdsRef.current.delete(trade.id);
-              deductedLiveTradeIdsRef.current.delete(trade.id);
-              uncloudedOpenTradeIdsRef.current.delete(trade.id);
-              settledOutputs.push(settled);
-            } else {
-              pendingCloudSettlementIdsRef.current.delete(trade.id);
-              deductedLiveTradeIdsRef.current.delete(trade.id);
-            }
-          }
-        } else {
-          for (const trade of expiredTrades) {
-            pendingCloudSettlementIdsRef.current.delete(trade.id);
-            deductedLiveTradeIdsRef.current.delete(trade.id);
-          }
-        }
-
-        if (settledOutputs.length > 0 && effectiveCloudUid) {
-          const lastSettled = settledOutputs[settledOutputs.length - 1];
-          quotexHydratedUidRef.current = effectiveCloudUid;
-          const settledTs =
-            typeof lastSettled.nextTrade.settledAt === 'number' &&
-            Number.isFinite(lastSettled.nextTrade.settledAt) &&
-            lastSettled.nextTrade.settledAt > 0
-              ? lastSettled.nextTrade.settledAt
-              : now;
-          const confirmedAtMs = Math.max(now, settledTs);
-          lastLocalLiveSettleAtRef.current = confirmedAtMs;
-          ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current, confirmedAtMs);
-          const persistedUser: QuotexUserDoc = {
-            ...lastSettled.nextUser,
-            createdAtMs: quotexUserRef.current?.createdAtMs ?? now,
-            updatedAtMs: confirmedAtMs,
-          };
-          quotexUserRef.current = persistedUser;
-          setQuotexUser(persistedUser);
-          setQuotexLeaderboardUsers((prev) => {
-            const idx = prev.findIndex((u) => u.uid === persistedUser.uid);
-            if (idx === -1) {
-              return [persistedUser, ...prev];
-            }
-            const next = [...prev];
-            next[idx] = persistedUser;
-            return next;
-          });
-          setQuotexTrades((prev) => {
-            const byId = new Map(prev.map((t) => [t.id, t]));
-            for (const s of settledOutputs) {
-              byId.set(s.nextTrade.id, s.nextTrade);
-            }
-            const nextList = Array.from(byId.values()).sort(
-              (a, b) => (b.settledAt ?? b.createdAtMs) - (a.settledAt ?? a.createdAtMs)
-            );
-            quotexTradesRef.current = nextList;
-            return nextList;
-          });
-          setDailyBalances((prev) => {
-            const byDate = new Map(prev.map((d) => [d.dateKey, d]));
-            for (const s of settledOutputs) {
-              byDate.set(s.nextDailyBalance.dateKey, {
-                ...s.nextDailyBalance,
-                updatedAtMs: confirmedAtMs,
-              });
-            }
-            return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
-          });
-
-          if (curUser && activeEmail) {
-            const currAccount = accountRef.current;
-            const liveAvailableNow = computeAvailableLiveBalance(
-              persistedUser.balance,
-              currAccount.accountMode === 'LIVE' ? currAccount.activeTrades : []
-            );
-            const approvedMethods = recentDepositsRef.current
-              .filter((d) => d.status === 'APPROVED')
-              .map((d) => d.methodId)
-              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
-            const liveActiveSig =
-              currAccount.accountMode === 'LIVE'
-                ? currAccount.activeTrades.map((t) => t.id).join(',')
-                : '';
-            const nextLiveStateSig = `${currAccount.accountMode}:${liveAvailableNow}:${liveActiveSig}:${currAccount.closedTrades.length}`;
-            void syncSessionStateAtomicallyInSupabase({
-              uid: effectiveCloudUid,
-              email: activeEmail,
-              displayName,
-              country,
-              demoBalance: currAccount.demoBalance,
-              activeMode: currAccount.accountMode,
-              ledgerUpdatedAt: ledgerUpdatedAtRef.current,
-              depositedMethodIds: approvedMethods,
-              pendingLiveTrades: currAccount.activeTrades,
-              excludeTradeIds: [
-                ...expiredTrades.map((t) => t.id),
-                ...Array.from(settledTradeIdsRef.current),
-              ],
-            })
-              .then((savedParent) => {
-                ensuredCloudAccountUidRef.current = effectiveCloudUid;
-                lastCloudSyncSigsRef.current.liveState = nextLiveStateSig;
-                lastSavedCloudLedgerAtRef.current = Math.max(
-                  lastSavedCloudLedgerAtRef.current,
-                  savedParent?.ledgerUpdatedAt ?? ledgerUpdatedAtRef.current
-                );
-              })
-              .catch(() => undefined);
-          }
-          lastLocalLiveSettleAtRef.current = 0;
-        }
-
-        if (!staticHostDetectedRef.current || hasExternalApiBase()) {
-          const lastSettledOut =
-            settledOutputs.length > 0 ? settledOutputs[settledOutputs.length - 1] : null;
-          const lastOptOut =
-            optimisticOutputs.length > 0 ? optimisticOutputs[optimisticOutputs.length - 1] : null;
-          const authoritativeUserSnapshot = lastSettledOut?.nextUser ?? lastOptOut?.nextUser;
-          const res = await apiFetch('/api/trades/settle', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              prices: { ...currentPrices, ...resolvedSymbolPrices },
-              settledTrades: optimisticOutputs.map((s) => ({
-                id: s.nextTrade.id,
-                symbol: s.nextTrade.symbol,
-                entryPrice: s.nextTrade.entryPrice,
-                closePrice: s.nextTrade.exitPrice,
-                settledAt: s.nextTrade.settledAt ?? now,
-              })),
-              ...(authoritativeUserSnapshot
-                ? {
-                    cloudSettledApplied: true,
-                    cloudBalanceAfter: authoritativeUserSnapshot.balance,
-                    cloudWins: authoritativeUserSnapshot.wins,
-                    cloudLosses: authoritativeUserSnapshot.losses,
-                    cloudTotalTurnover: authoritativeUserSnapshot.totalTurnover,
-                    cloudClosedTrades: optimisticOutputs.map((s) =>
-                      quotexTradeDocToClosedTrade(s.nextTrade)
-                    ),
-                  }
-                : {}),
-            }),
-          });
-          const parsed = await parseApiResponse<AccountState>(res, 'Failed to settle trades.');
-          if (parsed.ok && parsed.data) {
-            if (getSupabaseConfig().configured) {
-              applyServerMetadataOnly(parsed.data);
-            } else {
-              applyAccountState(parsed.data, {
-                authoritativeMutation: true,
-                preserveLocalLiveBalance: true,
-                preserveLocalClosedTrades: true,
-              });
-            }
-          } else if (parsed.isBackendUnavailable && !hasExternalApiBase()) {
-            staticHostDetectedRef.current = true;
-          }
-        }
-
-        if (getSupabaseConfig().configured && effectiveCloudUid) {
-          await refreshLiveStateFromSupabase({
-            profile: curUser,
-            forceRefreshLeaderboard: true,
-            ignoreLocalGuard: true,
-          });
-        }
-      } catch {
-        for (const t of expiredTrades) {
-          pendingCloudSettlementIdsRef.current.delete(t.id);
-        }
+        bgJob = {
+          expiredTrades,
+          optimisticOutputs,
+          resolvedExitPrices,
+          resolvedSymbolPrices,
+          currentPrices,
+          now,
+          seedLiveBalance,
+          remainingOpenDeductedStakes,
+          activeUid,
+          effectiveCloudUid,
+          curUser,
+          activeEmail,
+          isEmailVerified,
+          displayName,
+          country,
+        };
       } finally {
+        // Release synchronous guard immediately at 0ms so subsequent expiries never wait on cloud RPCs
         settlingRef.current = false;
       }
+
+      if (!bgJob) return;
+      const job = bgJob;
+
+      // 2) Persist atomically to Supabase (`settle_trade_atomic`) & backend in background queue
+      settleCloudQueueRef.current = settleCloudQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            // Ensure any in-flight open_live_trade_atomic finishes in Postgres before settle_trade_atomic
+            await tradeSubmitQueueRef.current.catch(() => undefined);
+
+            const settledOutputs: Array<
+              NonNullable<Awaited<ReturnType<typeof settleTradeAtomicallyInSupabase>>>
+            > = [];
+
+            if (job.effectiveCloudUid) {
+              const knownResolvedUid = quotexUserRef.current?.uid || undefined;
+              for (let idx = 0; idx < job.expiredTrades.length; idx += 1) {
+                const trade = job.expiredTrades[idx];
+                const tradeDeducted =
+                  !uncloudedOpenTradeIdsRef.current.has(trade.id) &&
+                  (trade.stakeDeducted === true || deductedLiveTradeIdsRef.current.has(trade.id));
+                const otherUnsettledDeductedInBatch = job.expiredTrades
+                  .slice(idx + 1)
+                  .reduce(
+                    (s, item) =>
+                      !uncloudedOpenTradeIdsRef.current.has(item.id) &&
+                      (item.stakeDeducted === true || deductedLiveTradeIdsRef.current.has(item.id))
+                        ? s + item.amount
+                        : s,
+                    0
+                  );
+                const exitPrice =
+                  job.resolvedExitPrices[trade.id] ?? job.currentPrices[trade.symbol] ?? trade.entryPrice;
+                const settled = await settleTradeAtomicallyInSupabase({
+                  uid: job.effectiveCloudUid,
+                  knownResolvedUid,
+                  tradeId: trade.id,
+                  email: job.activeEmail,
+                  emailVerified: job.isEmailVerified,
+                  displayName: job.displayName,
+                  country: job.country,
+                  symbol: trade.symbol,
+                  pair: trade.pair,
+                  direction: trade.direction,
+                  amount: trade.amount,
+                  payoutPercent: trade.payoutPercent,
+                  entryPrice: trade.entryPrice,
+                  exitPrice,
+                  openedAt: trade.openedAt,
+                  expiresAt: trade.expiresAt,
+                  settledAtMs: job.now,
+                  seedInitialBalance: job.seedLiveBalance,
+                  stakeAlreadyDeducted: tradeDeducted,
+                  otherOpenDeductedStakes: job.remainingOpenDeductedStakes + otherUnsettledDeductedInBatch,
+                }).catch(() => null);
+                if (settled) {
+                  removePendingCloudTradeSync({
+                    userId: job.curUser?.id ?? job.effectiveCloudUid,
+                    email: job.activeEmail,
+                    tradeId: trade.id,
+                  });
+                  pendingCloudSettlementIdsRef.current.delete(trade.id);
+                  deductedLiveTradeIdsRef.current.delete(trade.id);
+                  uncloudedOpenTradeIdsRef.current.delete(trade.id);
+                  settledOutputs.push(settled);
+                } else {
+                  pendingCloudSettlementIdsRef.current.delete(trade.id);
+                  deductedLiveTradeIdsRef.current.delete(trade.id);
+                }
+              }
+            } else {
+              for (const trade of job.expiredTrades) {
+                pendingCloudSettlementIdsRef.current.delete(trade.id);
+                deductedLiveTradeIdsRef.current.delete(trade.id);
+              }
+            }
+
+            if (settledOutputs.length > 0 && job.effectiveCloudUid) {
+              const lastSettled = settledOutputs[settledOutputs.length - 1];
+              quotexHydratedUidRef.current = job.effectiveCloudUid;
+              const settledTs =
+                typeof lastSettled.nextTrade.settledAt === 'number' &&
+                Number.isFinite(lastSettled.nextTrade.settledAt) &&
+                lastSettled.nextTrade.settledAt > 0
+                  ? lastSettled.nextTrade.settledAt
+                  : job.now;
+              const confirmedAtMs = Math.max(job.now, settledTs);
+              lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+                lastConfirmedCloudUpdatedAtMsRef.current,
+                confirmedAtMs
+              );
+              ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current, confirmedAtMs);
+
+              const persistedUser: QuotexUserDoc = {
+                ...lastSettled.nextUser,
+                createdAtMs: quotexUserRef.current?.createdAtMs ?? job.now,
+                updatedAtMs: confirmedAtMs,
+              };
+
+              setQuotexTrades((prev) => {
+                const byId = new Map(prev.map((t) => [t.id, t]));
+                for (const s of settledOutputs) {
+                  byId.set(s.nextTrade.id, s.nextTrade);
+                }
+                const nextList = Array.from(byId.values()).sort(
+                  (a, b) => (b.settledAt ?? b.createdAtMs) - (a.settledAt ?? a.createdAtMs)
+                );
+                quotexTradesRef.current = nextList;
+                return nextList;
+              });
+              setDailyBalances((prev) => {
+                const byDate = new Map(prev.map((d) => [d.dateKey, d]));
+                for (const s of settledOutputs) {
+                  byDate.set(s.nextDailyBalance.dateKey, {
+                    ...s.nextDailyBalance,
+                    updatedAtMs: confirmedAtMs,
+                  });
+                }
+                return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+              });
+
+              const noOtherCloudMutationsInFlight =
+                pendingCloudSettlementIdsRef.current.size === 0 &&
+                pendingCloudOpenIdsRef.current.size === 0 &&
+                !settlingRef.current;
+
+              if (noOtherCloudMutationsInFlight) {
+                quotexUserRef.current = persistedUser;
+                setQuotexUser(persistedUser);
+                setQuotexLeaderboardUsers((prev) => {
+                  const idx = prev.findIndex((u) => u.uid === persistedUser.uid);
+                  if (idx === -1) {
+                    return [persistedUser, ...prev];
+                  }
+                  const next = [...prev];
+                  next[idx] = persistedUser;
+                  return next;
+                });
+                lastLocalLiveSettleAtRef.current = 0;
+              } else {
+                lastLocalLiveSettleAtRef.current = Math.max(
+                  lastLocalLiveSettleAtRef.current,
+                  confirmedAtMs
+                );
+              }
+
+              if (job.curUser && job.activeEmail) {
+                const currAccount = accountRef.current;
+                const liveAvailableNow = computeAvailableLiveBalance(
+                  persistedUser.balance,
+                  currAccount.accountMode === 'LIVE' ? currAccount.activeTrades : [],
+                  pendingCloudOpenIdsRef.current
+                );
+                const approvedMethods = recentDepositsRef.current
+                  .filter((d) => d.status === 'APPROVED')
+                  .map((d) => d.methodId)
+                  .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+                const liveActiveSig =
+                  currAccount.accountMode === 'LIVE'
+                    ? currAccount.activeTrades.map((t) => t.id).join(',')
+                    : '';
+                const nextLiveStateSig = `${currAccount.accountMode}:${liveAvailableNow}:${liveActiveSig}:${currAccount.closedTrades.length}`;
+                void syncSessionStateAtomicallyInSupabase({
+                  uid: job.effectiveCloudUid,
+                  email: job.activeEmail,
+                  displayName: job.displayName,
+                  country: job.country,
+                  demoBalance: currAccount.demoBalance,
+                  activeMode: currAccount.accountMode,
+                  ledgerUpdatedAt: ledgerUpdatedAtRef.current,
+                  depositedMethodIds: approvedMethods,
+                  pendingLiveTrades: currAccount.activeTrades,
+                  excludeTradeIds: [
+                    ...job.expiredTrades.map((t) => t.id),
+                    ...Array.from(settledTradeIdsRef.current),
+                  ],
+                })
+                  .then((savedParent) => {
+                    ensuredCloudAccountUidRef.current = job.effectiveCloudUid;
+                    lastCloudSyncSigsRef.current.liveState = nextLiveStateSig;
+                    lastSavedCloudLedgerAtRef.current = Math.max(
+                      lastSavedCloudLedgerAtRef.current,
+                      savedParent?.ledgerUpdatedAt ?? ledgerUpdatedAtRef.current
+                    );
+                  })
+                  .catch(() => undefined);
+              }
+            }
+
+            if (!staticHostDetectedRef.current || hasExternalApiBase()) {
+              const lastSettledOut =
+                settledOutputs.length > 0 ? settledOutputs[settledOutputs.length - 1] : null;
+              const lastOptOut =
+                job.optimisticOutputs.length > 0
+                  ? job.optimisticOutputs[job.optimisticOutputs.length - 1]
+                  : null;
+              const authoritativeUserSnapshot = lastSettledOut?.nextUser ?? lastOptOut?.nextUser;
+              const res = await apiFetch('/api/trades/settle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  prices: { ...job.currentPrices, ...job.resolvedSymbolPrices },
+                  settledTrades: job.optimisticOutputs.map((s) => ({
+                    id: s.nextTrade.id,
+                    symbol: s.nextTrade.symbol,
+                    entryPrice: s.nextTrade.entryPrice,
+                    closePrice: s.nextTrade.exitPrice,
+                    settledAt: s.nextTrade.settledAt ?? job.now,
+                  })),
+                  ...(authoritativeUserSnapshot
+                    ? {
+                        cloudSettledApplied: true,
+                        cloudBalanceAfter: authoritativeUserSnapshot.balance,
+                        cloudWins: authoritativeUserSnapshot.wins,
+                        cloudLosses: authoritativeUserSnapshot.losses,
+                        cloudTotalTurnover: authoritativeUserSnapshot.totalTurnover,
+                        cloudClosedTrades: job.optimisticOutputs.map((s) =>
+                          quotexTradeDocToClosedTrade(s.nextTrade)
+                        ),
+                      }
+                    : {}),
+                }),
+              });
+              const parsed = await parseApiResponse<AccountState>(res, 'Failed to settle trades.');
+              if (parsed.ok && parsed.data) {
+                if (getSupabaseConfig().configured) {
+                  applyServerMetadataOnly(parsed.data);
+                } else {
+                  applyAccountState(parsed.data, {
+                    authoritativeMutation: true,
+                    preserveLocalLiveBalance: true,
+                    preserveLocalClosedTrades: true,
+                  });
+                }
+              } else if (parsed.isBackendUnavailable && !hasExternalApiBase()) {
+                staticHostDetectedRef.current = true;
+              }
+            }
+
+            if (
+              getSupabaseConfig().configured &&
+              job.effectiveCloudUid &&
+              pendingCloudSettlementIdsRef.current.size === 0 &&
+              pendingCloudOpenIdsRef.current.size === 0 &&
+              !settlingRef.current
+            ) {
+              await refreshLiveStateFromSupabase({
+                profile: job.curUser,
+                forceRefreshLeaderboard: true,
+                ignoreLocalGuard: false,
+              });
+            }
+          } catch {
+            for (const t of job.expiredTrades) {
+              pendingCloudSettlementIdsRef.current.delete(t.id);
+            }
+          }
+        });
     };
 
     const alignedNow = Date.now() + clockOffsetMsRef.current;
     const earliestExpiresAt = Math.min(...account.activeTrades.map((t) => t.expiresAt));
-    const msUntilExpiry = Math.max(0, earliestExpiresAt - alignedNow);
+    const msUntilExpiry = Math.max(0, earliestExpiresAt - alignedNow + 2);
     const exactTimer = window.setTimeout(() => {
-      void runSettlementCheck();
+      runSettlementCheck();
     }, msUntilExpiry);
     const intervalTimer = window.setInterval(() => {
-      void runSettlementCheck();
-    }, 150);
+      runSettlementCheck();
+    }, 50);
 
     return () => {
       cancelled = true;
@@ -4278,6 +4403,7 @@ export default function App() {
       uncloudedOpenTradeIdsRef.current.clear();
       lastLocalLiveSettleAtRef.current = 0;
       lastLocalLiveOpenAtRef.current = 0;
+      lastConfirmedCloudUpdatedAtMsRef.current = 0;
       authTokenRef.current = json.token;
       ledgerUpdatedAtRef.current = 0;
       lastSavedCloudLedgerAtRef.current = 0;
@@ -4359,6 +4485,7 @@ export default function App() {
     uncloudedOpenTradeIdsRef.current.clear();
     lastLocalLiveSettleAtRef.current = 0;
     lastLocalLiveOpenAtRef.current = 0;
+    lastConfirmedCloudUpdatedAtMsRef.current = 0;
     authTokenRef.current = json.token;
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
@@ -4520,6 +4647,7 @@ export default function App() {
     uncloudedOpenTradeIdsRef.current.clear();
     lastLocalLiveSettleAtRef.current = 0;
     lastLocalLiveOpenAtRef.current = 0;
+    lastConfirmedCloudUpdatedAtMsRef.current = 0;
     authTokenRef.current = json.token;
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
@@ -4769,6 +4897,7 @@ export default function App() {
     setDailyBalances([]);
     latestLiveClosedTradesRef.current = [];
     lastLocalLiveOpenAtRef.current = 0;
+    lastConfirmedCloudUpdatedAtMsRef.current = 0;
     lastCloudSyncSigsRef.current = {
       deposits: '',
       withdrawals: '',
@@ -5010,8 +5139,10 @@ export default function App() {
               const tradeEmail = currentUserRef.current?.email || activeFb?.email || undefined;
               const tradeDisplayName = currentUserRef.current?.fullName || activeFb?.displayName || 'Trader';
               const tradeCountry = currentUserRef.current?.country || 'BD';
+              const knownResolvedUid = quotexUserRef.current?.uid || undefined;
               let openRes = await openLiveTradeInSupabase({
                 uid: effectiveCloudUid,
+                knownResolvedUid,
                 amount: localTrade.amount,
                 displayName: tradeDisplayName,
                 country: tradeCountry,
@@ -5055,6 +5186,7 @@ export default function App() {
                 if (synced) {
                   openRes = await openLiveTradeInSupabase({
                     uid: effectiveCloudUid,
+                    knownResolvedUid,
                     amount: localTrade.amount,
                     displayName: tradeDisplayName,
                     country: tradeCountry,
@@ -5078,52 +5210,70 @@ export default function App() {
                 cloudOpenUpdatedAt = confirmedOpenMs;
                 deductedLiveTradeIdsRef.current.add(localTrade.id);
                 uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
-                lastLocalLiveOpenAtRef.current = 0;
+                // Delete BEFORE recomputing available balance & only reset guard when queue is empty
+                pendingCloudOpenIdsRef.current.delete(localTrade.id);
+                lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+                  lastConfirmedCloudUpdatedAtMsRef.current,
+                  confirmedOpenMs
+                );
+                if (pendingCloudOpenIdsRef.current.size === 0) {
+                  lastLocalLiveOpenAtRef.current = 0;
+                }
                 ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current, confirmedOpenMs);
-                const updatedQUser: QuotexUserDoc = {
-                  ...openRes.nextUser,
-                  updatedAtMs: confirmedOpenMs,
-                };
-                quotexHydratedUidRef.current = effectiveCloudUid;
-                quotexUserRef.current = updatedQUser;
-                setQuotexUser(updatedQUser);
-                setAccount((prev) => {
-                  const hasTrade = prev.activeTrades.some((t) => t.id === localTrade.id);
-                  const baseActive = hasTrade
-                    ? prev.activeTrades
-                    : [{ ...localTrade, stakeDeducted: true }, ...prev.activeTrades];
-                  const nextActive = baseActive.map((t) =>
-                    t.id === localTrade.id ? { ...t, stakeDeducted: true } : t
-                  );
-                  const syncedAvailableLive = computeAvailableLiveBalance(
-                    openRes.newBalance,
-                    prev.accountMode === 'LIVE' ? nextActive : []
-                  );
-                  const nextClosed = prev.closedTrades;
-                  const nextState: AccountState = {
-                    ...prev,
-                    liveBalance: syncedAvailableLive,
-                    balance: prev.accountMode === 'LIVE' ? syncedAvailableLive : prev.balance,
-                    activeTrades: nextActive,
-                    ledgerUpdatedAt: Math.max(prev.ledgerUpdatedAt ?? 0, confirmedOpenMs),
+
+                const alreadySettled = settledTradeIdsRef.current.has(localTrade.id);
+                if (!alreadySettled) {
+                  const updatedQUser: QuotexUserDoc = {
+                    ...openRes.nextUser,
+                    updatedAtMs: confirmedOpenMs,
                   };
-                  accountRef.current = nextState;
-                  if (prev.accountMode === 'LIVE') {
-                    liveLedgerRef.current = {
+                  quotexHydratedUidRef.current = effectiveCloudUid;
+                  quotexUserRef.current = updatedQUser;
+                  setQuotexUser(updatedQUser);
+                  setAccount((prev) => {
+                    if (settledTradeIdsRef.current.has(localTrade.id)) {
+                      return prev;
+                    }
+                    const hasTrade = prev.activeTrades.some((t) => t.id === localTrade.id);
+                    const baseActive = hasTrade
+                      ? prev.activeTrades
+                      : [{ ...localTrade, stakeDeducted: true }, ...prev.activeTrades];
+                    const nextActive = baseActive.map((t) =>
+                      t.id === localTrade.id ? { ...t, stakeDeducted: true } : t
+                    );
+                    const syncedAvailableLive = computeAvailableLiveBalance(
+                      openRes.newBalance,
+                      prev.accountMode === 'LIVE' ? nextActive : [],
+                      pendingCloudOpenIdsRef.current
+                    );
+                    const nextClosed = prev.closedTrades;
+                    const nextState: AccountState = {
+                      ...prev,
                       liveBalance: syncedAvailableLive,
+                      balance: prev.accountMode === 'LIVE' ? syncedAvailableLive : prev.balance,
                       activeTrades: nextActive,
-                      closedTrades: nextClosed,
-                      transactions: prev.transactions,
+                      ledgerUpdatedAt: Math.max(prev.ledgerUpdatedAt ?? 0, confirmedOpenMs),
                     };
-                  }
-                  return nextState;
-                });
+                    accountRef.current = nextState;
+                    if (prev.accountMode === 'LIVE') {
+                      liveLedgerRef.current = {
+                        liveBalance: syncedAvailableLive,
+                        activeTrades: nextActive,
+                        closedTrades: nextClosed,
+                        transactions: prev.transactions,
+                      };
+                    }
+                    return nextState;
+                  });
+                }
               } else if (openRes.reason === 'INSUFFICIENT_BALANCE' || getSupabaseConfig().configured) {
                 pendingOptimisticTradesRef.current.delete(localTrade.id);
                 deductedLiveTradeIdsRef.current.delete(localTrade.id);
                 uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
-                lastLocalLiveOpenAtRef.current = 0;
+                if (pendingCloudOpenIdsRef.current.size === 0) {
+                  lastLocalLiveOpenAtRef.current = 0;
+                }
                 setAccount((prev) => {
                   const rolledBack = rollbackOptimisticTradeFromState(
                     prev,
@@ -5132,7 +5282,11 @@ export default function App() {
                     localTrade.amount
                   );
                   if (openRes.reason === 'INSUFFICIENT_BALANCE') {
-                    const correctedLive = roundUsd(Math.max(0, openRes.currentBalance));
+                    const correctedLive = computeAvailableLiveBalance(
+                      Math.max(0, openRes.currentBalance),
+                      rolledBack.accountMode === 'LIVE' ? rolledBack.activeTrades : [],
+                      pendingCloudOpenIdsRef.current
+                    );
                     rolledBack.liveBalance = correctedLive;
                     if (rolledBack.accountMode === 'LIVE') {
                       rolledBack.balance = correctedLive;
@@ -5160,7 +5314,9 @@ export default function App() {
                 pendingOptimisticTradesRef.current.delete(localTrade.id);
                 deductedLiveTradeIdsRef.current.delete(localTrade.id);
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
-                lastLocalLiveOpenAtRef.current = 0;
+                if (pendingCloudOpenIdsRef.current.size === 0) {
+                  lastLocalLiveOpenAtRef.current = 0;
+                }
                 setAccount((prev) => {
                   const rolledBack = rollbackOptimisticTradeFromState(
                     prev,
@@ -5202,27 +5358,55 @@ export default function App() {
               : {}),
           };
 
-          try {
-            const res = await apiFetch('/api/trades', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-            });
-            const parsed = await parseApiResponse<{ error?: string; state?: AccountState }>(
-              res,
-              'Failed to execute trade.'
-            );
+          const mirrorToBackend = async () => {
+            try {
+              const res = await apiFetch('/api/trades', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+              });
+              const parsed = await parseApiResponse<{ error?: string; state?: AccountState }>(
+                res,
+                'Failed to execute trade.'
+              );
 
-            pendingOptimisticTradesRef.current.delete(localTrade.id);
+              pendingOptimisticTradesRef.current.delete(localTrade.id);
 
-            if (parsed.isBackendUnavailable) {
-              if (!hasExternalApiBase()) {
-                staticHostDetectedRef.current = true;
+              if (parsed.isBackendUnavailable) {
+                if (!hasExternalApiBase()) {
+                  staticHostDetectedRef.current = true;
+                }
+                return;
               }
-              return;
-            }
 
-            if (!parsed.ok) {
+              if (!parsed.ok) {
+                if (!cloudOpenSucceeded) {
+                  setAccount((prev) => {
+                    const rolledBack = rollbackOptimisticTradeFromState(
+                      prev,
+                      localTrade.id,
+                      mode,
+                      localTrade.amount
+                    );
+                    accountRef.current = rolledBack;
+                    return rolledBack;
+                  });
+                  setTradeError(parsed.error ?? 'Failed to execute trade.');
+                }
+                return;
+              }
+
+              if (parsed.data?.state) {
+                if (getSupabaseConfig().configured) {
+                  applyServerMetadataOnly(parsed.data.state);
+                } else {
+                  applyAccountState(parsed.data.state, {
+                    authoritativeMutation: true,
+                  });
+                }
+              }
+            } catch {
+              pendingOptimisticTradesRef.current.delete(localTrade.id);
               if (!cloudOpenSucceeded) {
                 setAccount((prev) => {
                   const rolledBack = rollbackOptimisticTradeFromState(
@@ -5234,36 +5418,19 @@ export default function App() {
                   accountRef.current = rolledBack;
                   return rolledBack;
                 });
-                setTradeError(parsed.error ?? 'Failed to execute trade.');
+                setTradeError('Network error executing trade. Please try again.');
               }
-              return;
             }
+          };
 
-            if (parsed.data?.state) {
-              if (getSupabaseConfig().configured) {
-                applyServerMetadataOnly(parsed.data.state);
-              } else {
-                applyAccountState(parsed.data.state, {
-                  authoritativeMutation: true,
-                });
-              }
-            }
-          } catch {
-            pendingOptimisticTradesRef.current.delete(localTrade.id);
-            if (!cloudOpenSucceeded) {
-              setAccount((prev) => {
-                const rolledBack = rollbackOptimisticTradeFromState(
-                  prev,
-                  localTrade.id,
-                  mode,
-                  localTrade.amount
-                );
-                accountRef.current = rolledBack;
-                return rolledBack;
-              });
-              setTradeError('Network error executing trade. Please try again.');
-            }
+          if (cloudOpenSucceeded) {
+            serverTradeMirrorQueueRef.current = serverTradeMirrorQueueRef.current
+              .catch(() => undefined)
+              .then(mirrorToBackend);
+            return;
           }
+
+          await mirrorToBackend();
         });
 
       tradeSubmitQueueRef.current = task;

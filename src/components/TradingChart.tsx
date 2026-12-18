@@ -216,6 +216,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   otcControlsRef.current = otcControls;
   const activeTradesRef = useRef(activeTrades);
   activeTradesRef.current = activeTrades;
+  const accountModeRef = useRef(accountMode);
+  accountModeRef.current = accountMode;
   const otcFeedModeRef = useRef(otcFeedMode);
   otcFeedModeRef.current = otcFeedMode;
 
@@ -1075,7 +1077,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             160,
             Date.now() + clockOffsetRef.current,
             fallbackCtrl,
-            activeTradesRef.current
+            accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
           )
         );
       } catch {
@@ -1091,7 +1093,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               160,
               Date.now() + clockOffsetRef.current,
               fallbackCtrl,
-              activeTradesRef.current
+              accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
             )
           );
         }
@@ -1178,7 +1180,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             timeframe,
             nowMs,
             control,
-            activeTrades: activeTradesRef.current.filter((t) => t.symbol === selectedSymbol),
+            activeTrades:
+              accountModeRef.current === 'LIVE'
+                ? activeTradesRef.current.filter((t) => t.symbol === selectedSymbol)
+                : [],
           });
           pushLiveBarToSeries(nextBar);
           return;

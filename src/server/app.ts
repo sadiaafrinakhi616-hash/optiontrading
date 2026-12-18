@@ -198,6 +198,7 @@ import {
   extractCleanKycSubmissionFromProfileRow,
   extractPasswordHashFromProfileRow,
   extractValidSupabaseHeaderConfig,
+  fetchActivePendingTradesFromSupabaseRest,
   fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchAdminSecurityFromSupabaseRest,
   fetchDailyLeaderboardFromSupabaseRest,
@@ -515,12 +516,74 @@ export async function createBrokerApp(
   const isServerless = Boolean(options.serverless);
   const store: PersistedData = loadState();
 
-  function getAllPlatformLiveActiveTrades(): ActiveTrade[] {
-    const all: ActiveTrade[] = [...store.live.activeTrades];
-    for (const u of getAllUsers()) {
-      all.push(...u.account.live.activeTrades);
+  let cloudLivePendingTradesCache: ActiveTrade[] = [];
+  let cloudLivePendingFetchedAt = 0;
+  let cloudLivePendingInFlight: Promise<void> | null = null;
+  const recentlySettledCloudTradeIds = new Map<string, number>();
+
+  function markCloudTradeSettledLocally(tradeId: string): void {
+    recentlySettledCloudTradeIds.set(tradeId, Date.now());
+    cloudLivePendingTradesCache = cloudLivePendingTradesCache.filter((t) => t.id !== tradeId);
+  }
+
+  async function refreshCloudLivePendingTrades(force = false): Promise<void> {
+    if (!isServerSupabaseConfigured()) return;
+    const now = Date.now();
+    if (!force && now - cloudLivePendingFetchedAt < 1200) return;
+    if (cloudLivePendingInFlight) {
+      await cloudLivePendingInFlight;
+      return;
     }
-    return all;
+    cloudLivePendingInFlight = (async () => {
+      try {
+        const fetched = await fetchActivePendingTradesFromSupabaseRest(Date.now());
+        if (fetched !== null) {
+          const pruneCutoff = Date.now() - 25_000;
+          for (const [id, ts] of recentlySettledCloudTradeIds.entries()) {
+            if (ts < pruneCutoff) recentlySettledCloudTradeIds.delete(id);
+          }
+          cloudLivePendingTradesCache = fetched.filter(
+            (t) => !recentlySettledCloudTradeIds.has(t.id)
+          );
+          cloudLivePendingFetchedAt = Date.now();
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        cloudLivePendingInFlight = null;
+      }
+    })();
+    await cloudLivePendingInFlight;
+  }
+
+  function hasAnySteeredOtcControl(): boolean {
+    const controls = getOtcControls();
+    return Object.values(controls).some(
+      (c) => c.enabled !== false && c.controlMode !== 'NEUTRAL'
+    );
+  }
+
+  function getAllPlatformLiveActiveTrades(): ActiveTrade[] {
+    const nowMs = Date.now();
+    const byId = new Map<string, ActiveTrade>();
+    for (const t of store.live.activeTrades) {
+      if (t.expiresAt > nowMs) {
+        byId.set(t.id, t);
+      }
+    }
+    for (const u of getAllUsers()) {
+      for (const t of u.account.live.activeTrades) {
+        if (t.expiresAt > nowMs) {
+          byId.set(t.id, t);
+        }
+      }
+    }
+    for (const t of cloudLivePendingTradesCache) {
+      if (t.expiresAt > nowMs && !recentlySettledCloudTradeIds.has(t.id) && !byId.has(t.id)) {
+        byId.set(t.id, t);
+      }
+    }
+    return Array.from(byId.values());
   }
 
   function getLedger(target: UserAccountData, mode: AccountMode = target.activeMode): WalletLedger {
@@ -966,6 +1029,9 @@ export async function createBrokerApp(
         });
       }
 
+      for (const closed of newlyClosed) {
+        markCloudTradeSettledLocally(closed.id);
+      }
       ledger.activeTrades = remainingActive;
       ledger.closedTrades = [...newlyClosed.reverse(), ...ledger.closedTrades].slice(0, 400);
       ledger.transactions = capTransactionsPreservingWalletHistory([
@@ -1953,6 +2019,9 @@ export async function createBrokerApp(
   }
 
   const stepMarketsOnly = (): void => {
+    if (isServerSupabaseConfigured() && hasAnySteeredOtcControl()) {
+      void refreshCloudLivePendingTrades(false);
+    }
     stepSimulatedMarkets(getAllPlatformLiveActiveTrades);
   };
 
@@ -3400,6 +3469,14 @@ export async function createBrokerApp(
         settled.newlyClosedLive
       );
     }
+    if (ctx.account.activeMode === 'LIVE') {
+      recentlySettledCloudTradeIds.delete(trade.id);
+      cloudLivePendingTradesCache = [
+        trade,
+        ...cloudLivePendingTradesCache.filter((t) => t.id !== trade.id),
+      ];
+      stepMarketsOnly();
+    }
 
     const payout = calculatePayout(parsedAmount, payoutPercent);
     res.status(201).json({
@@ -3446,6 +3523,9 @@ export async function createBrokerApp(
           (t.outcome === 'WON' || t.outcome === 'LOST' || t.outcome === 'TIE')
       );
       if (validCloudClosed.length > 0) {
+        for (const t of validCloudClosed) {
+          markCloudTradeSettledLocally(t.id);
+        }
         const closedIdSet = new Set(validCloudClosed.map((t) => t.id));
         const filteredActive = ctx.account.live.activeTrades.filter((t) => !closedIdSet.has(t.id));
         if (filteredActive.length !== ctx.account.live.activeTrades.length) {
@@ -4773,6 +4853,7 @@ export async function createBrokerApp(
     if (!cloudHydratedOnce) {
       await hydratePlatformFromCloud();
     }
+    await refreshCloudLivePendingTrades(false);
     res.json({
       otcControls: getOtcControls(),
       settingsUpdatedAt: getSettingsUpdatedAt(),

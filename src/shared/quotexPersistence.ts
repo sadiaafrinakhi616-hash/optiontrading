@@ -276,20 +276,89 @@ export function computeAtomicQuotexSettlement(
 
 /**
  * Computes available Live trading balance displayed in UI by subtracting
- * only un-deducted in-flight active live trade stakes from the authoritative Firestore balance.
+ * un-deducted in-flight active live trade stakes (or optimistic opens not yet
+ * committed to Supabase `profiles.live_balance`) from the authoritative balance.
  */
 export function computeAvailableLiveBalance(
   authoritativeSettledBalance: number,
-  activeLiveTrades: readonly Pick<ActiveTrade, 'amount' | 'stakeDeducted'>[]
+  activeLiveTrades: readonly Pick<ActiveTrade, 'id' | 'amount' | 'stakeDeducted'>[] | readonly Pick<ActiveTrade, 'amount' | 'stakeDeducted'>[],
+  pendingUncommittedOpenIds?: ReadonlySet<string>
 ): number {
-  const openStakes = activeLiveTrades.reduce(
-    (sum, t) =>
-      t.stakeDeducted === true
-        ? sum
-        : sum + (Number.isFinite(t.amount) && t.amount > 0 ? t.amount : 0),
-    0
-  );
+  const openStakes = activeLiveTrades.reduce((sum, t) => {
+    const id = 'id' in t && typeof t.id === 'string' ? t.id : '';
+    const isPendingCloudOpen =
+      Boolean(id) && Boolean(pendingUncommittedOpenIds?.has(id));
+    if (t.stakeDeducted === true && !isPendingCloudOpen) {
+      return sum;
+    }
+    return sum + (Number.isFinite(t.amount) && t.amount > 0 ? t.amount : 0);
+  }, 0);
   return roundUsd(Math.max(0, authoritativeSettledBalance - openStakes));
+}
+
+export function shouldAcceptRealtimeProfileSnapshot(params: {
+  incoming: Pick<QuotexUserDoc, 'uid' | 'balance' | 'wins' | 'losses' | 'totalProfit' | 'updatedAtMs'>;
+  prevDoc: Pick<QuotexUserDoc, 'uid' | 'balance' | 'wins' | 'losses' | 'totalProfit' | 'updatedAtMs'> | null;
+  hasPendingCloudOpen: boolean;
+  hasPendingCloudSettlement: boolean;
+  isSettling?: boolean;
+  lastLocalMutationAtMs: number;
+  lastConfirmedCloudUpdatedAtMs: number;
+  isLoggedOut: boolean;
+  hasCurrentUser: boolean;
+}): boolean {
+  const {
+    incoming,
+    prevDoc,
+    hasPendingCloudOpen,
+    hasPendingCloudSettlement,
+    isSettling = false,
+    lastLocalMutationAtMs,
+    lastConfirmedCloudUpdatedAtMs,
+    isLoggedOut,
+    hasCurrentUser,
+  } = params;
+
+  if (isLoggedOut || !hasCurrentUser) {
+    return true;
+  }
+
+  if (hasPendingCloudOpen || hasPendingCloudSettlement || isSettling) {
+    return false;
+  }
+
+  const incomingUpdatedAt = incoming.updatedAtMs ?? 0;
+
+  if (
+    lastConfirmedCloudUpdatedAtMs > 0 &&
+    incomingUpdatedAt > 0 &&
+    incomingUpdatedAt < lastConfirmedCloudUpdatedAtMs
+  ) {
+    return false;
+  }
+
+  const isEmptySwitchDoc =
+    prevDoc !== null &&
+    incoming.balance === 0 &&
+    incoming.wins === 0 &&
+    incoming.losses === 0 &&
+    incoming.totalProfit === 0 &&
+    (prevDoc.balance > 0 || prevDoc.wins > 0 || prevDoc.losses > 0 || prevDoc.totalProfit !== 0);
+
+  const hasStaleLowerTradeCount =
+    prevDoc !== null &&
+    incoming.wins + incoming.losses < prevDoc.wins + prevDoc.losses &&
+    incomingUpdatedAt <= (prevDoc.updatedAtMs ?? 0);
+
+  const isOlderThanLocalMutation =
+    lastLocalMutationAtMs > 0 &&
+    (incomingUpdatedAt === 0 || incomingUpdatedAt + 2_000 < lastLocalMutationAtMs);
+
+  if (isEmptySwitchDoc || hasStaleLowerTradeCount || isOlderThanLocalMutation) {
+    return false;
+  }
+
+  return true;
 }
 
 export function quotexTradeDocToClosedTrade(docItem: QuotexTradeDoc): ClosedTrade {

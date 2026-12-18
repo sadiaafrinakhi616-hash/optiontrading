@@ -763,7 +763,94 @@ test('all Admin OTC modes (patterns, speed, candle size, trade steering) stay fr
     Math.abs(steeredImmediate - basePrice) <= 0.00018,
     `Expected bounded smooth trade steering without giant sudden spike: delta=${Math.abs(steeredImmediate - basePrice)}`
   );
+
+  // Smooth + Realistic defaults active on all 9 OTC symbols
+  for (const sym of OTC_SYMBOLS) {
+    assert.equal(DEFAULT_OTC_CONTROLS[sym].smoothnessMode, 'SMOOTH');
+    assert.equal(DEFAULT_OTC_CONTROLS[sym].candleSizeMode, 'REALISTIC');
+  }
 });
+
+test('Up/Down Move (AUTO_MINOR_SIDE) smoothly steers live chart across 60s trade so larger side loses before expiry', () => {
+  const startMs = 1_776_010_000_000;
+  const expiryMs = startMs + 60_000;
+  const ctrl = {
+    ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+    controlMode: 'AUTO_MINOR_SIDE' as const,
+    smoothnessMode: 'SMOOTH' as const,
+    candleSizeMode: 'REALISTIC' as const,
+    biasStrength: 4,
+    controlUpdatedAt: startMs - 60_000,
+  };
+  const entry = computeDeterministicOtcPrice({ symbol: 'EURUSD_OTC', nowMs: startMs, control: ctrl });
+
+  // Case 1: $500 UP vs $200 DOWN -> market must smoothly steer DOWN below entry before expiry
+  const upHeavyTrades: ActiveTrade[] = [
+    makeOtcTrade({
+      id: 'ud-up-500',
+      direction: 'UP',
+      amount: 500,
+      entryPrice: entry,
+      openedAt: startMs,
+      expiresAt: expiryMs,
+      durationSeconds: 60,
+    }),
+    makeOtcTrade({
+      id: 'ud-down-200',
+      direction: 'DOWN',
+      amount: 200,
+      entryPrice: entry,
+      openedAt: startMs + 500,
+      expiresAt: expiryMs + 500,
+      durationSeconds: 60,
+    }),
+  ];
+
+  const lateDownPrice = computeDeterministicOtcPrice({
+    symbol: 'EURUSD_OTC',
+    nowMs: expiryMs - 1_500,
+    control: ctrl,
+    activeTrades: upHeavyTrades,
+  });
+  assert.ok(
+    lateDownPrice < entry,
+    `Expected live price (${lateDownPrice}) below entry (${entry}) before expiry so $500 UP loses`
+  );
+
+  // Case 2: $200 UP vs $500 DOWN -> market must smoothly steer UP above entry before expiry
+  const downHeavyTrades: ActiveTrade[] = [
+    makeOtcTrade({
+      id: 'ud-up-200',
+      direction: 'UP',
+      amount: 200,
+      entryPrice: entry,
+      openedAt: startMs,
+      expiresAt: expiryMs,
+      durationSeconds: 60,
+    }),
+    makeOtcTrade({
+      id: 'ud-down-500',
+      direction: 'DOWN',
+      amount: 500,
+      entryPrice: entry,
+      openedAt: startMs + 500,
+      expiresAt: expiryMs + 500,
+      durationSeconds: 60,
+    }),
+  ];
+
+  const lateUpPrice = computeDeterministicOtcPrice({
+    symbol: 'EURUSD_OTC',
+    nowMs: expiryMs - 1_500,
+    control: ctrl,
+    activeTrades: downHeavyTrades,
+  });
+  assert.ok(
+    lateUpPrice > entry,
+    `Expected live price (${lateUpPrice}) above entry (${entry}) before expiry so $500 DOWN loses`
+  );
+});
+
 
 
 

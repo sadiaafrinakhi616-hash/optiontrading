@@ -142,10 +142,12 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   const isRealPair = isRealMarketSymbol(selectedSymbol);
   const isRealWeekendClosed = isRealPair && !forexMarketOpen;
 
+  const hasActiveTrades = activeTrades.length > 0;
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 250);
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), hasActiveTrades ? 100 : 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [hasActiveTrades]);
 
   const currentClock = new Date(nowMs).toLocaleTimeString('en-US', {
     hour12: false,

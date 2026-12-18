@@ -5237,111 +5237,99 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   );
                 })()}
 
-                {/* Global Apply-All Smooth Move & Candle Size Bar */}
+                {/* Global Smooth vs Realistic 2-Option Bar */}
                 {(() => {
-                  const smoothModes = new Set(
-                    OTC_SYMBOLS.map(
-                      (sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).smoothnessMode ?? 'ULTRA_SLOW'
-                    )
-                  );
-                  const sharedSmooth = smoothModes.size === 1 ? Array.from(smoothModes)[0] : null;
-                  const sizeModes = new Set(
-                    OTC_SYMBOLS.map(
-                      (sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).candleSizeMode ?? 'MEDIUM'
-                    )
-                  );
-                  const sharedSize = sizeModes.size === 1 ? Array.from(sizeModes)[0] : null;
+                  const smoothOnCount = OTC_SYMBOLS.filter(
+                    (sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).smoothnessMode === 'SMOOTH'
+                  ).length;
+                  const allSmoothOn = smoothOnCount === OTC_SYMBOLS.length;
+                  const someSmoothOn = smoothOnCount > 0 && !allSmoothOn;
+
+                  const realisticOnCount = OTC_SYMBOLS.filter(
+                    (sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).candleSizeMode === 'REALISTIC'
+                  ).length;
+                  const allRealisticOn = realisticOnCount === OTC_SYMBOLS.length;
+                  const someRealisticOn = realisticOnCount > 0 && !allRealisticOn;
+
                   return (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                      <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[11px] font-semibold text-slate-300">
-                            All Markets Speed &amp; Smoothness:
-                          </span>
-                          {!sharedSmooth && (
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                              CUSTOM
-                            </span>
-                          )}
+                      <button
+                        type="button"
+                        disabled={otcBusySymbol !== null}
+                        data-testid="otc-all-smooth-SMOOTH"
+                        onClick={() =>
+                          void handlePatchAllOtcControls(
+                            { smoothnessMode: allSmoothOn ? 'NORMAL' : 'SMOOTH' },
+                            allSmoothOn
+                              ? 'Smooth mode turned OFF across all OTC markets.'
+                              : 'Smooth mode turned ON across all OTC markets.'
+                          )
+                        }
+                        className={`rounded-xl p-3 border flex items-center justify-between gap-3 transition-colors cursor-pointer text-left ${
+                          allSmoothOn
+                            ? 'bg-sky-500/15 border-sky-400/60 text-white shadow-[0_0_12px_rgba(56,189,248,0.18)]'
+                            : someSmoothOn
+                              ? 'bg-amber-500/10 border-amber-400/45 text-slate-200'
+                              : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:border-sky-400/50'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-sky-300">Smooth</div>
+                          <div className="text-[11px] text-slate-400">
+                            All Markets Smooth Movement
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          {(
-                            [
-                              { id: 'ULTRA_SLOW', label: 'Ultra Slow' },
-                              { id: 'SMOOTH', label: 'Smooth' },
-                              { id: 'NORMAL', label: 'Normal' },
-                            ] as const
-                          ).map((opt) => {
-                            const active = sharedSmooth === opt.id;
-                            return (
-                              <button
-                                key={`all-smooth-${opt.id}`}
-                                type="button"
-                                disabled={otcBusySymbol !== null}
-                                data-testid={`otc-all-smooth-${opt.id}`}
-                                onClick={() =>
-                                  void handlePatchAllOtcControls(
-                                    { smoothnessMode: opt.id },
-                                    `All OTC markets speed set to "${opt.label}".`
-                                  )
-                                }
-                                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer transition-colors ${
-                                  active
-                                    ? 'bg-sky-500/25 border-sky-400 text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
-                                    : 'bg-[#151a21] hover:bg-sky-500/20 border-white/[0.1] hover:border-sky-400/50 text-slate-300'
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold border ${
+                            allSmoothOn
+                              ? 'bg-sky-500/25 border-sky-400 text-sky-200'
+                              : someSmoothOn
+                                ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                                : 'bg-[#151a21] border-white/[0.1] text-slate-400'
+                          }`}
+                        >
+                          {allSmoothOn ? 'ON' : someSmoothOn ? 'CUSTOM' : 'OFF'}
+                        </span>
+                      </button>
 
-                      <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[11px] font-semibold text-slate-300">
-                            All Markets Candle Size:
-                          </span>
-                          {!sharedSize && (
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                              CUSTOM
-                            </span>
-                          )}
+                      <button
+                        type="button"
+                        disabled={otcBusySymbol !== null}
+                        data-testid="otc-all-size-REALISTIC"
+                        onClick={() =>
+                          void handlePatchAllOtcControls(
+                            { candleSizeMode: allRealisticOn ? 'MEDIUM' : 'REALISTIC' },
+                            allRealisticOn
+                              ? 'Realistic candle style turned OFF across all OTC markets.'
+                              : 'Realistic candle style turned ON across all OTC markets.'
+                          )
+                        }
+                        className={`rounded-xl p-3 border flex items-center justify-between gap-3 transition-colors cursor-pointer text-left ${
+                          allRealisticOn
+                            ? 'bg-emerald-500/15 border-emerald-400/60 text-white shadow-[0_0_12px_rgba(16,185,129,0.18)]'
+                            : someRealisticOn
+                              ? 'bg-amber-500/10 border-amber-400/45 text-slate-200'
+                              : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:border-emerald-400/50'
+                        }`}
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-emerald-300">Realistic</div>
+                          <div className="text-[11px] text-slate-400">
+                            All Markets Realistic Candles
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          {(
-                            [
-                              { id: 'SMALL', label: 'Small' },
-                              { id: 'MEDIUM', label: 'Medium' },
-                              { id: 'REALISTIC', label: 'Realistic' },
-                            ] as const
-                          ).map((opt) => {
-                            const active = sharedSize === opt.id;
-                            return (
-                              <button
-                                key={`all-size-${opt.id}`}
-                                type="button"
-                                disabled={otcBusySymbol !== null}
-                                data-testid={`otc-all-size-${opt.id}`}
-                                onClick={() =>
-                                  void handlePatchAllOtcControls(
-                                    { candleSizeMode: opt.id },
-                                    `All OTC candle bodies set to "${opt.label}" (compact wicks, zero mega-bars).`
-                                  )
-                                }
-                                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer transition-colors ${
-                                  active
-                                    ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
-                                    : 'bg-[#151a21] hover:bg-emerald-500/20 border-white/[0.1] hover:border-emerald-400/50 text-slate-300'
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold border ${
+                            allRealisticOn
+                              ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                              : someRealisticOn
+                                ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                                : 'bg-[#151a21] border-white/[0.1] text-slate-400'
+                          }`}
+                        >
+                          {allRealisticOn ? 'ON' : someRealisticOn ? 'CUSTOM' : 'OFF'}
+                        </span>
+                      </button>
                     </div>
                   );
                 })()}
@@ -5653,85 +5641,73 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      {/* Smooth Move Pace & Candle Body Size */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                        <div className="flex flex-col gap-1.5">
-                          <span className="text-[11px] font-medium text-slate-400">
-                            Smooth Move Pace
-                          </span>
-                          <div className="grid grid-cols-3 gap-1">
-                            {(
-                              [
-                                { id: 'ULTRA_SLOW', label: 'Ultra Slow' },
-                                { id: 'SMOOTH', label: 'Smooth' },
-                                { id: 'NORMAL', label: 'Normal' },
-                              ] as const
-                            ).map((opt) => {
-                              const active = (ctrl.smoothnessMode ?? 'ULTRA_SLOW') === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  disabled={busy}
-                                  data-testid={`otc-smooth-${sym}-${opt.id}`}
-                                  onClick={() =>
-                                    void handlePatchOtcControl(
-                                      sym,
-                                      { smoothnessMode: opt.id },
-                                      `${asset.pair} move speed set to "${opt.label}".`
-                                    )
-                                  }
-                                  className={`px-1.5 py-1.5 rounded-lg text-[10.5px] font-semibold border transition-colors cursor-pointer ${
-                                    active
-                                      ? 'bg-sky-500/20 border-sky-400/55 text-sky-300'
-                                      : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
+                      {/* Smooth vs Realistic 2-Option Row */}
+                      <div className="grid grid-cols-2 gap-2 pt-1">
+                        {(() => {
+                          const isSmoothOn = (ctrl.smoothnessMode ?? 'SMOOTH') === 'SMOOTH';
+                          const isRealisticOn = (ctrl.candleSizeMode ?? 'REALISTIC') === 'REALISTIC';
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                data-testid={`otc-smooth-${sym}-SMOOTH`}
+                                onClick={() =>
+                                  void handlePatchOtcControl(
+                                    sym,
+                                    { smoothnessMode: isSmoothOn ? 'NORMAL' : 'SMOOTH' },
+                                    `${asset.pair} Smooth mode turned ${isSmoothOn ? 'OFF' : 'ON'}.`
+                                  )
+                                }
+                                className={`px-3 py-2 rounded-lg text-[11px] font-semibold border flex items-center justify-between transition-colors cursor-pointer ${
+                                  isSmoothOn
+                                    ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                                    : 'bg-[#0b0e11] border-white/[0.08] text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                <span>Smooth</span>
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                    isSmoothOn
+                                      ? 'bg-sky-500/25 text-sky-200'
+                                      : 'bg-white/[0.06] text-slate-400'
                                   }`}
                                 >
-                                  {opt.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
+                                  {isSmoothOn ? 'ON' : 'OFF'}
+                                </span>
+                              </button>
 
-                        <div className="flex flex-col gap-1.5">
-                          <span className="text-[11px] font-medium text-slate-400">
-                            Candle Size Profile
-                          </span>
-                          <div className="grid grid-cols-3 gap-1">
-                            {(
-                              [
-                                { id: 'SMALL', label: 'Small' },
-                                { id: 'MEDIUM', label: 'Medium' },
-                                { id: 'REALISTIC', label: 'Realistic' },
-                              ] as const
-                            ).map((opt) => {
-                              const active = (ctrl.candleSizeMode ?? 'MEDIUM') === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  disabled={busy}
-                                  data-testid={`otc-size-${sym}-${opt.id}`}
-                                  onClick={() =>
-                                    void handlePatchOtcControl(
-                                      sym,
-                                      { candleSizeMode: opt.id },
-                                      `${asset.pair} candle body profile set to "${opt.label}".`
-                                    )
-                                  }
-                                  className={`px-1.5 py-1.5 rounded-lg text-[10.5px] font-semibold border transition-colors cursor-pointer ${
-                                    active
-                                      ? 'bg-emerald-500/20 border-emerald-400/55 text-emerald-300'
-                                      : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
+                              <button
+                                type="button"
+                                disabled={busy}
+                                data-testid={`otc-size-${sym}-REALISTIC`}
+                                onClick={() =>
+                                  void handlePatchOtcControl(
+                                    sym,
+                                    { candleSizeMode: isRealisticOn ? 'MEDIUM' : 'REALISTIC' },
+                                    `${asset.pair} Realistic candle style turned ${isRealisticOn ? 'OFF' : 'ON'}.`
+                                  )
+                                }
+                                className={`px-3 py-2 rounded-lg text-[11px] font-semibold border flex items-center justify-between transition-colors cursor-pointer ${
+                                  isRealisticOn
+                                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                                    : 'bg-[#0b0e11] border-white/[0.08] text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                <span>Realistic</span>
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                    isRealisticOn
+                                      ? 'bg-emerald-500/25 text-emerald-200'
+                                      : 'bg-white/[0.06] text-slate-400'
                                   }`}
                                 >
-                                  {opt.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
+                                  {isRealisticOn ? 'ON' : 'OFF'}
+                                </span>
+                              </button>
+                            </>
+                          );
+                        })()}
                       </div>
 
                       {/* Bias Strength & SR/TR Mode */}

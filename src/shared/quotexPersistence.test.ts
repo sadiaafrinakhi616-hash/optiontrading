@@ -8,6 +8,7 @@ import {
   quotexTradeDocToClosedTrade,
   quotexUsersToLeaderboardEntries,
   reconcileDailyBalancesFromClosedTrades,
+  shouldAcceptRealtimeProfileSnapshot,
 } from './quotexPersistence.ts';
 import { applyOptimisticTradeToState, type AccountState } from './trading.ts';
 
@@ -602,6 +603,119 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
     assert.equal(next.liveBalance, 9105.46);
     assert.equal(next.activeTrades[0]?.stakeDeducted, true);
     assert.equal(computeAvailableLiveBalance(next.liveBalance, next.activeTrades), 9105.46);
+  });
+
+  it('prevents Live balance rebound across burst trades using pendingUncommittedOpenIds', () => {
+    const activeTrades = [
+      { id: 't1', amount: 100, stakeDeducted: true },
+      { id: 't2', amount: 100, stakeDeducted: true },
+      { id: 't3', amount: 100, stakeDeducted: true },
+      { id: 't4', amount: 100, stakeDeducted: true },
+      { id: 't5', amount: 100, stakeDeducted: true },
+    ];
+    const pendingOpens = new Set(['t1', 't2', 't3', 't4', 't5']);
+
+    // Before any cloud RPC returns, authoritative balance is $1000 -> available stays $500
+    assert.equal(computeAvailableLiveBalance(1000, activeTrades, pendingOpens), 500);
+
+    // After each trade commits sequentially in cloud, available balance stays rock-steady at $500
+    const cloudBalances = [900, 800, 700, 600, 500];
+    for (let i = 0; i < activeTrades.length; i += 1) {
+      pendingOpens.delete(activeTrades[i].id);
+      assert.equal(
+        computeAvailableLiveBalance(cloudBalances[i], activeTrades, pendingOpens),
+        500
+      );
+    }
+  });
+
+  it('rejects stale or concurrent realtime profile snapshots via shouldAcceptRealtimeProfileSnapshot', () => {
+    const prevDoc = {
+      uid: 'u1',
+      balance: 900,
+      wins: 3,
+      losses: 1,
+      totalProfit: 170,
+      updatedAtMs: 50_000,
+    };
+
+    // Reject while pending cloud open, settlement, or synchronous settling is active
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: { ...prevDoc, balance: 1000, updatedAtMs: 51_000 },
+        prevDoc,
+        hasPendingCloudOpen: true,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 50_500,
+        lastConfirmedCloudUpdatedAtMs: 50_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: { ...prevDoc, balance: 1000, updatedAtMs: 51_000 },
+        prevDoc,
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: true,
+        isSettling: false,
+        lastLocalMutationAtMs: 50_500,
+        lastConfirmedCloudUpdatedAtMs: 50_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+
+    // Reject out-of-order snapshot older than lastConfirmedCloudUpdatedAtMs
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: { ...prevDoc, balance: 1000, updatedAtMs: 49_000 },
+        prevDoc,
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 50_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+
+    // Reject empty switch doc
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: { uid: 'u1', balance: 0, wins: 0, losses: 0, totalProfit: 0, updatedAtMs: 55_000 },
+        prevDoc,
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 50_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+
+    // Accept strictly newer confirmed snapshot when queue is clear
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: { ...prevDoc, balance: 1090, wins: 4, totalProfit: 260, updatedAtMs: 52_000 },
+        prevDoc,
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 50_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      true
+    );
   });
 });
 

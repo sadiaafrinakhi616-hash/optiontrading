@@ -522,10 +522,10 @@ export function sanitizePlatformSettingsForCloud(params: {
             : 'AUTO_MIXED',
           smoothnessMode: isValidOtcSmoothnessMode(src.smoothnessMode)
             ? src.smoothnessMode
-            : 'ULTRA_SLOW',
+            : 'SMOOTH',
           candleSizeMode: isValidOtcCandleSizeMode(src.candleSizeMode)
             ? src.candleSizeMode
-            : 'MEDIUM',
+            : 'REALISTIC',
           ...(typeof src.srtrMode === 'boolean' ? { srtrMode: src.srtrMode } : {}),
           ...(controlUpdatedAt !== undefined ? { controlUpdatedAt } : {}),
           ...(typeof src.carryOffset === 'number' &&

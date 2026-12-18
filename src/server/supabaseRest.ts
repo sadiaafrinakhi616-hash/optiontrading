@@ -1977,3 +1977,34 @@ export async function deletePaymentMethodFromSupabaseRest(methodId: string): Pro
   }
 }
 
+export async function fetchActivePendingTradesFromSupabaseRest(
+  nowMs: number = Date.now()
+): Promise<ActiveTrade[] | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  try {
+    const res = await supabaseRestFetch(
+      'profiles?select=id,pending_live_trades&pending_live_trades=not.is.null&limit=500'
+    );
+    if (!res || !res.ok) return null;
+    const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
+    if (!Array.isArray(rows)) return null;
+
+    const byId = new Map<string, ActiveTrade>();
+    for (const row of rows) {
+      let decoded: ActiveTrade[] = [];
+      if (Array.isArray(row.pending_live_trades)) {
+        decoded = decodePendingTradesJson(JSON.stringify(row.pending_live_trades));
+      } else if (typeof row.pending_live_trades === 'string') {
+        decoded = decodePendingTradesJson(row.pending_live_trades);
+      }
+      for (const trade of decoded) {
+        if (trade.expiresAt > nowMs) {
+          byId.set(trade.id, trade);
+        }
+      }
+    }
+    return Array.from(byId.values());
+  } catch {
+    return null;
+  }
+}

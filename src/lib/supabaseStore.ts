@@ -822,6 +822,7 @@ export async function openLiveTradeInSupabase(params: {
   seedInitialBalance?: number;
   tradeId?: string;
   pendingTrade?: ActiveTrade;
+  knownResolvedUid?: string;
 }): Promise<OpenLiveTradeSupabaseResult> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) {
@@ -830,9 +831,15 @@ export async function openLiveTradeInSupabase(params: {
 
   try {
     const cleanEmail = normalizeEmail(params.email);
-    const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    const knownUid = params.knownResolvedUid?.trim() || '';
+    const resolved = knownUid
+      ? null
+      : await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
     const targetUserId =
-      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+      knownUid ||
+      (typeof resolved?.id === 'string' && resolved.id.trim()
+        ? resolved.id.trim()
+        : params.uid.trim());
     const resolvedName =
       typeof resolved?.display_name === 'string' && resolved.display_name.trim()
         ? resolved.display_name.trim().slice(0, 80)
@@ -944,7 +951,9 @@ export async function openLiveTradeInSupabase(params: {
 }
 
 export async function settleTradeAtomicallyInSupabase(
-  params: Omit<AtomicTradeComputationInput, 'existingUser' | 'existingDailyBalance'>
+  params: Omit<AtomicTradeComputationInput, 'existingUser' | 'existingDailyBalance'> & {
+    knownResolvedUid?: string;
+  }
 ): Promise<AtomicTradeComputationOutput | null> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) return null;
@@ -954,9 +963,15 @@ export async function settleTradeAtomicallyInSupabase(
 
   try {
     const cleanEmail = normalizeEmail(params.email);
-    const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    const knownUid = params.knownResolvedUid?.trim() || '';
+    const resolved = knownUid
+      ? null
+      : await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
     const targetUserId =
-      typeof resolved?.id === 'string' && resolved.id.trim() ? resolved.id.trim() : params.uid.trim();
+      knownUid ||
+      (typeof resolved?.id === 'string' && resolved.id.trim()
+        ? resolved.id.trim()
+        : params.uid.trim());
     const resolvedName =
       typeof resolved?.display_name === 'string' && resolved.display_name.trim()
         ? resolved.display_name.trim().slice(0, 80)

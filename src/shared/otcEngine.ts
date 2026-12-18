@@ -594,9 +594,9 @@ export class SmoothOTCEngine {
           activePhase,
           noiseSample: blendedNoise * 0.2,
         });
-        const steerScale = Math.max(0.55, smoothCfg.speedScale);
-        targetStep = (steeredPrice - state.virtualPrice) * 0.36 * steerScale;
-        maxTickDelta = maxNeutralDelta * (1.05 + strength * 0.1);
+        const steerScale = Math.max(0.75, smoothCfg.speedScale * 1.35);
+        targetStep = (steeredPrice - state.virtualPrice) * 0.48 * steerScale;
+        maxTickDelta = maxNeutralDelta * (1.25 + strength * 0.14);
         if (Math.abs(targetStep) < minStep * 0.45) {
           targetStep = dirSign * minStep * 0.45;
         }
@@ -921,7 +921,7 @@ function getSmoothnessEndpointWeights(mode: OtcSmoothnessMode | undefined): {
     case 'NORMAL':
       return { ampScale: 1.0, w0: 0.84, w1: 0.08, w2: 0 };
     case 'SMOOTH':
-      return { ampScale: 0.88, w0: 0.68, w1: 0.16, w2: 0 };
+      return { ampScale: 0.86, w0: 0.66, w1: 0.16, w2: 0.01 };
     case 'ULTRA_SLOW':
     default:
       return { ampScale: 0.72, w0: 0.54, w1: 0.18, w2: 0.05 };
@@ -1282,7 +1282,7 @@ function getIntrabarSubPoints15s(
     Math.max(tickSize * 1.4, Math.abs(close - open) * 0.28, asset.basePrice * 0.000018) * sizeScale;
 
   const smoothScale =
-    control.smoothnessMode === 'NORMAL' ? 0.96 : control.smoothnessMode === 'SMOOTH' ? 0.78 : 0.60;
+    control.smoothnessMode === 'NORMAL' ? 0.96 : control.smoothnessMode === 'SMOOTH' ? 0.74 : 0.60;
 
   const pts = new Float64Array(SUBTICKS_PER_15S + 1);
   pts[0] = open;
@@ -1336,24 +1336,57 @@ export function computeDeterministicOtcPrice(params: {
   const localFrac = pos - idx0;
   let price = pts[idx0] + (pts[idx0 + 1] - pts[idx0]) * localFrac;
 
-  if (control.enabled !== false && control.controlMode !== 'NEUTRAL' && activeTrades.length > 0) {
-    const exposure = summarizeOtcExposure(symbol, activeTrades, control, evalMs);
+  const symActiveTrades =
+    control.enabled !== false && control.controlMode !== 'NEUTRAL' && activeTrades.length > 0
+      ? activeTrades.filter(
+          (t) =>
+            t.symbol === symbol &&
+            (!(typeof t.expiresAt === 'number' && Number.isFinite(t.expiresAt)) || t.expiresAt > evalMs)
+        )
+      : [];
+
+  if (symActiveTrades.length > 0) {
+    const exposure = summarizeOtcExposure(symbol, symActiveTrades, control, evalMs);
     if (exposure.effectiveBias !== 'NEUTRAL' && exposure.targetBoundaryPrice !== null) {
       const dirSign = exposure.effectiveBias === 'UP' ? 1 : -1;
       const dist = (exposure.targetBoundaryPrice - price) * dirSign;
+      const clearanceGuard = tickSize * (6 + Math.max(1, control.biasStrength || 4) * 2);
+      const { normalCandleBody } = getQuotexTickBounds(decimals, price);
+      const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
+
       if (dist > 0) {
-        const symTrades = activeTrades.filter((t) => t.symbol === symbol);
-        const latestOpenedAt = symTrades.reduce((max, t) => Math.max(max, t.openedAt), 0);
-        const entryRamp = latestOpenedAt > 0 ? Math.min(1, Math.max(0.08, (evalMs - latestOpenedAt) / 4_000)) : 1;
+        const earliestOpenedAt = symActiveTrades.reduce(
+          (min, t) => (t.openedAt > 0 && t.openedAt < min ? t.openedAt : min),
+          Number.POSITIVE_INFINITY
+        );
+        const latestOpenedAt = symActiveTrades.reduce((max, t) => Math.max(max, t.openedAt), 0);
+        const resolvedEarliest = Number.isFinite(earliestOpenedAt) ? earliestOpenedAt : evalMs - 15_000;
+        const tradeDurationMs = Math.max(
+          5_000,
+          (exposure.soonestExpiryMs ?? evalMs + 15_000) - resolvedEarliest
+        );
+        const elapsedSinceLatest = latestOpenedAt > 0 ? Math.max(0, evalMs - latestOpenedAt) : 6_000;
+        const entryRamp = Math.min(1, Math.max(0.03, elapsedSinceLatest / 5_000));
         const msLeft =
-          exposure.soonestExpiryMs !== null ? Math.max(400, exposure.soonestExpiryMs - evalMs) : 15000;
-        const progress = 1 - Math.max(0, Math.min(1, msLeft / 20_000));
-        const urgency = (0.20 + 0.58 * Math.pow(progress, 1.35)) * entryRamp;
-        const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
-        const { normalCandleBody } = getQuotexTickBounds(decimals, price);
-        const maxSteerOffset = normalCandleBody * (0.62 + strength * 0.14);
-        const steerDelta = Math.min(dist * urgency, maxSteerOffset);
+          exposure.soonestExpiryMs !== null ? Math.max(200, exposure.soonestExpiryMs - evalMs) : 10_000;
+        const lifeProgress = Math.max(
+          0,
+          Math.min(1, 1 - msLeft / Math.min(60_000, Math.max(8_000, tradeDurationMs)))
+        );
+        const finalApproach = msLeft <= 15_000 ? 1 - Math.max(0, msLeft - 1_200) / 13_800 : 0;
+        const combinedProgress = Math.max(lifeProgress, finalApproach);
+        const urgency = entryRamp * (0.30 + 0.86 * Math.pow(combinedProgress, 0.82));
+        const maxSteerOffset =
+          normalCandleBody *
+          (0.85 + strength * 0.28) *
+          (0.14 + 5.2 * entryRamp * Math.pow(combinedProgress, 0.72));
+        const steerDelta = Math.min(dist * Math.min(1.08, urgency), maxSteerOffset);
         price = price + dirSign * steerDelta;
+      } else {
+        const extraMargin = -dist;
+        if (extraMargin < clearanceGuard * 0.2) {
+          price = price + dirSign * tickSize * 1.5;
+        }
       }
     }
   }
@@ -1375,13 +1408,27 @@ function buildSingle15sCandle(
   const barEndMs = barStartMs + SEC_15S * 1000;
   const pts = getIntrabarSubPoints15s(symbol, bar15sIdx, control);
 
-  const open = roundToDecimals(Math.max(tickSize * 10, pts[0]), decimals);
+  const hasOverlappingSteeredTrade =
+    control.enabled !== false &&
+    control.controlMode !== 'NEUTRAL' &&
+    activeTrades.some(
+      (t) =>
+        t.symbol === symbol &&
+        t.openedAt < barEndMs &&
+        (!(typeof t.expiresAt === 'number' && Number.isFinite(t.expiresAt)) || t.expiresAt > barStartMs)
+    );
+
+  const open = hasOverlappingSteeredTrade
+    ? computeDeterministicOtcPrice({ symbol, nowMs: barStartMs, control, activeTrades })
+    : roundToDecimals(Math.max(tickSize * 10, pts[0]), decimals);
   const isForming = evalMs >= barStartMs && evalMs < barEndMs;
   const { normalCandleBody } = getQuotexTickBounds(decimals, open);
   const wickVol = Math.max(tickSize * 2, normalCandleBody * 0.78);
 
   if (!isForming) {
-    const close = roundToDecimals(Math.max(tickSize * 10, pts[SUBTICKS_PER_15S]), decimals);
+    const close = hasOverlappingSteeredTrade
+      ? computeDeterministicOtcPrice({ symbol, nowMs: barEndMs - 10, control, activeTrades })
+      : roundToDecimals(Math.max(tickSize * 10, pts[SUBTICKS_PER_15S]), decimals);
     let rawHigh = Math.max(open, close);
     let rawLow = Math.min(open, close);
     for (let s = 1; s < SUBTICKS_PER_15S; s += 1) {

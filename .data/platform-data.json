@@ -1,5 +1,5 @@
 {
-  "adminPasscodeHash": null,
+  "adminPasscodeHash": "84b9e4f46e8117346b19979a01a66a66:cf19820decc419ffd99dd75c856cc3bb5b5f07f16e327e005c4920f0a37993e54bbe82d5efdebc0e5d53efd5fbfd49f40864270213b32b047a0c272880cd5dad",
   "assetPayouts": {
     "EURUSD_OTC": 92,
     "GBPUSD_OTC": 90,
@@ -50,8 +50,8 @@
       "smoothnessMode": "SMOOTH",
       "candleSizeMode": "REALISTIC",
       "srtrMode": true,
-      "controlUpdatedAt": 1797446915679,
-      "carryOffset": 0.0049999999999954525
+      "controlUpdatedAt": 1797539533536,
+      "carryOffset": -0.018000000000000682
     },
     "EURJPY_OTC": {
       "symbol": "EURJPY_OTC",
@@ -626,6 +626,7 @@
       "iconKey": "card"
     }
   ],
+  "deletedPaymentMethodIds": [],
   "scannerFiles": {},
   "depositRequests": [
     {
@@ -685,7 +686,34 @@
       "reviewedAt": 1796485677641
     }
   ],
-  "withdrawalRequests": [],
+  "withdrawalRequests": [
+    {
+      "id": "wd-cc4e1eb0-7be4-450b-a565-1a998cf23aad",
+      "userId": "usr-8f9da9c9-a00f-4d57-b1f5-c1caea496fe4",
+      "userName": "shifatfx86",
+      "userEmail": "shifatfx86@gmail.com",
+      "methodId": "trc20",
+      "network": "TRC20",
+      "destinationAddress": "TEjYSzqbswZ27JajuznBXwvHoUhBK7P1en",
+      "amount": 11000,
+      "status": "APPROVED",
+      "createdAt": 1797532498219,
+      "reviewedAt": 1797532584858
+    },
+    {
+      "id": "wd-f3ab4475-78a4-464b-a8f0-aa37045e895b",
+      "userId": "usr-8f9da9c9-a00f-4d57-b1f5-c1caea496fe4",
+      "userName": "shifatfx86",
+      "userEmail": "shifatfx86@gmail.com",
+      "methodId": "trc20",
+      "network": "TRC20",
+      "destinationAddress": "TEjYSzqbswZ27JajuznBXwvHoUhBK7P1en",
+      "amount": 5000,
+      "status": "APPROVED",
+      "createdAt": 1797507531026,
+      "reviewedAt": 1797507560621
+    }
+  ],
   "notifications": [],
   "deletedNotificationIds": [],
   "bonusCodes": [],
@@ -694,7 +722,74 @@
     "loginOtpEnabled": false,
     "withdrawOtpEnabled": false
   },
+  "leaderboardSettings": {
+    "enabled": true,
+    "mergeWithAutomatic": true,
+    "customEntries": [
+      {
+        "id": "lb-1797503608936-pxr2",
+        "traderName": "michal",
+        "country": "US",
+        "netProfit": 14220
+      },
+      {
+        "id": "lb-1797504059250-e6wg",
+        "traderName": "Micky Jagtiani",
+        "country": "AE",
+        "netProfit": 11200
+      },
+      {
+        "id": "lb-1797504204735-xgeg",
+        "traderName": "dinesh",
+        "country": "IN",
+        "netProfit": 8002
+      },
+      {
+        "id": "lb-1797504358904-c6in",
+        "traderName": "Cecilia",
+        "country": "BR",
+        "netProfit": 7530
+      },
+      {
+        "id": "lb-1797504082031-23z7",
+        "traderName": "Robert",
+        "country": "US",
+        "netProfit": 5920
+      },
+      {
+        "id": "lb-1797504243711-749u",
+        "traderName": "John",
+        "country": "US",
+        "netProfit": 4230
+      },
+      {
+        "id": "lb-1797504329192-1xz4",
+        "traderName": "rayhan vi",
+        "country": "SA",
+        "netProfit": 3500
+      },
+      {
+        "id": "lb-1797504018576-5vf3",
+        "traderName": "md al amin",
+        "country": "BD",
+        "netProfit": 2000
+      },
+      {
+        "id": "lb-1797504287997-eoan",
+        "traderName": "nur fx",
+        "country": "BD",
+        "netProfit": 1748
+      },
+      {
+        "id": "lb-1797578186054-0yph",
+        "traderName": "Md ujjal",
+        "country": "BD",
+        "netProfit": 1254
+      }
+    ],
+    "updatedAt": 1797578239992
+  },
   "hasLocalPaymentEdits": true,
   "hasLocalSettingsEdits": false,
-  "settingsUpdatedAt": 1797498557736
+  "settingsUpdatedAt": 1797578239992
 }

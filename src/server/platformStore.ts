@@ -221,10 +221,10 @@ function normalizeOtcControls(raw: unknown): OtcControlMap {
           : 'AUTO_MIXED',
         smoothnessMode: isValidOtcSmoothnessMode(item.smoothnessMode)
           ? item.smoothnessMode
-          : 'ULTRA_SLOW',
+          : 'SMOOTH',
         candleSizeMode: isValidOtcCandleSizeMode(item.candleSizeMode)
           ? item.candleSizeMode
-          : 'MEDIUM',
+          : 'REALISTIC',
         srtrMode: typeof item.srtrMode === 'boolean' ? item.srtrMode : false,
         ...(typeof item.controlUpdatedAt === 'number' &&
         Number.isFinite(item.controlUpdatedAt) &&
