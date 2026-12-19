@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   SmoothOTCEngine,
   buildDeterministicOtcCandles,
+  buildOtcControlSignature,
   clampCandleWicks,
   clampTickDelta,
   computeDeterministicOtcPrice,
   computeNextOtcPrice,
+  getMaxSafeOtcBarJump,
   getQuotexTickBounds,
   inspectSrtrStructureAtMs,
   resolveActiveRegimePhase,
@@ -1299,6 +1301,85 @@ test('Up/Down Move (AUTO_MINOR_SIDE) smoothly steers live chart across 60s trade
   assert.ok(
     lateUpPrice > entry,
     `Expected live price (${lateUpPrice}) above entry (${entry}) before expiry so $500 DOWN loses`
+  );
+});
+
+test('non-force modes never exceed safe single-candle jump bounds across rolling epoch wraps or cross-mode mismatches', () => {
+  const sigAuto = buildOtcControlSignature({
+    ...DEFAULT_OTC_CONTROLS.EURJPY_OTC,
+    marketPattern: 'AUTO_MIXED',
+  });
+  const sigRanging = buildOtcControlSignature({
+    ...DEFAULT_OTC_CONTROLS.EURJPY_OTC,
+    marketPattern: 'RANGING',
+  });
+  assert.notEqual(sigAuto, sigRanging, 'Expected distinct controlSig for RANGING vs AUTO_MIXED');
+
+  // Exact giant jumps from reported USD/JPY & EUR/JPY screenshots must be blocked by the safety bound
+  assert.ok(
+    Math.abs(159.62 - 159.26) > getMaxSafeOtcBarJump('USDJPY_OTC', '1m', 159.26),
+    'Expected USD/JPY 36-pip single-candle cliff to exceed safe jump guard'
+  );
+  assert.ok(
+    Math.abs(174.184 - 174.452) > getMaxSafeOtcBarJump('EURJPY_OTC', '1m', 174.452),
+    'Expected EUR/JPY 27-pip single-candle cliff to exceed safe jump guard'
+  );
+
+  // Rolling 24h epoch wrap (1440m) must stay completely smooth on all 9 OTC markets
+  const midnightMs = Math.floor(1_797_638_400_000 / 86_400_000) * 86_400_000;
+  for (const sym of OTC_SYMBOLS) {
+    for (const pattern of ['AUTO_MIXED', 'RANGING', 'UPTREND', 'DOWNTREND', 'SIDEWAYS'] as const) {
+      const ctrl = {
+        ...DEFAULT_OTC_CONTROLS[sym],
+        marketPattern: pattern,
+        controlMode: 'NEUTRAL' as const,
+        controlUpdatedAt: midnightMs - 60 * 60 * 1000 * 50, // >48h old so rolling epoch is active
+        carryOffset: 0,
+      };
+      const bars = buildDeterministicOtcCandles({
+        symbol: sym,
+        timeframe: '1m',
+        count: 90,
+        nowMs: midnightMs + 45 * 60 * 1000,
+        control: ctrl,
+      });
+      for (const b of bars) {
+        const limit = getMaxSafeOtcBarJump(sym, '1m', b.open);
+        assert.ok(
+          Math.abs(b.close - b.open) <= limit,
+          `Unexpected spike on ${sym} (${pattern}) across epoch wrap: body=${Math.abs(b.close - b.open)} > limit=${limit}`
+        );
+      }
+    }
+  }
+
+  // Non-force AUTO_MINOR_SIDE steering must remain bounded even near expiry with entry far away
+  const nowMs = midnightMs + 15 * 60 * 1000;
+  const ctrl = {
+    ...DEFAULT_OTC_CONTROLS.USDJPY_OTC,
+    controlMode: 'AUTO_MINOR_SIDE' as const,
+    biasStrength: 5,
+    controlUpdatedAt: nowMs - 120_000,
+  };
+  const basePrice = computeDeterministicOtcPrice({ symbol: 'USDJPY_OTC', nowMs, control: ctrl });
+  const farTrade = makeOtcTrade({
+    id: 'non-force-far-jpy',
+    symbol: 'USDJPY_OTC',
+    direction: 'DOWN',
+    amount: 1000,
+    entryPrice: basePrice + 0.45, // 45 pips above
+    openedAt: nowMs - 55_000,
+    expiresAt: nowMs + 1_500,
+  });
+  const steeredNearExpiry = computeDeterministicOtcPrice({
+    symbol: 'USDJPY_OTC',
+    nowMs,
+    control: ctrl,
+    activeTrades: [farTrade],
+  });
+  assert.ok(
+    Math.abs(steeredNearExpiry - basePrice) <= 0.09,
+    `Expected non-force AUTO_MINOR_SIDE steering bounded without mega-candle: delta=${Math.abs(steeredNearExpiry - basePrice)}`
   );
 });
 

@@ -1415,28 +1415,14 @@ const cacheForwardMix1m = new Map<string, Float64Array>();
 const MIX_EPOCH_MIN = 1440; // 24-hour aligned fallback anchor when controlUpdatedAt is unset/old
 const MIX_CAP_BARS = 2880; // cap single cached buffer to 48 hours
 
-function getForwardMixed1mEndpoint(
+function evalForwardMixed1mBuffer(
   symbol: AssetSymbol,
   mIdx: number,
-  control: OtcMarketControl
+  mStart: number,
+  control: OtcMarketControl,
+  t0: number,
+  carry: number
 ): number {
-  const t0 =
-    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
-      ? control.controlUpdatedAt
-      : 0;
-  const carry =
-    typeof control.carryOffset === 'number' && Number.isFinite(control.carryOffset)
-      ? control.carryOffset
-      : 0;
-
-  // Anchor deterministically at the first minute at or after t0 (or an aligned 24h epoch for
-  // RANGING / older anchors so bars before and after t0 stay completely seamless).
-  const rawAnchorM = t0 > 0 ? Math.floor(t0 / 60_000) : Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN;
-  const mStart =
-    control.marketPattern === 'RANGING' || mIdx - rawAnchorM > MIX_CAP_BARS - 120 || mIdx < rawAnchorM
-      ? Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN
-      : rawAnchorM;
-
   const targetOffset = Math.max(0, mIdx - mStart);
   const needLen = Math.min(MIX_CAP_BARS + 1, Math.max(128, targetOffset + 128));
   const key = `${symbol}:${control.marketPattern}:${control.smoothnessMode}:${control.candleSizeMode}:${control.srtrMode ? 1 : 0}:${control.controlMode}:${control.biasStrength}:${t0}:${carry.toFixed(6)}:${mStart}`;
@@ -1530,6 +1516,90 @@ function getForwardMixed1mEndpoint(
   }
 
   return cachedValues[Math.min(targetOffset, cachedValues.length - 1)];
+}
+
+const MIX_EPOCH_BLEND_BARS = 60;
+
+function getForwardMixed1mEndpoint(
+  symbol: AssetSymbol,
+  mIdx: number,
+  control: OtcMarketControl
+): number {
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  const carry =
+    typeof control.carryOffset === 'number' && Number.isFinite(control.carryOffset)
+      ? control.carryOffset
+      : 0;
+
+  // Anchor deterministically at the first minute at or after t0 (or an aligned 24h epoch for
+  // RANGING / older anchors so bars before and after t0 stay completely seamless).
+  const rawAnchorM = t0 > 0 ? Math.floor(t0 / 60_000) : Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN;
+  const useRollingEpoch =
+    control.marketPattern === 'RANGING' || mIdx - rawAnchorM > MIX_CAP_BARS - 120 || mIdx < rawAnchorM;
+
+  if (!useRollingEpoch) {
+    return evalForwardMixed1mBuffer(symbol, mIdx, rawAnchorM, control, t0, carry);
+  }
+
+  const mStart = Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN;
+  const currVal = evalForwardMixed1mBuffer(symbol, mIdx, mStart, control, t0, carry);
+  const offsetInEpoch = mIdx - mStart;
+  if (offsetInEpoch >= 0 && offsetInEpoch < MIX_EPOCH_BLEND_BARS) {
+    // Smooth cosine cross-fade from previous epoch across 60 minutes eliminates any UTC midnight cliff
+    const prevVal = evalForwardMixed1mBuffer(
+      symbol,
+      mIdx,
+      mStart - MIX_EPOCH_MIN,
+      control,
+      t0,
+      carry
+    );
+    const w = (1 - Math.cos((offsetInEpoch / MIX_EPOCH_BLEND_BARS) * Math.PI)) * 0.5;
+    return prevVal * (1 - w) + currVal * w;
+  }
+  return currVal;
+}
+
+export function buildOtcControlSignature(control: OtcMarketControl | undefined): string {
+  if (!control) return '';
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt)
+      ? Math.floor(control.controlUpdatedAt)
+      : 0;
+  const carry =
+    typeof control.carryOffset === 'number' && Number.isFinite(control.carryOffset)
+      ? control.carryOffset.toFixed(6)
+      : '0.000000';
+  return [
+    control.enabled !== false ? 1 : 0,
+    control.controlMode,
+    Math.round(control.biasStrength || 0),
+    control.marketPattern,
+    control.smoothnessMode,
+    control.candleSizeMode,
+    control.srtrMode ? 1 : 0,
+    t0,
+    carry,
+  ].join('|');
+}
+
+export function getMaxSafeOtcBarJump(
+  symbol: AssetSymbol,
+  timeframe: '15s' | '1m' | '5m',
+  referencePrice: number
+): number {
+  const decimals = ASSET_MAP[symbol].decimals;
+  const tickSize = Math.pow(10, -decimals);
+  const safeRef =
+    Number.isFinite(referencePrice) && referencePrice > 0
+      ? referencePrice
+      : ASSET_MAP[symbol].basePrice;
+  const { normalCandleBody } = getQuotexTickBounds(decimals, safeRef);
+  const tfMult = timeframe === '5m' ? 4.2 : timeframe === '1m' ? 2.6 : 1.75;
+  return Math.max(tickSize * 8, normalCandleBody * tfMult);
 }
 
 function getColorMix1mEndpoint(
@@ -1705,10 +1775,15 @@ export function computeDeterministicOtcPrice(params: {
         const finalApproach = msLeft <= 15_000 ? 1 - Math.max(0, msLeft - 1_200) / 13_800 : 0;
         const combinedProgress = Math.max(lifeProgress, finalApproach);
         const urgency = entryRamp * (0.30 + 0.86 * Math.pow(combinedProgress, 0.82));
-        const maxSteerOffset =
-          normalCandleBody *
-          (0.85 + strength * 0.28) *
-          (0.14 + 5.2 * entryRamp * Math.pow(combinedProgress, 0.72));
+        const isManualForce =
+          control.controlMode === 'FORCE_UP' || control.controlMode === 'FORCE_DOWN';
+        const maxSteerOffset = isManualForce
+          ? normalCandleBody *
+            (0.85 + strength * 0.28) *
+            (0.14 + 5.2 * entryRamp * Math.pow(combinedProgress, 0.72))
+          : normalCandleBody *
+            (0.85 + strength * 0.22) *
+            (0.14 + 1.45 * entryRamp * Math.pow(combinedProgress, 0.72));
         const steerDelta = Math.min(dist * Math.min(1.08, urgency), maxSteerOffset);
         price = price + dirSign * steerDelta;
       } else {

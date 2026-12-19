@@ -38,7 +38,11 @@ import {
   type CloudDailyLeaderboardRow,
   type LiveTraderParticipant,
 } from '../shared/leaderboard.ts';
-import { resolveLedgerSettlementPrice, roundToDecimals } from '../shared/otcEngine.ts';
+import {
+  buildOtcControlSignature,
+  resolveLedgerSettlementPrice,
+  roundToDecimals,
+} from '../shared/otcEngine.ts';
 import { type Candle } from '../utils/candles.ts';
 import {
   canonicalizeEmail,
@@ -3349,6 +3353,7 @@ export async function createBrokerApp(
         tickers: typeof payload.tickers;
         bar?: Candle;
         symbol?: AssetSymbol;
+        controlSig?: string;
         serverTime: number;
       } = {
         tickers: payload.tickers,
@@ -3357,6 +3362,9 @@ export async function createBrokerApp(
       if (activeSymbol && payload.bars[activeSymbol]) {
         data.symbol = activeSymbol;
         data.bar = payload.bars[activeSymbol]![activeInterval];
+        if (isOtcSymbol(activeSymbol)) {
+          data.controlSig = buildOtcControlSignature(getOtcControl(activeSymbol));
+        }
       }
       res.write(`data: ${JSON.stringify(data)}\n\n`);
     });
@@ -3403,6 +3411,7 @@ export async function createBrokerApp(
       symbol: symbolParam,
       interval,
       source: 'otc',
+      controlSig: buildOtcControlSignature(getOtcControl(symbolParam)),
       forexMarketStatus,
       candles,
       streamSupported: !isServerless,

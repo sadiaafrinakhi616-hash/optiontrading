@@ -49,7 +49,9 @@ import {
 } from '../shared/trading';
 import {
   SmoothOTCEngine,
+  buildOtcControlSignature,
   computeDeterministicOtcLiveBar,
+  getMaxSafeOtcBarJump,
   resolveDeterministicOtcEffectiveMs,
 } from '../shared/otcEngine';
 import {
@@ -220,6 +222,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   accountModeRef.current = accountMode;
   const otcFeedModeRef = useRef(otcFeedMode);
   otcFeedModeRef.current = otcFeedMode;
+  const loadedControlSigRef = useRef<string | null>(null);
+  const lastLocalControlSigRef = useRef<string | null>(null);
+  const resyncInFlightRef = useRef(false);
+  const lastResyncAtRef = useRef(0);
+  const reloadCandlesRef = useRef<(() => void) | null>(null);
 
   // Imperative HUD refs (updated in lockstep with Lightweight Charts canvas frame)
   const overlaySvgRef = useRef<SVGSVGElement | null>(null);
@@ -938,13 +945,83 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     rawCandleMapRef.current.clear();
     setLatestBar(null);
 
-    const pushLiveBarToSeries = (bar: Candle) => {
+    const scheduleAtomicResync = () => {
+      const now = Date.now();
+      if (cancelled || resyncInFlightRef.current || now - lastResyncAtRef.current < 2500) {
+        return;
+      }
+      lastResyncAtRef.current = now;
+      resyncInFlightRef.current = true;
+      void fetch(resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`))
+        .then((res) =>
+          parseApiResponse<{
+            candles?: Candle[];
+            controlSig?: string;
+            serverTime?: number;
+          }>(res, 'Failed to resync candles')
+        )
+        .then((parsed) => {
+          if (cancelled || !seriesRef.current) return;
+          if (typeof parsed.data?.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
+            clockOffsetRef.current = parsed.data.serverTime - Date.now();
+          }
+          if (
+            parsed.ok &&
+            parsed.data &&
+            Array.isArray(parsed.data.candles) &&
+            parsed.data.candles.length > 0
+          ) {
+            if (typeof parsed.data.controlSig === 'string') {
+              loadedControlSigRef.current = parsed.data.controlSig;
+            }
+            applyLoadedCandles(parsed.data.candles);
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          resyncInFlightRef.current = false;
+        });
+    };
+    reloadCandlesRef.current = scheduleAtomicResync;
+
+    const pushLiveBarToSeries = (bar: Candle, incomingControlSig?: string) => {
       if (cancelled || !seriesRef.current) return;
       const prevCandles = candlesRef.current;
-      const prevLastTime =
-        prevCandles.length > 0 ? prevCandles[prevCandles.length - 1].time : 0;
+      const prevLast = prevCandles.length > 0 ? prevCandles[prevCandles.length - 1] : null;
+      const prevLastTime = prevLast ? prevLast.time : 0;
       if (bar.time < prevLastTime) {
         return;
+      }
+      if (isOtcSymbol(selectedSymbol)) {
+        // Never stitch candles across two different OTC control states (e.g. RANGING vs AUTO_MIXED).
+        if (
+          incomingControlSig &&
+          loadedControlSigRef.current &&
+          incomingControlSig !== loadedControlSigRef.current
+        ) {
+          scheduleAtomicResync();
+          return;
+        }
+        const activeCtrl =
+          otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol];
+        const isManualForce =
+          activeCtrl?.controlMode === 'FORCE_UP' || activeCtrl?.controlMode === 'FORCE_DOWN';
+        if (prevLast && !isManualForce) {
+          const maxSafeJump = getMaxSafeOtcBarJump(selectedSymbol, timeframe, prevLast.close);
+          if (Math.abs(bar.close - prevLast.close) > maxSafeJump) {
+            // Hard safety net: never render a giant vertical spike candle unless FORCE_UP/FORCE_DOWN is active.
+            scheduleAtomicResync();
+            return;
+          }
+          const wickBase = Math.max(prevLast.close, bar.close);
+          const wickLowBase = Math.min(prevLast.close, bar.close);
+          const clampedBar: Candle = {
+            ...bar,
+            high: Math.min(bar.high, wickBase + maxSafeJump * 0.45),
+            low: Math.max(0, Math.max(bar.low, wickLowBase - maxSafeJump * 0.45)),
+          };
+          bar = clampedBar;
+        }
       }
       const nextCandles = mergeCandleBar(prevCandles, bar, {
         enforceContinuousOpen: isOtcSymbol(selectedSymbol),
@@ -1050,6 +1127,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const parsed = await parseApiResponse<{
           candles?: Candle[];
           source?: 'otc' | 'live_fx';
+          controlSig?: string;
           streamSupported?: boolean;
           serverTime?: number;
         }>(res, 'Failed to load candles');
@@ -1063,6 +1141,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         }
 
         if (parsed.ok && parsed.data && Array.isArray(parsed.data.candles) && parsed.data.candles.length > 0) {
+          loadedControlSigRef.current =
+            typeof parsed.data.controlSig === 'string'
+              ? parsed.data.controlSig
+              : isOtcSymbol(selectedSymbol)
+                ? buildOtcControlSignature(
+                    otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
+                  )
+                : null;
           applyLoadedCandles(parsed.data.candles);
           return;
         }
@@ -1070,6 +1156,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const fallbackCtrl = isOtcSymbol(selectedSymbol)
           ? otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
           : undefined;
+        loadedControlSigRef.current = fallbackCtrl ? buildOtcControlSignature(fallbackCtrl) : null;
         applyLoadedCandles(
           buildClientFallbackCandles(
             selectedSymbol,
@@ -1185,7 +1272,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 ? activeTradesRef.current.filter((t) => t.symbol === selectedSymbol)
                 : [],
           });
-          pushLiveBarToSeries(nextBar);
+          const nextSig = buildOtcControlSignature(control);
+          if (loadedControlSigRef.current && nextSig !== loadedControlSigRef.current) {
+            loadedControlSigRef.current = nextSig;
+            applyLoadedCandles(
+              buildClientFallbackCandles(
+                selectedSymbol,
+                timeframe,
+                160,
+                nowMs,
+                control,
+                accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
+              )
+            );
+            return;
+          }
+          pushLiveBarToSeries(nextBar, nextSig);
           return;
         }
 
@@ -1217,6 +1319,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             const payload = JSON.parse(event.data as string) as {
               symbol?: AssetSymbol;
               bar?: Candle;
+              controlSig?: string;
               serverTime?: number;
             };
             if (typeof payload.serverTime === 'number' && Number.isFinite(payload.serverTime)) {
@@ -1224,7 +1327,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             }
             if (payload.symbol === selectedSymbol && payload.bar) {
               receivedStreamMessage = true;
-              pushLiveBarToSeries(payload.bar);
+              pushLiveBarToSeries(payload.bar, payload.controlSig);
             }
           } catch {
             // Ignore malformed SSE frame
@@ -1249,6 +1352,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     return () => {
       cancelled = true;
+      if (reloadCandlesRef.current === scheduleAtomicResync) {
+        reloadCandlesRef.current = null;
+      }
       if (eventSource) {
         eventSource.close();
       }
@@ -1260,6 +1366,23 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     };
   }, [selectedSymbol, timeframe, syncSeriesFullData]);
+
+  // Reload OTC candles atomically when admin/cloud OTC control settings change so the chart
+  // never stitches a new market mode's price directly onto the previous mode's candles.
+  const activeOtcControlSig = isOtcSymbol(selectedSymbol)
+    ? buildOtcControlSignature(otcControls?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol])
+    : null;
+  useEffect(() => {
+    if (!isOtcSymbol(selectedSymbol) || !activeOtcControlSig) {
+      lastLocalControlSigRef.current = null;
+      return;
+    }
+    const prev = lastLocalControlSigRef.current;
+    lastLocalControlSigRef.current = activeOtcControlSig;
+    if (prev && prev !== activeOtcControlSig) {
+      reloadCandlesRef.current?.();
+    }
+  }, [selectedSymbol, activeOtcControlSig]);
 
   // Subtle Support & Resistance price lines detected from recent swing highs/lows
   useEffect(() => {
