@@ -2318,6 +2318,9 @@ export function computeDeterministicOtcPrice(params: {
   return roundToDecimals(Math.max(tickSize * 10, price), decimals);
 }
 
+const CLOSED_15S_CANDLE_CACHE_LIMIT = 24_000;
+const cacheClosed15sCandle = new Map<string, DeterministicCandle>();
+
 function buildSingle15sCandle(
   symbol: AssetSymbol,
   bar15sIdx: number,
@@ -2325,12 +2328,9 @@ function buildSingle15sCandle(
   control: OtcMarketControl,
   activeTrades: readonly ActiveTrade[]
 ): DeterministicCandle {
-  const asset = ASSET_MAP[symbol];
-  const decimals = asset.decimals;
-  const tickSize = Math.pow(10, -decimals);
   const barStartMs = bar15sIdx * SEC_15S * 1000;
   const barEndMs = barStartMs + SEC_15S * 1000;
-  const pts = getIntrabarSubPoints15s(symbol, bar15sIdx, control);
+  const isForming = evalMs >= barStartMs && evalMs < barEndMs;
 
   const hasOverlappingSteeredTrade =
     control.enabled !== false &&
@@ -2342,10 +2342,26 @@ function buildSingle15sCandle(
         (!(typeof t.expiresAt === 'number' && Number.isFinite(t.expiresAt)) || t.expiresAt > barStartMs)
     );
 
+  const closedCacheKey =
+    !isForming && !hasOverlappingSteeredTrade
+      ? `${symbol}|${buildOtcControlSignature(control)}|${bar15sIdx}`
+      : null;
+
+  if (closedCacheKey !== null) {
+    const cached = cacheClosed15sCandle.get(closedCacheKey);
+    if (cached) {
+      return { ...cached };
+    }
+  }
+
+  const asset = ASSET_MAP[symbol];
+  const decimals = asset.decimals;
+  const tickSize = Math.pow(10, -decimals);
+  const pts = getIntrabarSubPoints15s(symbol, bar15sIdx, control);
+
   const open = hasOverlappingSteeredTrade
     ? computeDeterministicOtcPrice({ symbol, nowMs: barStartMs, control, activeTrades })
     : roundToDecimals(Math.max(tickSize * 10, pts[0]), decimals);
-  const isForming = evalMs >= barStartMs && evalMs < barEndMs;
   const { normalCandleBody } = getQuotexTickBounds(decimals, open);
   const wickVol = Math.max(tickSize * 2, normalCandleBody * 0.78);
 
@@ -2367,7 +2383,7 @@ function buildSingle15sCandle(
       vol: wickVol,
       tickSize,
     });
-    return {
+    const completed: DeterministicCandle = {
       time: bar15sIdx * SEC_15S,
       open,
       high: Math.max(open, close, roundToDecimals(clamped.high, decimals)),
@@ -2375,6 +2391,15 @@ function buildSingle15sCandle(
       close,
       volume: Math.round(45 + hashUnit(getDeterministicSymbolSeed(symbol), 909, bar15sIdx) * 130),
     };
+    if (closedCacheKey !== null) {
+      if (cacheClosed15sCandle.size >= CLOSED_15S_CANDLE_CACHE_LIMIT) {
+        const oldestKey = cacheClosed15sCandle.keys().next().value;
+        if (oldestKey !== undefined) cacheClosed15sCandle.delete(oldestKey);
+      }
+      cacheClosed15sCandle.set(closedCacheKey, completed);
+      return { ...completed };
+    }
+    return completed;
   }
 
   // Currently forming bar: evaluate up to evalMs identically to live 250ms ticks with bounded wicks

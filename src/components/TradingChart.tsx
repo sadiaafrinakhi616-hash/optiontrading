@@ -255,6 +255,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     hasSaved: false,
   });
   const zoomPersistTimerRef = useRef<number | null>(null);
+  const suppressRangeEventsRef = useRef(false);
 
   const [seriesVersion, setSeriesVersion] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
@@ -281,8 +282,26 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [activeDrawingTool, setActiveDrawingTool] = useState<DrawingToolType | null>(null);
   const [draftAnchors, setDraftAnchors] = useState<DrawingAnchor[]>([]);
   const [hoverScreenPoint, setHoverScreenPoint] = useState<ScreenPoint | null>(null);
-  const [drawings, setDrawings] = useState<ChartDrawing[]>(() =>
-    loadDrawingsForSymbol(selectedSymbol)
+  const [drawingsState, setDrawingsState] = useState<{
+    symbol: AssetSymbol;
+    items: ChartDrawing[];
+  }>(() => ({
+    symbol: selectedSymbol,
+    items: loadDrawingsForSymbol(selectedSymbol),
+  }));
+  const drawings = useMemo(
+    () => (drawingsState.symbol === selectedSymbol ? drawingsState.items : []),
+    [drawingsState, selectedSymbol]
+  );
+  const setDrawings = useCallback(
+    (updater: ChartDrawing[] | ((prev: ChartDrawing[]) => ChartDrawing[])) => {
+      setDrawingsState((prevState) => {
+        const baseItems = prevState.symbol === selectedSymbol ? prevState.items : [];
+        const nextItems = typeof updater === 'function' ? updater(baseItems) : updater;
+        return { symbol: selectedSymbol, items: nextItems };
+      });
+    },
+    [selectedSymbol]
   );
   const drawingsCountRef = useRef(drawings.length);
   drawingsCountRef.current = drawings.length;
@@ -292,7 +311,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [, setDrawingsRangeTick] = useState(0);
 
   useEffect(() => {
-    setDrawings(loadDrawingsForSymbol(selectedSymbol));
+    setDrawingsState({
+      symbol: selectedSymbol,
+      items: loadDrawingsForSymbol(selectedSymbol),
+    });
     setDraftAnchors([]);
     setSelectedDrawingId(null);
   }, [selectedSymbol]);
@@ -325,7 +347,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedDrawingId, selectedSymbol]);
+  }, [selectedDrawingId, selectedSymbol, setDrawings]);
 
   const currentAsset = ASSET_MAP[selectedSymbol];
   const currentPayout = payouts?.[selectedSymbol] ?? DEFAULT_ASSET_PAYOUTS[selectedSymbol] ?? 88;
@@ -536,6 +558,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
 
     const handleRangeChange = (logicalRange: { from: number; to: number } | null) => {
+      if (suppressRangeEventsRef.current) {
+        return;
+      }
+      if (candlesRef.current.length === 0 || effectiveLoadingRef.current) {
+        return;
+      }
       const atLiveEdge = shouldAutoScrollToLiveCandle(
         logicalRange?.to,
         candlesRef.current.length
@@ -813,13 +841,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     } catch {
       // Ignore storage errors
     }
-    chart.applyOptions({
-      timeScale: {
-        barSpacing: defaults.barSpacing,
-        rightOffset: defaults.rightOffset,
-      },
-    });
-    chart.timeScale().scrollToRealTime();
+    suppressRangeEventsRef.current = true;
+    try {
+      chart.priceScale('right').setAutoScale(true);
+      chart.applyOptions({
+        timeScale: {
+          barSpacing: defaults.barSpacing,
+          rightOffset: defaults.rightOffset,
+        },
+      });
+      chart.timeScale().scrollToRealTime();
+    } finally {
+      suppressRangeEventsRef.current = false;
+    }
     entriesPrimitiveRef.current?.requestUpdate();
   }, []);
 
@@ -847,11 +881,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     } catch {
       // Ignore storage errors
     }
-    chart.applyOptions({
-      timeScale: {
-        barSpacing: nextSpacing,
-      },
-    });
+    suppressRangeEventsRef.current = true;
+    try {
+      chart.applyOptions({
+        timeScale: {
+          barSpacing: nextSpacing,
+        },
+      });
+    } finally {
+      suppressRangeEventsRef.current = false;
+    }
     entriesPrimitiveRef.current?.requestUpdate();
     if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
       setDrawingsRangeTick((prev) => prev + 1);
@@ -930,7 +969,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     let eventSource: EventSource | null = null;
     let fallbackTimerId: number | null = null;
     let externalPollTimerId: number | null = null;
-    let activeAbort: AbortController | null = null;
+    let loadAbort: AbortController | null = null;
+    let resyncAbort: AbortController | null = null;
     let revealFrameId: number | null = null;
     let usedClientFallback = false;
     let streamSupportedFromServer = true;
@@ -967,36 +1007,48 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     srLinesRef.current = [];
     entriesPrimitiveRef.current?.updateProps({ trades: [], candles: [], isLoading: true }, true);
-    syncSeriesFullData(series, seriesKindRef.current, []);
+
+    const asset = ASSET_MAP[selectedSymbol];
+    const decimals = asset.decimals;
+    suppressRangeEventsRef.current = true;
+    try {
+      syncSeriesFullData(series, seriesKindRef.current, []);
+      series.applyOptions({
+        priceFormat: {
+          type: 'price',
+          precision: decimals,
+          minMove: Number(Math.pow(10, -decimals).toFixed(decimals)),
+        },
+      });
+      chart.priceScale('right').applyOptions({ autoScale: true });
+      chart.priceScale('right').setAutoScale(true);
+      chart.applyOptions({
+        timeScale: {
+          secondsVisible: timeframe === '15s',
+        },
+      });
+    } finally {
+      suppressRangeEventsRef.current = false;
+    }
     setCandleCount(0);
     setLatestBar(null);
     setHoveredBar(null);
 
-    const asset = ASSET_MAP[selectedSymbol];
-    const decimals = asset.decimals;
-    series.applyOptions({
-      priceFormat: {
-        type: 'price',
-        precision: decimals,
-        minMove: Number(Math.pow(10, -decimals).toFixed(decimals)),
-      },
-    });
-    chart.priceScale('right').applyOptions({ autoScale: true });
-    chart.applyOptions({
-      timeScale: {
-        secondsVisible: timeframe === '15s',
-      },
-    });
-
     const scheduleAtomicResync = () => {
       const now = Date.now();
-      if (cancelled || resyncInFlightRef.current || now - lastResyncAtRef.current < 2500) {
+      if (
+        cancelled ||
+        resyncInFlightRef.current ||
+        loadedSymbolTfKeyRef.current !== expectedKey ||
+        now - lastResyncAtRef.current < 2500
+      ) {
         return;
       }
       lastResyncAtRef.current = now;
       resyncInFlightRef.current = true;
       const controller = new AbortController();
-      activeAbort = controller;
+      resyncAbort?.abort();
+      resyncAbort = controller;
       void fetch(resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`), {
         signal: controller.signal,
       })
@@ -1008,7 +1060,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           }>(res, 'Failed to resync candles')
         )
         .then((parsed) => {
-          if (cancelled || !seriesRef.current) return;
+          if (cancelled || !seriesRef.current || activeSymbolTfKeyRef.current !== expectedKey) return;
           if (typeof parsed.data?.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
             clockOffsetRef.current = parsed.data.serverTime - Date.now();
           }
@@ -1021,13 +1073,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             if (typeof parsed.data.controlSig === 'string') {
               loadedControlSigRef.current = parsed.data.controlSig;
             }
-            applyLoadedCandles(parsed.data.candles);
+            applyLoadedCandles(parsed.data.candles, { preserveView: true });
           }
         })
         .catch(() => undefined)
         .finally(() => {
-          if (activeAbort === controller) {
-            activeAbort = null;
+          if (resyncAbort === controller) {
+            resyncAbort = null;
           }
           resyncInFlightRef.current = false;
         });
@@ -1043,10 +1095,27 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ) {
         return;
       }
+      if (
+        !Number.isFinite(bar.time) ||
+        !Number.isFinite(bar.open) ||
+        !Number.isFinite(bar.high) ||
+        !Number.isFinite(bar.low) ||
+        !Number.isFinite(bar.close) ||
+        bar.close <= 0 ||
+        bar.high < bar.low
+      ) {
+        return;
+      }
       const prevCandles = candlesRef.current;
       const prevLast = prevCandles.length > 0 ? prevCandles[prevCandles.length - 1] : null;
       const prevLastTime = prevLast ? prevLast.time : 0;
       if (bar.time < prevLastTime) {
+        return;
+      }
+      const stepSeconds = intervalSecondsRef.current;
+      if (prevLast && bar.time > prevLast.time + stepSeconds) {
+        // Tab was backgrounded or frames were dropped; atomically resync history instead of drawing a gap bar.
+        scheduleAtomicResync();
         return;
       }
       if (isOtcSymbol(selectedSymbol)) {
@@ -1087,6 +1156,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (!mergedBar) return;
 
       const isNewCandle = nextCandles.length > prevCandles.length;
+      if (
+        !isNewCandle &&
+        prevLast &&
+        prevLast.time === mergedBar.time &&
+        prevLast.open === mergedBar.open &&
+        prevLast.high === mergedBar.high &&
+        prevLast.low === mergedBar.low &&
+        prevLast.close === mergedBar.close
+      ) {
+        return;
+      }
+
       candlesRef.current = nextCandles;
       rawCandleMapRef.current.set(mergedBar.time, mergedBar);
       entriesPrimitiveRef.current?.updateProps({ candles: nextCandles }, false);
@@ -1137,45 +1218,69 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
 
       setLatestBar(mergedBar);
-      onLivePriceRef.current(selectedSymbol, mergedBar.close);
+      if (!prevLast || prevLast.close !== mergedBar.close) {
+        onLivePriceRef.current(selectedSymbol, mergedBar.close);
+      }
       entriesPrimitiveRef.current?.requestUpdate();
     };
 
-    const applyLoadedCandles = (loaded: Candle[]) => {
+    const applyLoadedCandles = (loaded: Candle[], options?: { preserveView?: boolean }) => {
       if (cancelled || !seriesRef.current || activeSymbolTfKeyRef.current !== expectedKey) return;
+      const chartNow = chartApiRef.current;
+      const prevLen = candlesRef.current.length;
+      const prevRange =
+        options?.preserveView && chartNow && prevLen > 0
+          ? chartNow.timeScale().getVisibleLogicalRange()
+          : null;
+      const wasAtLiveEdge =
+        !options?.preserveView || shouldAutoScrollToLiveCandle(prevRange?.to, prevLen);
+
       candlesRef.current = loaded;
       entriesPrimitiveRef.current?.updateProps(
         { trades: activeTradesForSymbolRef.current, candles: loaded, isLoading: false },
         false
       );
-      syncSeriesFullData(seriesRef.current, seriesKindRef.current, loaded);
-      chartApiRef.current?.priceScale('right').applyOptions({ autoScale: true });
+      suppressRangeEventsRef.current = true;
+      try {
+        syncSeriesFullData(seriesRef.current, seriesKindRef.current, loaded);
+        chartNow?.priceScale('right').applyOptions({ autoScale: true });
+        chartNow?.priceScale('right').setAutoScale(true);
 
-      const isMobile = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
-      const zoomState = parseSavedChartZoom(
-        typeof window !== 'undefined' ? window.localStorage.getItem(CHART_ZOOM_STORAGE_KEY) : null,
-        isMobile
-      );
-      savedZoomRef.current = zoomState;
-      if (loaded.length >= 10) {
-        chartApiRef.current?.timeScale().applyOptions({
-          barSpacing: zoomState.barSpacing,
-          rightOffset: zoomState.rightOffset,
-        });
-        chartApiRef.current?.timeScale().scrollToRealTime();
-      } else {
-        chartApiRef.current?.timeScale().fitContent();
+        const isMobile = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
+        if (options?.preserveView && !wasAtLiveEdge && prevRange && chartNow && loaded.length >= 10) {
+          const shift = loaded.length - prevLen;
+          chartNow.timeScale().setVisibleLogicalRange({
+            from: prevRange.from + shift,
+            to: prevRange.to + shift,
+          });
+        } else {
+          const zoomState = parseSavedChartZoom(
+            typeof window !== 'undefined' ? window.localStorage.getItem(CHART_ZOOM_STORAGE_KEY) : null,
+            isMobile
+          );
+          savedZoomRef.current = zoomState;
+          if (loaded.length >= 10) {
+            chartNow?.timeScale().applyOptions({
+              barSpacing: zoomState.barSpacing,
+              rightOffset: zoomState.rightOffset,
+            });
+            chartNow?.timeScale().scrollToRealTime();
+          } else {
+            chartNow?.timeScale().fitContent();
+          }
+          autoScrollRef.current = autoScrollEnabledRef.current;
+          setIsScrolledBack(false);
+        }
+      } finally {
+        suppressRangeEventsRef.current = false;
       }
-      autoScrollRef.current = autoScrollEnabledRef.current;
-      setIsScrolledBack(false);
-      setCandleCount(loaded.length);
 
+      setCandleCount(loaded.length);
       if (loaded.length > 0) {
         const last = loaded[loaded.length - 1];
         setLatestBar(last);
         onLivePriceRef.current(selectedSymbol, last.close);
       }
-      loadedSymbolTfKeyRef.current = expectedKey;
       entriesPrimitiveRef.current?.requestUpdate();
     };
 
@@ -1195,7 +1300,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       setIsLoading(true);
       setHoveredBar(null);
       const controller = new AbortController();
-      activeAbort = controller;
+      loadAbort = controller;
       try {
         const res = await fetch(
           resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`),
@@ -1208,8 +1313,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           streamSupported?: boolean;
           serverTime?: number;
         }>(res, 'Failed to load candles');
-        if (activeAbort === controller) {
-          activeAbort = null;
+        if (loadAbort === controller) {
+          loadAbort = null;
         }
         if (cancelled || !seriesRef.current) return;
 
@@ -1255,6 +1360,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           const fallbackCtrl = isOtcSymbol(selectedSymbol)
             ? otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
             : undefined;
+          loadedControlSigRef.current = fallbackCtrl ? buildOtcControlSignature(fallbackCtrl) : null;
           applyLoadedCandles(
             buildClientFallbackCandles(
               selectedSymbol,
@@ -1268,7 +1374,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           await waitOnePaintFrame();
         }
       } finally {
-        if (!cancelled) {
+        if (!cancelled && activeSymbolTfKeyRef.current === expectedKey) {
+          loadedSymbolTfKeyRef.current = expectedKey;
           setLoadedSymbolTfKey(expectedKey);
           setIsLoading(false);
         }
@@ -1400,7 +1507,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       try {
         eventSource = new EventSource(streamUrl);
         eventSource.onmessage = (event) => {
-          if (cancelled || !seriesRef.current) return;
+          if (cancelled || !seriesRef.current || activeSymbolTfKeyRef.current !== expectedKey) return;
           try {
             const payload = JSON.parse(event.data as string) as {
               symbol?: AssetSymbol;
@@ -1442,9 +1549,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         window.cancelAnimationFrame(revealFrameId);
         revealFrameId = null;
       }
-      if (activeAbort) {
-        activeAbort.abort();
-        activeAbort = null;
+      if (loadAbort) {
+        loadAbort.abort();
+        loadAbort = null;
+      }
+      if (resyncAbort) {
+        resyncAbort.abort();
+        resyncAbort = null;
       }
       if (reloadCandlesRef.current === scheduleAtomicResync) {
         reloadCandlesRef.current = null;
@@ -1462,7 +1573,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   }, [selectedSymbol, timeframe, syncSeriesFullData]);
 
   // Reload OTC candles atomically when admin/cloud OTC control settings change for the ACTIVE symbol
-  // (scoped by symbol so switching pairs never fires a duplicate reload/glitch).
+  // (scoped by symbol so switching pairs or initial settings hydration never fires a duplicate reload/glitch).
   const activeOtcControlSig = isOtcSymbol(selectedSymbol)
     ? buildOtcControlSignature(otcControls?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol])
     : null;
@@ -1474,10 +1585,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const scopedSig = `${selectedSymbol}::${activeOtcControlSig}`;
     const prev = lastLocalControlSigRef.current;
     lastLocalControlSigRef.current = scopedSig;
-    if (prev && prev.startsWith(`${selectedSymbol}::`) && prev !== scopedSig) {
+    if (
+      prev &&
+      prev.startsWith(`${selectedSymbol}::`) &&
+      prev !== scopedSig &&
+      loadedSymbolTfKeyRef.current === symbolTfKey &&
+      loadedControlSigRef.current !== activeOtcControlSig
+    ) {
       reloadCandlesRef.current?.();
     }
-  }, [selectedSymbol, activeOtcControlSig]);
+  }, [selectedSymbol, activeOtcControlSig, symbolTfKey]);
 
   // Subtle Support & Resistance price lines detected from recent swing highs/lows
   useEffect(() => {
@@ -1485,7 +1602,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     if (!series) return;
 
     for (const existing of srLinesRef.current) {
-      series.removePriceLine(existing);
+      try {
+        series.removePriceLine(existing);
+      } catch {
+        // Ignore detached line
+      }
     }
     srLinesRef.current = [];
 
@@ -1836,7 +1957,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       });
       setSelectedDrawingId((prev) => (prev === id ? null : prev));
     },
-    [selectedSymbol]
+    [selectedSymbol, setDrawings]
   );
 
   const handleClearDrawings = useCallback(() => {
@@ -1844,7 +1965,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     saveDrawingsForSymbol(selectedSymbol, []);
     setDraftAnchors([]);
     setSelectedDrawingId(null);
-  }, [selectedSymbol]);
+  }, [selectedSymbol, setDrawings]);
 
   const handleCapturePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -1889,7 +2010,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         setDraftAnchors(nextAnchors);
       }
     },
-    [activeDrawingTool, draftAnchors, screenToAnchor, selectedSymbol]
+    [activeDrawingTool, draftAnchors, screenToAnchor, selectedSymbol, setDrawings]
   );
 
   const renderDrawingShape = (
@@ -3419,7 +3540,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             className="absolute inset-0 w-full h-full"
           >
             {/* Committed user drawings */}
-            {drawings.map((drawing) => {
+            {!effectiveLoading && drawings.map((drawing) => {
               const rawPts = drawing.points.map((anchor) => anchorToScreen(anchor));
               if (rawPts.some((pt) => pt === null) || rawPts.length === 0) return null;
               const pts = rawPts as ScreenPoint[];
