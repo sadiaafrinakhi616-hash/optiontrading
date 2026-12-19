@@ -775,11 +775,13 @@ function get15mNodesFor6hBlock(symbol: AssetSymbol, block6hIdx: number): Float64
   const cum = new Float64Array(STEPS_15M_PER_6H + 1);
   cum[0] = 0;
   let mom = 0;
+  const harmFreq = 0.34 + hashUnit(symSeed, 407, 1) * 0.28;
+  const harmPhase = hashUnit(symSeed, 409, 2) * Math.PI * 2;
   for (let i = 1; i <= STEPS_15M_PER_6H; i += 1) {
     const g = block6hIdx * STEPS_15M_PER_6H + i;
     const n1 = hashUnit(symSeed, 303, g * 31 + i) * 2 - 1;
     const n2 = hashUnit(symSeed, 404, g * 19 + 7) * 2 - 1;
-    const harmonic = Math.sin(g * 0.46) * 0.36;
+    const harmonic = Math.sin(g * harmFreq + harmPhase) * 0.36;
     const drive = n1 * 0.50 + n2 * 0.22 + harmonic * 0.28;
     mom = mom * 0.48 + drive * 0.52;
     const clampedStep = Math.max(-1.12, Math.min(1.12, mom)) * stepAmp;
@@ -992,7 +994,7 @@ function computeForwardControlDelta(
     stepGain: number,
     salt: number
   ): number => {
-    const legBars = 10; // ~2.5 min per impulse or retracement leg
+    const legBars = 10; // ~2.5 min per impulse or retracement leg (per-symbol pivots & micro-pauses desynchronize pairs)
     const subIdx = Math.floor(bars / legBars);
     const rawU = Math.max(0, Math.min(1, (bars - subIdx * legBars) / legBars));
     // Blend linear + cosine ease to avoid flat tabletop pivots and vertical middles
@@ -1038,7 +1040,14 @@ function computeForwardControlDelta(
     // Horizontal HH/HL & LL/LH range-bound channel is generated directly in getRawAdjusted15sEndpoint
     // so there is zero trend drift added on top of the horizontal channel.
   } else if (control.marketPattern === 'SIDEWAYS') {
-    offset += unitVol * smoothScale * 0.85 * Math.sin(dtSec * 0.022) * rampIn;
+    const swFreq = 0.014 + hashUnit(symSeed, 1681, 1) * 0.018;
+    const swPhase = hashUnit(symSeed, 1687, 2) * Math.PI * 2;
+    offset +=
+      unitVol *
+      smoothScale *
+      0.85 *
+      (Math.sin(dtSec * swFreq + swPhase) - Math.sin(swPhase)) *
+      rampIn;
   }
 
   if (control.controlMode === 'FORCE_UP') {
@@ -1092,7 +1101,20 @@ export function inspectSrtrStructureAtMs(
   const tickSize = Math.pow(10, -asset.decimals);
   const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
 
-  const evalSec = evalMs / 1000;
+  const SRTR_PHASE_OFFSET_SEC: Partial<Record<AssetSymbol, number>> = {
+    EURUSD_OTC: 0,
+    GBPUSD_OTC: 149,
+    USDJPY_OTC: 293,
+    EURJPY_OTC: 443,
+    CADJPY_OTC: 587,
+    USDCAD_OTC: 719,
+    EURCAD_OTC: 853,
+    USDBRL_OTC: 971,
+    USDMXN_OTC: 347,
+  };
+  const symPhaseSec =
+    SRTR_PHASE_OFFSET_SEC[symbol] ?? Math.floor(hashUnit(symSeed, 1117, 1) * SRTR_CYCLE_SEC);
+  const evalSec = evalMs / 1000 + symPhaseSec;
   const cycleIndex = Math.floor(evalSec / SRTR_CYCLE_SEC);
   const u = Math.max(0, Math.min(0.999999, (evalSec - cycleIndex * SRTR_CYCLE_SEC) / SRTR_CYCLE_SEC));
 

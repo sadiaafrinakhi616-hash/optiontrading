@@ -918,6 +918,36 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const chart = chartApiRef.current;
     if (!series || !chart) return;
 
+    let cancelled = false;
+    let eventSource: EventSource | null = null;
+    let fallbackTimerId: number | null = null;
+    let externalPollTimerId: number | null = null;
+    let activeAbort: AbortController | null = null;
+    let usedClientFallback = false;
+    let streamSupportedFromServer = true;
+
+    // Reset per-symbol state & clear previous pair's visual geometry BEFORE applying new decimals
+    // so switching pairs (e.g. EUR/USD 1.08 -> USD/JPY 159.42) never flashes distorted candles or stale lines.
+    loadedControlSigRef.current = null;
+    resyncInFlightRef.current = false;
+    lastResyncAtRef.current = 0;
+    candlesRef.current = [];
+    haCandlesRef.current = [];
+    rawCandleMapRef.current.clear();
+    for (const existing of srLinesRef.current) {
+      try {
+        series.removePriceLine(existing);
+      } catch {
+        // Ignore detached line
+      }
+    }
+    srLinesRef.current = [];
+    entriesPrimitiveRef.current?.updateProps({ candles: [], isLoading: true }, true);
+    syncSeriesFullData(series, seriesKindRef.current, []);
+    setCandleCount(0);
+    setLatestBar(null);
+    setHoveredBar(null);
+
     const asset = ASSET_MAP[selectedSymbol];
     const decimals = asset.decimals;
     series.applyOptions({
@@ -927,23 +957,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         minMove: Number(Math.pow(10, -decimals).toFixed(decimals)),
       },
     });
+    chart.priceScale('right').applyOptions({ autoScale: true });
     chart.applyOptions({
       timeScale: {
         secondsVisible: timeframe === '15s',
       },
     });
-
-    let cancelled = false;
-    let eventSource: EventSource | null = null;
-    let fallbackTimerId: number | null = null;
-    let externalPollTimerId: number | null = null;
-    let usedClientFallback = false;
-    let streamSupportedFromServer = true;
-
-    candlesRef.current = [];
-    haCandlesRef.current = [];
-    rawCandleMapRef.current.clear();
-    setLatestBar(null);
 
     const scheduleAtomicResync = () => {
       const now = Date.now();
@@ -952,7 +971,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
       lastResyncAtRef.current = now;
       resyncInFlightRef.current = true;
-      void fetch(resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`))
+      const controller = new AbortController();
+      activeAbort = controller;
+      void fetch(resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`), {
+        signal: controller.signal,
+      })
         .then((res) =>
           parseApiResponse<{
             candles?: Candle[];
@@ -979,6 +1002,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         })
         .catch(() => undefined)
         .finally(() => {
+          if (activeAbort === controller) {
+            activeAbort = null;
+          }
           resyncInFlightRef.current = false;
         });
     };
@@ -1089,6 +1115,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       candlesRef.current = loaded;
       entriesPrimitiveRef.current?.updateProps({ candles: loaded }, false);
       syncSeriesFullData(seriesRef.current, seriesKindRef.current, loaded);
+      chartApiRef.current?.priceScale('right').applyOptions({ autoScale: true });
 
       const isMobile = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
       const zoomState = parseSavedChartZoom(
@@ -1120,9 +1147,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     async function loadInitialCandles() {
       setIsLoading(true);
       setHoveredBar(null);
+      const controller = new AbortController();
+      activeAbort = controller;
       try {
         const res = await fetch(
-          resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`)
+          resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`),
+          { signal: controller.signal }
         );
         const parsed = await parseApiResponse<{
           candles?: Candle[];
@@ -1131,6 +1161,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           streamSupported?: boolean;
           serverTime?: number;
         }>(res, 'Failed to load candles');
+        if (activeAbort === controller) {
+          activeAbort = null;
+        }
         if (cancelled || !seriesRef.current) return;
 
         if (typeof parsed.data?.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
@@ -1352,6 +1385,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     return () => {
       cancelled = true;
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
       if (reloadCandlesRef.current === scheduleAtomicResync) {
         reloadCandlesRef.current = null;
       }
@@ -1367,8 +1404,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
   }, [selectedSymbol, timeframe, syncSeriesFullData]);
 
-  // Reload OTC candles atomically when admin/cloud OTC control settings change so the chart
-  // never stitches a new market mode's price directly onto the previous mode's candles.
+  // Reload OTC candles atomically when admin/cloud OTC control settings change for the ACTIVE symbol
+  // (scoped by symbol so switching pairs never fires a duplicate reload/glitch).
   const activeOtcControlSig = isOtcSymbol(selectedSymbol)
     ? buildOtcControlSignature(otcControls?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol])
     : null;
@@ -1377,9 +1414,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       lastLocalControlSigRef.current = null;
       return;
     }
+    const scopedSig = `${selectedSymbol}::${activeOtcControlSig}`;
     const prev = lastLocalControlSigRef.current;
-    lastLocalControlSigRef.current = activeOtcControlSig;
-    if (prev && prev !== activeOtcControlSig) {
+    lastLocalControlSigRef.current = scopedSig;
+    if (prev && prev.startsWith(`${selectedSymbol}::`) && prev !== scopedSig) {
       reloadCandlesRef.current?.();
     }
   }, [selectedSymbol, activeOtcControlSig]);
