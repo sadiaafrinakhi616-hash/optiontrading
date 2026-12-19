@@ -256,6 +256,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   });
   const zoomPersistTimerRef = useRef<number | null>(null);
   const suppressRangeEventsRef = useRef(false);
+  const rangeSuppressTokenRef = useRef(0);
+  const prevAutoScrollingRef = useRef(autoScrolling);
 
   const [seriesVersion, setSeriesVersion] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
@@ -792,12 +794,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   }, [crosshairMagnet]);
 
   useEffect(() => {
+    const wasEnabled = prevAutoScrollingRef.current;
+    prevAutoScrollingRef.current = autoScrolling;
     autoScrollEnabledRef.current = autoScrolling;
-    if (autoScrolling && !isScrolledBack) {
+    if (autoScrolling && !wasEnabled && !isScrolledBack && candlesRef.current.length > 0) {
       autoScrollRef.current = true;
-      chartApiRef.current?.timeScale().scrollToRealTime();
+      chartApiRef.current
+        ?.timeScale()
+        .scrollToPosition(savedZoomRef.current.rightOffset, false);
     } else if (!autoScrolling) {
       autoScrollRef.current = false;
+    } else if (autoScrolling && !isScrolledBack) {
+      autoScrollRef.current = true;
     }
   }, [autoScrolling, isScrolledBack]);
 
@@ -850,9 +858,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           rightOffset: defaults.rightOffset,
         },
       });
-      chart.timeScale().scrollToRealTime();
+      chart.timeScale().scrollToPosition(defaults.rightOffset, false);
     } finally {
-      suppressRangeEventsRef.current = false;
+      const token = ++rangeSuppressTokenRef.current;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => {
+          if (rangeSuppressTokenRef.current === token) {
+            suppressRangeEventsRef.current = false;
+          }
+        });
+      } else {
+        suppressRangeEventsRef.current = false;
+      }
     }
     entriesPrimitiveRef.current?.requestUpdate();
   }, []);
@@ -1022,6 +1039,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       });
       chart.priceScale('right').applyOptions({ autoScale: true });
       chart.priceScale('right').setAutoScale(true);
+      chart.timeScale().scrollToPosition(savedZoomRef.current.rightOffset, false);
       chart.applyOptions({
         timeScale: {
           secondsVisible: timeframe === '15s',
@@ -1213,7 +1231,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (isNewCandle) {
         setCandleCount(nextCandles.length);
         if (autoScrollEnabledRef.current && autoScrollRef.current) {
-          chartApiRef.current?.timeScale().scrollToRealTime();
+          chartApiRef.current
+            ?.timeScale()
+            .scrollToPosition(savedZoomRef.current.rightOffset, false);
         }
       }
 
@@ -1264,7 +1284,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               barSpacing: zoomState.barSpacing,
               rightOffset: zoomState.rightOffset,
             });
-            chartNow?.timeScale().scrollToRealTime();
+            chartNow?.timeScale().scrollToPosition(zoomState.rightOffset, false);
           } else {
             chartNow?.timeScale().fitContent();
           }
@@ -1272,7 +1292,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           setIsScrolledBack(false);
         }
       } finally {
-        suppressRangeEventsRef.current = false;
+        const token = ++rangeSuppressTokenRef.current;
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => {
+            if (rangeSuppressTokenRef.current === token) {
+              suppressRangeEventsRef.current = false;
+            }
+          });
+        } else {
+          suppressRangeEventsRef.current = false;
+        }
       }
 
       setCandleCount(loaded.length);
@@ -1336,6 +1365,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 : null;
           applyLoadedCandles(parsed.data.candles);
           await waitOnePaintFrame();
+          await waitOnePaintFrame();
           return;
         }
         usedClientFallback = true;
@@ -1354,6 +1384,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           )
         );
         await waitOnePaintFrame();
+        await waitOnePaintFrame();
       } catch {
         if (!cancelled && seriesRef.current) {
           usedClientFallback = true;
@@ -1371,6 +1402,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
             )
           );
+          await waitOnePaintFrame();
           await waitOnePaintFrame();
         }
       } finally {
@@ -1610,7 +1642,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     srLinesRef.current = [];
 
-    if (!showSupportResistance || effectiveLoading || candlesRef.current.length < 10) {
+    if (!showSupportResistance || candlesRef.current.length < 10) {
       return;
     }
 
