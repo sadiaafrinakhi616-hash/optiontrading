@@ -1072,12 +1072,15 @@ export default function App() {
         const allowMerge = sameOwner && prev.accountMode === data.accountMode;
 
         if (data.accountMode === 'LIVE') {
+          const safeClosedTrades = Array.isArray(data.closedTrades) ? data.closedTrades : [];
+          const safeTransactions = Array.isArray(data.transactions) ? data.transactions : [];
+          const safeLeaderboard = Array.isArray(data.leaderboard) ? data.leaderboard : prev.leaderboard;
           const nextClosed =
             options?.preserveLocalClosedTrades && allowMerge
-              ? mergeClosedTradesById(prev.closedTrades, data.closedTrades, 400)
-              : mergeClosedTradesById(data.closedTrades, allowMerge ? prev.closedTrades : [], 400);
+              ? mergeClosedTradesById(prev.closedTrades, safeClosedTrades, 400)
+              : mergeClosedTradesById(safeClosedTrades, allowMerge ? prev.closedTrades : [], 400);
           const nextTransactions = mergeWalletTransactionsById(
-            data.transactions,
+            safeTransactions,
             allowMerge ? prev.transactions : [],
             250,
             120
@@ -1089,22 +1092,23 @@ export default function App() {
           );
           const nextLeaderboard = currentUser
             ? reconcileCurrentUserLeaderboardEntries({
-                entries: data.leaderboard,
+                entries: safeLeaderboard,
                 userId: currentUser.id,
                 traderName: currentUser.fullName,
                 country: currentUser.country,
                 liveClosedTrades: nextClosed,
                 nowMs: data.serverTime ?? Date.now(),
               })
-            : data.leaderboard;
+            : safeLeaderboard;
 
           const baseMerged: AccountState = {
             ...data,
             accountMode: 'LIVE',
             demoBalance: demoLedgerRef.current.demoBalance,
+            activeTrades: Array.isArray(data.activeTrades) ? data.activeTrades : prev.activeTrades,
             closedTrades: nextClosed,
             transactions: nextTransactions,
-            leaderboard: nextLeaderboard,
+            leaderboard: Array.isArray(nextLeaderboard) ? nextLeaderboard : [],
           };
           const reconciled = reconcileAccountStateWithPendingTrades(baseMerged, pendingEntries);
           const closedIds = new Set(nextClosed.map((t) => t.id));
@@ -1140,7 +1144,11 @@ export default function App() {
           activeTrades: localDemo.activeTrades,
           closedTrades: localDemo.closedTrades,
           transactions: localDemo.transactions,
-          leaderboard: supabaseConfigured ? [] : data.leaderboard,
+          leaderboard: supabaseConfigured
+            ? []
+            : Array.isArray(data.leaderboard)
+              ? data.leaderboard
+              : prev.leaderboard,
         };
         accountRef.current = reconciled;
         return reconciled;
@@ -5878,7 +5886,9 @@ export default function App() {
       ? firestoreOtherEntries
       : [
           ...firestoreOtherEntries,
-          ...account.leaderboard.filter((e) => !e.isCurrentUser),
+          ...(Array.isArray(account.leaderboard) ? account.leaderboard : []).filter(
+            (e) => !e.isCurrentUser
+          ),
         ];
 
     const todayTrades = liveTrades.filter(

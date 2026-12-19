@@ -50,27 +50,42 @@ export const ThreeTradingChartBackground: React.FC = () => {
       return;
     }
 
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.32;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(
-      container.clientWidth || window.innerWidth,
-      container.clientHeight || window.innerHeight
-    );
-    renderer.domElement.style.display = 'block';
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    container.appendChild(renderer.domElement);
+    let scene: THREE.Scene;
+    let envTexture: THREE.Texture | null = null;
+    try {
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.32;
+      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(
+        container.clientWidth || window.innerWidth,
+        container.clientHeight || window.innerHeight
+      );
+      renderer.domElement.style.display = 'block';
+      renderer.domElement.style.width = '100%';
+      renderer.domElement.style.height = '100%';
+      container.appendChild(renderer.domElement);
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x04060b);
-    scene.fog = new THREE.FogExp2(0x04060b, 0.0155);
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x04060b);
+      scene.fog = new THREE.FogExp2(0x04060b, 0.0155);
 
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environment = envTexture;
-    pmremGenerator.dispose();
+      const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+      scene.environment = envTexture;
+      pmremGenerator.dispose();
+    } catch {
+      try {
+        envTexture?.dispose();
+        renderer.dispose();
+        if (renderer.domElement.parentNode === container) {
+          container.removeChild(renderer.domElement);
+        }
+      } catch {
+        // Ignore cleanup errors on failed WebGL init
+      }
+      return;
+    }
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
@@ -566,15 +581,27 @@ export const ThreeTradingChartBackground: React.FC = () => {
       renderer.render(scene, camera);
     };
 
+    const safeRenderFrame = (renderNow: number) => {
+      try {
+        renderFrame(renderNow);
+      } catch {
+        disposed = true;
+      }
+    };
+
     const handleResize = () => {
       if (!container || disposed) return;
-      const w = container.clientWidth || window.innerWidth;
-      const h = container.clientHeight || window.innerHeight;
-      camera.aspect = w / Math.max(1, h);
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-      renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
-      renderFrame(performance.now());
+      try {
+        const w = container.clientWidth || window.innerWidth;
+        const h = container.clientHeight || window.innerHeight;
+        camera.aspect = w / Math.max(1, h);
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
+        renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+        safeRenderFrame(performance.now());
+      } catch {
+        disposed = true;
+      }
     };
     window.addEventListener('resize', handleResize);
     const resizeObserver =
@@ -585,7 +612,8 @@ export const ThreeTradingChartBackground: React.FC = () => {
 
     const tick = () => {
       if (disposed) return;
-      renderFrame(performance.now());
+      safeRenderFrame(performance.now());
+      if (disposed) return;
       if (isSoftwareGl) {
         afterDraw(tick);
       } else {
@@ -604,7 +632,7 @@ export const ThreeTradingChartBackground: React.FC = () => {
       window.removeEventListener('resize', handleResize);
       for (const geo of disposableGeometries) geo.dispose();
       for (const mat of disposableMaterials) mat.dispose();
-      envTexture.dispose();
+      envTexture?.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

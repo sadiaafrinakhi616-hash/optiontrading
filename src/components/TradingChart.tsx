@@ -859,6 +859,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         },
       });
       chart.timeScale().scrollToPosition(defaults.rightOffset, false);
+    } catch {
+      // Ignore transient detached chart state
     } finally {
       const token = ++rangeSuppressTokenRef.current;
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
@@ -1045,6 +1047,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           secondsVisible: timeframe === '15s',
         },
       });
+    } catch {
+      // Ignore transient detached chart state
     } finally {
       suppressRangeEventsRef.current = false;
     }
@@ -1267,7 +1271,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         chartNow?.priceScale('right').setAutoScale(true);
 
         const isMobile = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
-        if (options?.preserveView && !wasAtLiveEdge && prevRange && chartNow && loaded.length >= 10) {
+        if (
+          options?.preserveView &&
+          !wasAtLiveEdge &&
+          prevRange &&
+          Number.isFinite(prevRange.from) &&
+          Number.isFinite(prevRange.to) &&
+          chartNow &&
+          loaded.length >= 10
+        ) {
           const shift = loaded.length - prevLen;
           chartNow.timeScale().setVisibleLogicalRange({
             from: prevRange.from + shift,
@@ -1291,6 +1303,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           autoScrollRef.current = autoScrollEnabledRef.current;
           setIsScrolledBack(false);
         }
+      } catch {
+        // Ignore transient detached chart state
       } finally {
         const token = ++rangeSuppressTokenRef.current;
         if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
@@ -1650,29 +1664,39 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const created: IPriceLine[] = [];
 
     for (const level of resistance) {
-      created.push(
-        series.createPriceLine({
-          price: level,
-          color: 'rgba(255, 23, 68, 0.22)',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: false,
-          title: '',
-        })
-      );
+      if (!Number.isFinite(level)) continue;
+      try {
+        created.push(
+          series.createPriceLine({
+            price: level,
+            color: 'rgba(255, 23, 68, 0.22)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: '',
+          })
+        );
+      } catch {
+        // Ignore detached series
+      }
     }
 
     for (const level of support) {
-      created.push(
-        series.createPriceLine({
-          price: level,
-          color: 'rgba(0, 200, 83, 0.22)',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: false,
-          title: '',
-        })
-      );
+      if (!Number.isFinite(level)) continue;
+      try {
+        created.push(
+          series.createPriceLine({
+            price: level,
+            color: 'rgba(0, 200, 83, 0.22)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: '',
+          })
+        );
+      } catch {
+        // Ignore detached series
+      }
     }
 
     srLinesRef.current = created;
