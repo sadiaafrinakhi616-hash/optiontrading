@@ -802,11 +802,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       const tabMarked = isAdminTabMarkedUnlocked();
       if (!tabMarked && !adminTokenRef.current) {
-        // Fresh entry or new tab: revoke any leftover admin session on the server first.
-        await adminFetch('/api/admin/logout', {
-          method: 'POST',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' },
-        }).catch(() => undefined);
+        // Fresh entry or new tab: revoke any leftover admin session on the server first,
+        // without stalling status verification if the backend is still warming up.
+        await Promise.race([
+          adminFetch('/api/admin/logout', {
+            method: 'POST',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          }).catch(() => undefined),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
       }
       if (adminTokenRef.current) {
         return;
@@ -817,14 +821,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (tabMarked) {
         headers['X-Admin-Tab-Unlocked'] = '1';
       }
-      const res = await adminFetch('/api/admin/status', { headers });
-      if (res.status === 403) {
-        markAdminTabUnlocked(false);
-        clearAllOnUnauthorized();
-        onBackToTradeRef.current();
-        return;
-      }
-      const parsed = await parseApiResponse<{
+      type AdminStatusPayload = {
         configured?: boolean;
         authenticated?: boolean;
         idleTimeoutMs?: number;
@@ -835,11 +832,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           projectId?: string;
           databaseId?: string;
         };
-      }>(res, 'Unable to verify admin backend status.');
+      };
+      const retryDelaysMs = [1200, 2200, 3200, 4200];
+      let parsed: Awaited<ReturnType<typeof parseApiResponse<AdminStatusPayload>>> | null = null;
+      let sawNetworkError = false;
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+        if (adminTokenRef.current) {
+          return;
+        }
+        try {
+          const res = await adminFetch('/api/admin/status', { headers });
+          if (res.status === 403) {
+            markAdminTabUnlocked(false);
+            clearAllOnUnauthorized();
+            onBackToTradeRef.current();
+            return;
+          }
+          parsed = await parseApiResponse<AdminStatusPayload>(
+            res,
+            'Unable to verify admin backend status.'
+          );
+          sawNetworkError = false;
+          const isTransientGateway =
+            !parsed.ok &&
+            (parsed.status === 502 || parsed.status === 503 || parsed.status === 504);
+          if (!isTransientGateway || attempt === retryDelaysMs.length) {
+            break;
+          }
+        } catch {
+          sawNetworkError = true;
+          parsed = null;
+          if (attempt === retryDelaysMs.length) {
+            break;
+          }
+        }
+        await new Promise<void>((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+      }
       if (adminTokenRef.current) {
         return;
       }
-      if (parsed.ok && parsed.data) {
+      if (parsed && parsed.ok && parsed.data) {
         let data = parsed.data;
         if (!data.configured) {
           const sbSec = await loadAdminSecurityFromSupabase().catch(() => null);
@@ -878,12 +910,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           markAdminTabUnlocked(false);
           lockSessionPreservingData();
         }
-      } else if (parsed.isBackendUnavailable) {
+      } else if (parsed?.isBackendUnavailable) {
         setStatusError(
           'Admin API server is not connected on this host. Ensure /api/* rewrites are deployed or set VITE_API_BASE_URL.'
         );
+      } else if (sawNetworkError) {
+        setStatusError('Network error checking admin access. Please retry.');
       } else {
-        setStatusError(parsed.error ?? 'Unable to verify admin status. Please retry.');
+        setStatusError(parsed?.error ?? 'Unable to verify admin status. Please retry.');
       }
     } catch {
       setStatusError('Network error checking admin access. Please retry.');

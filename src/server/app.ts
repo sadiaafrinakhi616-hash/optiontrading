@@ -4170,9 +4170,25 @@ export async function createBrokerApp(
       return;
     }
     const cloudDbCfg = getCloudDatabaseConfigServer();
+    const withStatusProbeTimeout = <T,>(promise: Promise<T>, fallback: T, ms = 3500): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        promise.catch(() => fallback),
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => resolve(fallback), ms);
+          if (typeof (timer as { unref?: () => void }).unref === 'function') {
+            (timer as { unref: () => void }).unref();
+          }
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+    };
     const [, cloudConnected] = await Promise.all([
-      syncAdminSecurityWithCloud(req),
-      cloudDbCfg.configured ? probePublicFirestoreConnectionRest() : Promise.resolve(false),
+      withStatusProbeTimeout(syncAdminSecurityWithCloud(req), null),
+      cloudDbCfg.configured
+        ? withStatusProbeTimeout(probePublicFirestoreConnectionRest(), false)
+        : Promise.resolve(false),
     ]);
     const status = getAdminPasscodeStatus();
     const existingBearer = extractAdminBearer(req);
