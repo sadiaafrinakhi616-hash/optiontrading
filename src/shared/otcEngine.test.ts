@@ -1383,6 +1383,54 @@ test('non-force modes never exceed safe single-candle jump bounds across rolling
   );
 });
 
+test('all 9 OTC markets produce independent, distinct RANGING structures (not synchronized copies)', () => {
+  const t0 = 1_797_685_320_000;
+  const nowMs = t0 + 40 * 60_000;
+
+  const seriesBySym: Record<string, number[]> = {};
+  for (const sym of OTC_SYMBOLS) {
+    const ctrl = {
+      ...DEFAULT_OTC_CONTROLS[sym],
+      marketPattern: 'RANGING' as const,
+      controlMode: 'NEUTRAL' as const,
+      smoothnessMode: 'SMOOTH' as const,
+      candleSizeMode: 'REALISTIC' as const,
+      controlUpdatedAt: t0,
+      carryOffset: 0,
+    };
+    const bars = buildDeterministicOtcCandles({
+      symbol: sym,
+      timeframe: '1m',
+      count: 140,
+      nowMs,
+      control: ctrl,
+    });
+    const closes = bars.map((b) => b.close);
+    const mean = closes.reduce((a, b) => a + b, 0) / closes.length;
+    const std = Math.sqrt(closes.reduce((a, b) => a + (b - mean) ** 2, 0) / closes.length) || 1;
+    seriesBySym[sym] = closes.map((c) => (c - mean) / std);
+  }
+
+  const corr = (a: number[], b: number[]): number => {
+    const n = Math.min(a.length, b.length);
+    let sum = 0;
+    for (let i = 0; i < n; i += 1) sum += a[i] * b[i];
+    return sum / n;
+  };
+
+  for (let i = 0; i < OTC_SYMBOLS.length; i += 1) {
+    for (let j = i + 1; j < OTC_SYMBOLS.length; j += 1) {
+      const sA = OTC_SYMBOLS[i];
+      const sB = OTC_SYMBOLS[j];
+      const r = Math.abs(corr(seriesBySym[sA], seriesBySym[sB]));
+      assert.ok(
+        r < 0.72,
+        `Expected ${sA} and ${sB} to range independently, got |corr|=${r.toFixed(3)}`
+      );
+    }
+  }
+});
+
 
 
 

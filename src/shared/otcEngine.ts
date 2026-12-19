@@ -1240,66 +1240,130 @@ function getRawAdjusted15sEndpoint(
     const tickSize = Math.pow(10, -asset.decimals);
     const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
 
-    let rangeCenter = asset.basePrice;
+    // 9 distinct balanced horizontal S/R wave templates (every cycle touches both Resistance and Support
+    // with stepped HH/HL & LL/LH pullbacks and zero single-leg full-channel walls)
+    const RANGING_TEMPLATES: readonly (readonly number[])[] = [
+      // 0: Double-bottom Support -> stepped climb -> double-top Resistance -> stepped drop (8 pivots, 2H+2L)
+      [-0.96, -0.26, -0.94, 0.18, 0.96, 0.36, 0.93, -0.10],
+      // 1: Stepped Resistance rejection -> mid pullback -> Support retest -> bounce (10 pivots, 2H+2L)
+      [-0.96, -0.12, 0.95, 0.24, -0.30, -0.94, -0.26, 0.93, 0.32, -0.18],
+      // 2: Asymmetric M-top Resistance retest -> stepped drop -> clean Support bounce (8 pivots, 2H+2L)
+      [-0.96, -0.12, 0.94, 0.16, -0.28, 0.96, -0.16, -0.94],
+      // 3: Balanced box with alternating mid shelves (8 pivots, 2H+2L)
+      [-0.96, -0.16, 0.95, 0.28, -0.94, -0.22, 0.96, 0.18],
+      // 4: Early Resistance double-top -> stepped descent -> double-bottom Support (8 pivots, 2H+2L)
+      [0.96, 0.34, 0.94, -0.18, -0.95, -0.36, -0.93, 0.22],
+      // 5: Asymmetric staircase range with uneven Support/Resistance dwell (10 pivots, 2H+2L)
+      [-0.95, -0.32, 0.96, 0.30, 0.93, -0.18, -0.96, -0.28, 0.94, 0.12],
+      // 6: Shallow Support retest -> Resistance rejection -> deep drop -> bounce (8 pivots, 2H+2L)
+      [-0.94, 0.08, 0.96, 0.26, 0.93, -0.24, -0.96, -0.14],
+      // 7: Quick mid-range chop between two clean S/R rejections (8 pivots, 2H+2L)
+      [0.95, 0.14, -0.28, -0.95, -0.08, 0.96, 0.24, -0.94],
+      // 8: Gradual staircase climb -> double-top -> sharp mid break -> double-bottom (10 pivots, 2H+2L)
+      [-0.95, -0.20, 0.22, 0.95, 0.34, 0.94, -0.16, -0.96, -0.32, -0.12],
+    ];
+    // Explicit per-symbol profiles guarantee all 9 OTC pairs run on distinct wave shapes,
+    // distinct cycle lengths (96..160 15s bars -> clean 1m AND 5m candles, never barcode),
+    // opposite polarities, staggered phases, and distinct channel widths.
+    const RANGING_SYMBOL_PROFILES: Partial<
+      Record<
+        AssetSymbol,
+        {
+          templateIdx: number;
+          polarity: 1 | -1;
+          pivotBars: number;
+          phaseFrac: number;
+          bandMult: number;
+          smoothLinWeight: number;
+          microFreq: number;
+        }
+      >
+    > = {
+      EURUSD_OTC: { templateIdx: 0, polarity: 1, pivotBars: 13, phaseFrac: 0.07, bandMult: 0.94, smoothLinWeight: 0.48, microFreq: 1.8 },
+      GBPUSD_OTC: { templateIdx: 1, polarity: -1, pivotBars: 11, phaseFrac: 0.41, bandMult: 1.06, smoothLinWeight: 0.62, microFreq: 2.5 },
+      USDJPY_OTC: { templateIdx: 2, polarity: 1, pivotBars: 15, phaseFrac: 0.68, bandMult: 1.12, smoothLinWeight: 0.52, microFreq: 2.1 },
+      EURJPY_OTC: { templateIdx: 3, polarity: -1, pivotBars: 16, phaseFrac: 0.23, bandMult: 0.88, smoothLinWeight: 0.66, microFreq: 2.8 },
+      CADJPY_OTC: { templateIdx: 4, polarity: -1, pivotBars: 14, phaseFrac: 0.29, bandMult: 1.01, smoothLinWeight: 0.50, microFreq: 1.7 },
+      USDCAD_OTC: { templateIdx: 5, polarity: -1, pivotBars: 13, phaseFrac: 0.82, bandMult: 1.10, smoothLinWeight: 0.60, microFreq: 2.6 },
+      EURCAD_OTC: { templateIdx: 6, polarity: 1, pivotBars: 18, phaseFrac: 0.16, bandMult: 0.91, smoothLinWeight: 0.55, microFreq: 2.2 },
+      USDBRL_OTC: { templateIdx: 7, polarity: -1, pivotBars: 15, phaseFrac: 0.58, bandMult: 1.04, smoothLinWeight: 0.46, microFreq: 2.9 },
+      USDMXN_OTC: { templateIdx: 8, polarity: 1, pivotBars: 16, phaseFrac: 0.74, bandMult: 0.97, smoothLinWeight: 0.64, microFreq: 1.9 },
+    };
+    const profile = RANGING_SYMBOL_PROFILES[symbol];
+    const template = profile
+      ? RANGING_TEMPLATES[profile.templateIdx]
+      : RANGING_TEMPLATES[
+          Math.floor(hashUnit(symSeed, 1511, 1) * RANGING_TEMPLATES.length) % RANGING_TEMPLATES.length
+        ];
+    const polarity = profile ? profile.polarity : hashUnit(symSeed, 1517, 2) < 0.5 ? 1 : -1;
+    // Distinct leg tempo (13..18 15s bars) per symbol so peaks & bounces happen independently with clean 1m & 5m bars
+    const pivotBars = profile ? profile.pivotBars : 13 + Math.floor(hashUnit(symSeed, 1523, 3) * 6);
+    const cycleBars = template.length * pivotBars;
+    // Distinct phase offset so switching all pairs to RANGING simultaneously never syncs their waves
+    const phaseOffset = Math.floor((profile ? profile.phaseFrac : hashUnit(symSeed, 1531, 4)) * cycleBars);
+    // Distinct horizontal channel width multiplier (0.88..1.12) per symbol
+    const bandMult = profile ? profile.bandMult : 0.88 + hashUnit(symSeed, 1537, 5) * 0.24;
+    const smoothLinWeight = profile
+      ? profile.smoothLinWeight
+      : 0.46 + hashUnit(symSeed, 1543, 6) * 0.22;
+    const microFreq = profile ? profile.microFreq : 1.7 + hashUnit(symSeed, 1549, 7) * 1.3;
+
+    const getRangingPivot = (pIdx: number): number => {
+      const len = template.length;
+      const rawSlot = ((pIdx % len) + len) % len;
+      const base = template[rawSlot] * polarity;
+      const isBoundary = Math.abs(base) >= 0.85;
+      const jitterSpan = isBoundary ? 0.02 : 0.11;
+      const jitter = (hashUnit(symSeed, 1501, pIdx) * 2 - 1) * jitterSpan;
+      const fakeout =
+        isBoundary && hashUnit(symSeed, 1503, pIdx) > 0.72
+          ? Math.sign(base) * 0.03
+          : 0;
+      return Math.max(-1.02, Math.min(1.02, base + jitter + fakeout));
+    };
+
+    const sampleStructurePoint = (posBar: number): number => {
+      const shiftedPos = posBar + phaseOffset;
+      const pIdx = Math.floor(shiftedPos / pivotBars);
+      const rawU = Math.max(0, Math.min(1, (shiftedPos - pIdx * pivotBars) / pivotBars));
+      const smoothU =
+        rawU * smoothLinWeight + ((1 - Math.cos(rawU * Math.PI)) * 0.5) * (1 - smoothLinWeight);
+      const fromLvl = getRangingPivot(pIdx);
+      const toLvl = getRangingPivot(pIdx + 1);
+      const microRetrace =
+        Math.sin(rawU * Math.PI * microFreq + hashUnit(symSeed, 1504, pIdx) * Math.PI) *
+        0.06 *
+        Math.sin(Math.PI * rawU);
+      return fromLvl + (toLvl - fromLvl) * smoothU + microRetrace;
+    };
+
+    const sampleMacroAt = (relPos: number): number =>
+      sampleStructurePoint(relPos) * 0.54 +
+      (sampleStructurePoint(relPos - 1) + sampleStructurePoint(relPos + 1)) * 0.23;
+
+    let baseCenter = asset.basePrice;
     let idx0 = 0;
     if (t0 > 0) {
       const t015s = t0 / (SEC_15S * 1000);
       idx0 = Math.floor(t015s);
       const f0 = t015s - idx0;
-      rangeCenter =
+      baseCenter =
         getRawUnscaled15sPrice(symbol, idx0) * (1 - f0) +
         getRawUnscaled15sPrice(symbol, idx0 + 1) * f0;
     }
 
-    const halfBand = unitVol * 7.2 * sizeScale * smoothWeights.ampScale;
+    const halfBand = unitVol * 7.2 * bandMult * sizeScale * smoothWeights.ampScale;
     const relBar = t0 > 0 ? bar15sIdx - idx0 : bar15sIdx;
-
-    // 10-pivot horizontal Support <-> Resistance structure:
-    // HH/HL climb into Resistance double-top, then LL/LH drop into Support double-bottom.
-    const BASE_PIVOTS: readonly number[] = [
-      -0.96, // 0: Support bounce (lower boundary)
-      -0.18, // 1: Impulse up
-      -0.52, // 2: Higher Low (HL)
-      0.96,  // 3: Resistance rejection (upper boundary)
-      0.46,  // 4: Pullback off resistance
-      0.90,  // 5: Double-top retest at Resistance
-      0.08,  // 6: Impulse down
-      0.48,  // 7: Lower High (LH)
-      -0.90, // 8: Support retest (double-bottom)
-      -0.42, // 9: Bounce pullback before next leg
-    ];
-    const PIVOT_BARS = 10; // ~2.5 min per leg (~25 min full S/R cycle; crisp on 15s, 1m, and 5m)
-
-    const getRangingPivot = (pIdx: number): number => {
-      if (t0 > 0 && pIdx === 0) return 0; // Exact seamless center anchor at t0
-      const slot = ((pIdx % BASE_PIVOTS.length) + BASE_PIVOTS.length) % BASE_PIVOTS.length;
-      const base = BASE_PIVOTS[slot];
-      const jitter = (hashUnit(symSeed, 1501, pIdx) * 2 - 1) * 0.08;
-      const val = base + jitter;
-      // Rare tiny wick poke past Resistance/Support (~1.02..1.05) before immediate rejection
-      const fakeout =
-        (slot === 3 || slot === 0) && hashUnit(symSeed, 1503, pIdx) > 0.7
-          ? Math.sign(base) * 0.06
-          : 0;
-      return Math.max(-1.04, Math.min(1.04, val + fakeout));
-    };
-
-    const sampleStructurePoint = (posBar: number): number => {
-      const pIdx = Math.floor(posBar / PIVOT_BARS);
-      const rawU = Math.max(0, Math.min(1, (posBar - pIdx * PIVOT_BARS) / PIVOT_BARS));
-      const smoothU = rawU * 0.56 + ((1 - Math.cos(rawU * Math.PI)) * 0.5) * 0.44;
-      const fromLvl = getRangingPivot(pIdx);
-      const toLvl = getRangingPivot(pIdx + 1);
-      const microRetrace =
-        Math.sin(rawU * Math.PI * 2 + hashUnit(symSeed, 1504, pIdx) * Math.PI) *
-        0.055 *
-        Math.sin(Math.PI * rawU);
-      return fromLvl + (toLvl - fromLvl) * smoothU + microRetrace;
-    };
-
-    const macroVal =
-      sampleStructurePoint(relBar) * 0.54 +
-      (sampleStructurePoint(relBar - 1) + sampleStructurePoint(relBar + 1)) * 0.23;
+    // Shift channel center by -sampleMacroAt(0) at t0 so every pair stays seamlessly anchored at t0
+    // WITHOUT forcing all pairs into the same phase!
+    const anchorHalfBand =
+      unitVol *
+      7.2 *
+      bandMult *
+      getEffectiveSizeScale(control.candleSizeMode, t0 > 0 ? t0 : barMs, t0) *
+      smoothWeights.ampScale;
+    const rangeCenter = t0 > 0 ? baseCenter - sampleMacroAt(0) * anchorHalfBand : baseCenter;
+    const macroVal = sampleMacroAt(relBar);
 
     // Subtle organic green/red micro-texture clamped tightly so S/R lines remain crisp & horizontal
     const baseDeviation = (smoothedRaw - linear15m) * effectiveWaveScale * 0.9;
