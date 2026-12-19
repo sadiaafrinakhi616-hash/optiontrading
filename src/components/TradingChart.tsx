@@ -258,6 +258,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
   const [seriesVersion, setSeriesVersion] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
+  const symbolTfKey = `${selectedSymbol}:${timeframe}`;
+  const [loadedSymbolTfKey, setLoadedSymbolTfKey] = useState<string>('');
+  const activeSymbolTfKeyRef = useRef(symbolTfKey);
+  activeSymbolTfKeyRef.current = symbolTfKey;
+  const loadedSymbolTfKeyRef = useRef<string>('');
+  const effectiveLoading = isLoading || loadedSymbolTfKey !== symbolTfKey;
+  const effectiveLoadingRef = useRef(effectiveLoading);
+  effectiveLoadingRef.current = effectiveLoading;
   const [chartViewMode, setChartViewMode] = useState<'interactive' | 'tradingview'>('interactive');
   const [showSupportResistance, setShowSupportResistance] = useState(true);
   const [candleCount, setCandleCount] = useState(0);
@@ -338,8 +346,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   activeTradesForSymbolRef.current = activeTradesForSymbol;
   const intervalSecondsRef = useRef(intervalSeconds);
   intervalSecondsRef.current = intervalSeconds;
-  const isLoadingRef = useRef(isLoading);
-  isLoadingRef.current = isLoading;
+  const isLoadingRef = useRef(effectiveLoading);
+  isLoadingRef.current = effectiveLoading;
   const isLightThemeRef = useRef(isLightTheme);
   isLightThemeRef.current = isLightTheme;
 
@@ -923,17 +931,33 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     let fallbackTimerId: number | null = null;
     let externalPollTimerId: number | null = null;
     let activeAbort: AbortController | null = null;
+    let revealFrameId: number | null = null;
     let usedClientFallback = false;
     let streamSupportedFromServer = true;
+    const expectedKey = `${selectedSymbol}:${timeframe}`;
 
     // Reset per-symbol state & clear previous pair's visual geometry BEFORE applying new decimals
     // so switching pairs (e.g. EUR/USD 1.08 -> USD/JPY 159.42) never flashes distorted candles or stale lines.
+    loadedSymbolTfKeyRef.current = '';
+    setLoadedSymbolTfKey('');
     loadedControlSigRef.current = null;
     resyncInFlightRef.current = false;
     lastResyncAtRef.current = 0;
     candlesRef.current = [];
     haCandlesRef.current = [];
     rawCandleMapRef.current.clear();
+    for (const boxEl of [
+      swingHighBoxRef.current,
+      swingLowBoxRef.current,
+      candleTimerBoxRef.current,
+      beginLabelRef.current,
+      endLabelRef.current,
+    ]) {
+      if (boxEl) {
+        boxEl.dataset.lastDisplay = 'none';
+        boxEl.style.display = 'none';
+      }
+    }
     for (const existing of srLinesRef.current) {
       try {
         series.removePriceLine(existing);
@@ -942,7 +966,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
     srLinesRef.current = [];
-    entriesPrimitiveRef.current?.updateProps({ candles: [], isLoading: true }, true);
+    entriesPrimitiveRef.current?.updateProps({ trades: [], candles: [], isLoading: true }, true);
     syncSeriesFullData(series, seriesKindRef.current, []);
     setCandleCount(0);
     setLatestBar(null);
@@ -1011,7 +1035,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     reloadCandlesRef.current = scheduleAtomicResync;
 
     const pushLiveBarToSeries = (bar: Candle, incomingControlSig?: string) => {
-      if (cancelled || !seriesRef.current) return;
+      if (
+        cancelled ||
+        !seriesRef.current ||
+        activeSymbolTfKeyRef.current !== expectedKey ||
+        loadedSymbolTfKeyRef.current !== expectedKey
+      ) {
+        return;
+      }
       const prevCandles = candlesRef.current;
       const prevLast = prevCandles.length > 0 ? prevCandles[prevCandles.length - 1] : null;
       const prevLastTime = prevLast ? prevLast.time : 0;
@@ -1111,9 +1142,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
 
     const applyLoadedCandles = (loaded: Candle[]) => {
-      if (cancelled || !seriesRef.current) return;
+      if (cancelled || !seriesRef.current || activeSymbolTfKeyRef.current !== expectedKey) return;
       candlesRef.current = loaded;
-      entriesPrimitiveRef.current?.updateProps({ candles: loaded }, false);
+      entriesPrimitiveRef.current?.updateProps(
+        { trades: activeTradesForSymbolRef.current, candles: loaded, isLoading: false },
+        false
+      );
       syncSeriesFullData(seriesRef.current, seriesKindRef.current, loaded);
       chartApiRef.current?.priceScale('right').applyOptions({ autoScale: true });
 
@@ -1141,8 +1175,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         setLatestBar(last);
         onLivePriceRef.current(selectedSymbol, last.close);
       }
+      loadedSymbolTfKeyRef.current = expectedKey;
       entriesPrimitiveRef.current?.requestUpdate();
     };
+
+    const waitOnePaintFrame = () =>
+      new Promise<void>((resolve) => {
+        if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+          resolve();
+          return;
+        }
+        revealFrameId = window.requestAnimationFrame(() => {
+          revealFrameId = null;
+          resolve();
+        });
+      });
 
     async function loadInitialCandles() {
       setIsLoading(true);
@@ -1183,6 +1230,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                   )
                 : null;
           applyLoadedCandles(parsed.data.candles);
+          await waitOnePaintFrame();
           return;
         }
         usedClientFallback = true;
@@ -1200,6 +1248,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
           )
         );
+        await waitOnePaintFrame();
       } catch {
         if (!cancelled && seriesRef.current) {
           usedClientFallback = true;
@@ -1216,9 +1265,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
             )
           );
+          await waitOnePaintFrame();
         }
       } finally {
-        if (!cancelled) setIsLoading(false);
+        if (!cancelled) {
+          setLoadedSymbolTfKey(expectedKey);
+          setIsLoading(false);
+        }
       }
     }
 
@@ -1385,6 +1438,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     return () => {
       cancelled = true;
+      if (revealFrameId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(revealFrameId);
+        revealFrameId = null;
+      }
       if (activeAbort) {
         activeAbort.abort();
         activeAbort = null;
@@ -1432,7 +1489,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     srLinesRef.current = [];
 
-    if (!showSupportResistance || isLoading || candlesRef.current.length < 10) {
+    if (!showSupportResistance || effectiveLoading || candlesRef.current.length < 10) {
       return;
     }
 
@@ -1466,7 +1523,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
 
     srLinesRef.current = created;
-  }, [showSupportResistance, isLoading, selectedSymbol, timeframe, candleCount, seriesVersion]);
+  }, [showSupportResistance, effectiveLoading, selectedSymbol, timeframe, candleCount, seriesVersion]);
 
   // Imperatively sync HTML timer, labels, and swing badges in lockstep with the canvas paint frame
   const syncHtmlHudFromFrame = useCallback(
@@ -1520,7 +1577,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       const plotRightLimitLocal = Math.max(80, snapshot.paneWidth - 2);
       const showTimer =
-        !isLoading &&
+        !effectiveLoadingRef.current &&
         snapshot.latestBarX !== null &&
         snapshot.livePriceY !== null &&
         snapshot.latestBarX >= 12 &&
@@ -1595,7 +1652,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       let showSwingHigh = false;
       let showSwingLow = false;
 
-      if (!isLoading && logicalRange && candles.length >= 6) {
+      if (!effectiveLoadingRef.current && logicalRange && candles.length >= 6) {
         const extremes = findVisibleSwingExtremes(candles, logicalRange.from, logicalRange.to);
         if (extremes.high) {
           const hx = chart.timeScale().timeToCoordinate(extremes.high.time as UTCTimestamp);
@@ -1664,7 +1721,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         applyDomBox(swingLowBoxRef.current, false);
       }
     },
-    [isLoading, selectedSymbol]
+    [selectedSymbol]
   );
 
   syncHtmlHudFnRef.current = syncHtmlHudFromFrame;
@@ -1672,20 +1729,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   useEffect(() => {
     entriesPrimitiveRef.current?.updateProps(
       {
-        trades: activeTradesForSymbol,
-        candles: candlesRef.current,
+        trades: effectiveLoading ? [] : activeTradesForSymbol,
+        candles: effectiveLoading ? [] : candlesRef.current,
         intervalSeconds,
-        isLoading,
+        isLoading: effectiveLoading,
         isLightTheme,
         onFrameSync: (snapshot) => syncHtmlHudFnRef.current(snapshot),
       },
       true
     );
-  }, [activeTradesForSymbol, intervalSeconds, isLightTheme, isLoading, seriesVersion]);
+  }, [activeTradesForSymbol, intervalSeconds, isLightTheme, effectiveLoading, seriesVersion]);
 
   const clockZoneLabel = formatUtcOffsetTag(timezoneOffsetMinutes);
-  const displayBar = hoveredBar ?? latestBar;
-  const livePrice = latestBar?.close ?? quotes[selectedSymbol]?.price ?? 0;
+  const displayBar = effectiveLoading ? null : hoveredBar ?? latestBar;
+  const livePrice =
+    (!effectiveLoading ? latestBar?.close : null) ?? quotes[selectedSymbol]?.price ?? 0;
 
   const plotRightLimit = Math.max(80, geometryRef.current.width - 70);
   const plotBottomLimit = Math.max(80, geometryRef.current.height - 26);
@@ -3468,7 +3526,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           ))}
         </div>
 
-        {isScrolledBack && !isLoading && (
+        {isScrolledBack && !effectiveLoading && (
           <button
             type="button"
             onClick={handleResetView}
@@ -3505,9 +3563,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           </div>
         )}
 
-        {isLoading && !showOfficialTvWidget && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[#090d12]/80 z-10">
-            <div className="text-xs font-medium text-slate-300">
+        {effectiveLoading && !showOfficialTvWidget && (
+          <div
+            className={`absolute inset-0 flex items-center justify-center z-10 ${
+              isLightTheme ? 'bg-[#f8fafc]' : 'bg-[#090d12]'
+            }`}
+          >
+            <div className={`text-xs font-medium ${isLightTheme ? 'text-slate-600' : 'text-slate-300'}`}>
               Loading {currentAsset.pair} market data...
             </div>
           </div>

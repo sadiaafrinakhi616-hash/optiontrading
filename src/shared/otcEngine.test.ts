@@ -10,6 +10,7 @@ import {
   computeNextOtcPrice,
   getMaxSafeOtcBarJump,
   getQuotexTickBounds,
+  inspectAutoMixedPatternAtMs,
   inspectSrtrStructureAtMs,
   resolveActiveRegimePhase,
   resolveLedgerSettlementPrice,
@@ -1430,6 +1431,167 @@ test('all 9 OTC markets produce independent, distinct RANGING structures (not sy
     }
   }
 });
+
+test('AUTO_MIXED cycles through all 11 Reversal and Continuation chart patterns smoothly and independently across all 9 OTC pairs', () => {
+  const t0 = 1_797_700_000_000;
+  const ctrlBase = {
+    ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+    marketPattern: 'AUTO_MIXED' as const,
+    controlMode: 'NEUTRAL' as const,
+    smoothnessMode: 'SMOOTH' as const,
+    candleSizeMode: 'REALISTIC' as const,
+    srtrMode: true,
+    controlUpdatedAt: t0,
+    carryOffset: 0,
+  };
+
+  // 1. All 11 textbook patterns appear over a full 12-episode cycle (~5.5h) with seamless transitions
+  const seenPatterns = new Set<string>();
+  const epFirstWindow = new Map<string, { startMs: number; endMs: number }>();
+  let prevPat = '';
+  let curStartMs = t0;
+  for (let m = 0; m < 360; m += 1) {
+    const ms = t0 + m * 60_000;
+    const snap = inspectAutoMixedPatternAtMs('EURUSD_OTC', ms, t0);
+    seenPatterns.add(snap.pattern);
+    if (snap.pattern !== prevPat) {
+      if (prevPat && !epFirstWindow.has(prevPat)) {
+        epFirstWindow.set(prevPat, { startMs: curStartMs, endMs: ms });
+      }
+      prevPat = snap.pattern;
+      curStartMs = ms;
+    }
+  }
+  const expectedAll11 = [
+    'DOUBLE_TOP',
+    'HEAD_AND_SHOULDERS',
+    'RISING_WEDGE',
+    'DOUBLE_BOTTOM',
+    'INVERSE_HEAD_AND_SHOULDERS',
+    'FALLING_WEDGE_REV',
+    'FALLING_WEDGE_CONT',
+    'BULLISH_RECTANGLE',
+    'BEARISH_RECTANGLE',
+    'BULLISH_PENNANT',
+    'BEARISH_PENNANT',
+  ];
+  for (const p of expectedAll11) {
+    assert.ok(seenPatterns.has(p), `Expected AUTO_MIXED to generate chart pattern ${p}`);
+  }
+
+  // 2. Verify geometric structure in generated 1m candles for key reversal & continuation patterns
+  const getWindowCandles = (pat: string) => {
+    const win = epFirstWindow.get(pat);
+    assert.ok(win, `Missing window for ${pat}`);
+    const mins = Math.max(20, Math.round((win.endMs - win.startMs) / 60_000));
+    return buildDeterministicOtcCandles({
+      symbol: 'EURUSD_OTC',
+      timeframe: '1m',
+      count: mins,
+      nowMs: win.endMs - 10_000,
+      control: ctrlBase,
+    });
+  };
+
+  // Head & Shoulders: center third high exceeds both outer thirds, breaking down below center/start
+  const hsBars = getWindowCandles('HEAD_AND_SHOULDERS');
+  const hsN = hsBars.length;
+  const maxSliceHigh = (bars: typeof hsBars) => Math.max(...bars.map((b) => b.high));
+  const minSliceLow = (bars: typeof hsBars) => Math.min(...bars.map((b) => b.low));
+  const leftShoulderH = maxSliceHigh(hsBars.slice(Math.floor(hsN * 0.14), Math.floor(hsN * 0.34)));
+  const headH = maxSliceHigh(hsBars.slice(Math.floor(hsN * 0.36), Math.floor(hsN * 0.62)));
+  const rightShoulderH = maxSliceHigh(hsBars.slice(Math.floor(hsN * 0.64), Math.floor(hsN * 0.84)));
+  assert.ok(
+    headH > leftShoulderH && headH > rightShoulderH,
+    `Expected H&S head (${headH}) higher than shoulders (L=${leftShoulderH}, R=${rightShoulderH})`
+  );
+  assert.ok(
+    hsBars[hsBars.length - 1].close < headH - 0.00025,
+    `Expected H&S breakdown below head: close=${hsBars[hsBars.length - 1].close}, head=${headH}`
+  );
+
+  // Inverse Head & Shoulders: center head clearly lower than both shoulders, breaking up
+  const ihsBars = getWindowCandles('INVERSE_HEAD_AND_SHOULDERS');
+  const ihsN = ihsBars.length;
+  const leftInvL = minSliceLow(ihsBars.slice(Math.floor(ihsN * 0.14), Math.floor(ihsN * 0.34)));
+  const headInvL = minSliceLow(ihsBars.slice(Math.floor(ihsN * 0.36), Math.floor(ihsN * 0.62)));
+  const rightInvL = minSliceLow(ihsBars.slice(Math.floor(ihsN * 0.64), Math.floor(ihsN * 0.84)));
+  assert.ok(
+    headInvL < leftInvL && headInvL < rightInvL,
+    `Expected Inverse H&S head (${headInvL}) lower than shoulders (L=${leftInvL}, R=${rightInvL})`
+  );
+  assert.ok(
+    ihsBars[ihsBars.length - 1].close > headInvL + 0.00025,
+    `Expected Inverse H&S breakout above head: close=${ihsBars[ihsBars.length - 1].close}, head=${headInvL}`
+  );
+
+  // Double Top: two upper peaks followed by breakdown
+  const dtBars = getWindowCandles('DOUBLE_TOP');
+  const dtN = dtBars.length;
+  const dtPeak1 = maxSliceHigh(dtBars.slice(Math.floor(dtN * 0.20), Math.floor(dtN * 0.42)));
+  const dtNeck = minSliceLow(dtBars.slice(Math.floor(dtN * 0.36), Math.floor(dtN * 0.56)));
+  const dtPeak2 = maxSliceHigh(dtBars.slice(Math.floor(dtN * 0.48), Math.floor(dtN * 0.68)));
+  assert.ok(
+    dtPeak1 > dtNeck && dtPeak2 > dtNeck && dtBars[dtBars.length - 1].close < dtNeck,
+    `Expected Double Top peaks above neckline (${dtNeck}) and breakdown: p1=${dtPeak1}, p2=${dtPeak2}, end=${dtBars[dtBars.length - 1].close}`
+  );
+
+  // Bullish Rectangle: start low, mid consolidation box, breaks higher
+  const brBars = getWindowCandles('BULLISH_RECTANGLE');
+  assert.ok(
+    brBars[brBars.length - 1].close > brBars[0].open + 0.0002,
+    `Expected BULLISH_RECTANGLE continuation upward: open=${brBars[0].open}, close=${brBars[brBars.length - 1].close}`
+  );
+
+  // 3. All 9 OTC pairs under AUTO_MIXED show diverse patterns simultaneously and remain decorrelated
+  const activePatternsNow = new Set(
+    OTC_SYMBOLS.map((sym) => inspectAutoMixedPatternAtMs(sym, t0 + 42 * 60_000, t0).pattern)
+  );
+  assert.ok(
+    activePatternsNow.size >= 5,
+    `Expected >= 5 distinct chart patterns simultaneously across 9 OTC pairs, got ${activePatternsNow.size}`
+  );
+
+  const seriesBySym: Record<string, number[]> = {};
+  for (const sym of OTC_SYMBOLS) {
+    const bars = buildDeterministicOtcCandles({
+      symbol: sym,
+      timeframe: '1m',
+      count: 140,
+      nowMs: t0 + 90 * 60_000,
+      control: {
+        ...DEFAULT_OTC_CONTROLS[sym],
+        marketPattern: 'AUTO_MIXED',
+        controlMode: 'NEUTRAL',
+        smoothnessMode: 'SMOOTH',
+        candleSizeMode: 'REALISTIC',
+        srtrMode: true,
+        controlUpdatedAt: t0,
+        carryOffset: 0,
+      },
+    });
+    const closes = bars.map((b) => b.close);
+    const mean = closes.reduce((a, b) => a + b, 0) / closes.length;
+    const std = Math.sqrt(closes.reduce((a, b) => a + (b - mean) ** 2, 0) / closes.length) || 1;
+    seriesBySym[sym] = closes.map((c) => (c - mean) / std);
+  }
+  const corr = (a: number[], b: number[]): number => {
+    const n = Math.min(a.length, b.length);
+    let sum = 0;
+    for (let i = 0; i < n; i += 1) sum += a[i] * b[i];
+    return sum / n;
+  };
+  for (let i = 0; i < OTC_SYMBOLS.length; i += 1) {
+    for (let j = i + 1; j < OTC_SYMBOLS.length; j += 1) {
+      const r = Math.abs(corr(seriesBySym[OTC_SYMBOLS[i]], seriesBySym[OTC_SYMBOLS[j]]));
+      assert.ok(
+        r < 0.72,
+        `Expected ${OTC_SYMBOLS[i]} and ${OTC_SYMBOLS[j]} independent chart patterns in AUTO_MIXED, got |corr|=${r.toFixed(3)}`
+      );
+    }
+  }
+});
+
 
 
 

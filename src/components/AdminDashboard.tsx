@@ -5421,7 +5421,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           onClick={() =>
                             void handlePatchAllOtcControls(
                               { marketPattern: 'AUTO_MIXED' },
-                              'All OTC markets reset to Auto Mixed cycle.'
+                              'All OTC markets set to Auto Mixed (Reversal & Continuation chart patterns).'
                             )
                           }
                           className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${

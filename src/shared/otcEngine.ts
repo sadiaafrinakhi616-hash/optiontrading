@@ -1204,6 +1204,399 @@ export function inspectSrtrStructureAtMs(
   };
 }
 
+export type AutoMixedChartPatternKind =
+  | 'DOUBLE_TOP'
+  | 'HEAD_AND_SHOULDERS'
+  | 'RISING_WEDGE'
+  | 'DOUBLE_BOTTOM'
+  | 'INVERSE_HEAD_AND_SHOULDERS'
+  | 'FALLING_WEDGE_REV'
+  | 'FALLING_WEDGE_CONT'
+  | 'BULLISH_RECTANGLE'
+  | 'BEARISH_RECTANGLE'
+  | 'BULLISH_PENNANT'
+  | 'BEARISH_PENNANT';
+
+export interface AutoMixedPatternSnapshot {
+  episodeIndex: number;
+  pattern: AutoMixedChartPatternKind;
+  category: 'REVERSAL' | 'CONTINUATION';
+  bias: 'BULLISH' | 'BEARISH';
+  episodeProgress: number;
+  normalizedY: number;
+  phase: 'LEAD_IN' | 'STRUCTURE' | 'BREAKOUT';
+}
+
+interface AutoMixedPatternSpec {
+  category: 'REVERSAL' | 'CONTINUATION';
+  bias: 'BULLISH' | 'BEARISH';
+  startSide: 'L' | 'H';
+  endSide: 'L' | 'H';
+  waypoints: readonly (readonly [number, number])[];
+}
+
+const AUTO_MIXED_PATTERN_SPECS: Record<AutoMixedChartPatternKind, AutoMixedPatternSpec> = {
+  // Reversal Patterns (Bearish)
+  DOUBLE_TOP: {
+    category: 'REVERSAL',
+    bias: 'BEARISH',
+    startSide: 'L',
+    endSide: 'L',
+    waypoints: [
+      [0.0, -0.86],
+      [0.10, 0.12],
+      [0.18, -0.10],
+      [0.30, 0.98],
+      [0.44, -0.06],
+      [0.58, 0.96],
+      [0.72, -0.10],
+      [0.85, -0.50],
+      [1.0, -0.86],
+    ],
+  },
+  HEAD_AND_SHOULDERS: {
+    category: 'REVERSAL',
+    bias: 'BEARISH',
+    startSide: 'L',
+    endSide: 'L',
+    waypoints: [
+      [0.0, -0.86],
+      [0.10, -0.08],
+      [0.22, 0.56],
+      [0.34, -0.10],
+      [0.48, 1.04],
+      [0.62, -0.10],
+      [0.74, 0.56],
+      [0.86, -0.16],
+      [1.0, -0.86],
+    ],
+  },
+  RISING_WEDGE: {
+    category: 'REVERSAL',
+    bias: 'BEARISH',
+    startSide: 'L',
+    endSide: 'L',
+    waypoints: [
+      [0.0, -0.86],
+      [0.12, 0.02],
+      [0.24, 0.62],
+      [0.35, -0.06],
+      [0.46, 0.78],
+      [0.57, 0.28],
+      [0.68, 0.94],
+      [0.77, 0.56],
+      [0.88, -0.18],
+      [1.0, -0.86],
+    ],
+  },
+  // Reversal Patterns (Bullish)
+  DOUBLE_BOTTOM: {
+    category: 'REVERSAL',
+    bias: 'BULLISH',
+    startSide: 'H',
+    endSide: 'H',
+    waypoints: [
+      [0.0, 0.86],
+      [0.10, -0.12],
+      [0.18, 0.10],
+      [0.30, -0.98],
+      [0.44, 0.06],
+      [0.58, -0.96],
+      [0.72, 0.10],
+      [0.85, 0.50],
+      [1.0, 0.86],
+    ],
+  },
+  INVERSE_HEAD_AND_SHOULDERS: {
+    category: 'REVERSAL',
+    bias: 'BULLISH',
+    startSide: 'H',
+    endSide: 'H',
+    waypoints: [
+      [0.0, 0.86],
+      [0.10, 0.08],
+      [0.22, -0.56],
+      [0.34, 0.10],
+      [0.48, -1.04],
+      [0.62, 0.10],
+      [0.74, -0.56],
+      [0.86, 0.16],
+      [1.0, 0.86],
+    ],
+  },
+  FALLING_WEDGE_REV: {
+    category: 'REVERSAL',
+    bias: 'BULLISH',
+    startSide: 'H',
+    endSide: 'H',
+    waypoints: [
+      [0.0, 0.86],
+      [0.12, -0.02],
+      [0.24, -0.62],
+      [0.35, 0.06],
+      [0.46, -0.78],
+      [0.57, -0.28],
+      [0.68, -0.94],
+      [0.77, -0.56],
+      [0.88, 0.18],
+      [1.0, 0.86],
+    ],
+  },
+  // Continuation Patterns
+  FALLING_WEDGE_CONT: {
+    category: 'CONTINUATION',
+    bias: 'BULLISH',
+    startSide: 'L',
+    endSide: 'H',
+    waypoints: [
+      [0.0, -0.86],
+      [0.12, -0.10],
+      [0.24, 0.62],
+      [0.35, -0.02],
+      [0.46, 0.44],
+      [0.57, -0.20],
+      [0.68, 0.26],
+      [0.77, -0.34],
+      [0.89, 0.34],
+      [1.0, 0.86],
+    ],
+  },
+  BULLISH_RECTANGLE: {
+    category: 'CONTINUATION',
+    bias: 'BULLISH',
+    startSide: 'L',
+    endSide: 'H',
+    waypoints: [
+      [0.0, -0.86],
+      [0.12, -0.12],
+      [0.24, 0.58],
+      [0.36, -0.08],
+      [0.48, 0.56],
+      [0.60, -0.08],
+      [0.72, 0.58],
+      [0.82, -0.04],
+      [0.91, 0.48],
+      [1.0, 0.86],
+    ],
+  },
+  BEARISH_RECTANGLE: {
+    category: 'CONTINUATION',
+    bias: 'BEARISH',
+    startSide: 'H',
+    endSide: 'L',
+    waypoints: [
+      [0.0, 0.86],
+      [0.12, 0.12],
+      [0.24, -0.58],
+      [0.36, 0.08],
+      [0.48, -0.56],
+      [0.60, 0.08],
+      [0.72, -0.58],
+      [0.82, 0.04],
+      [0.91, -0.48],
+      [1.0, -0.86],
+    ],
+  },
+  BULLISH_PENNANT: {
+    category: 'CONTINUATION',
+    bias: 'BULLISH',
+    startSide: 'L',
+    endSide: 'H',
+    waypoints: [
+      [0.0, -0.86],
+      [0.12, -0.08],
+      [0.24, 0.66],
+      [0.36, -0.14],
+      [0.48, 0.48],
+      [0.60, 0.02],
+      [0.71, 0.34],
+      [0.80, 0.12],
+      [0.90, 0.52],
+      [1.0, 0.86],
+    ],
+  },
+  BEARISH_PENNANT: {
+    category: 'CONTINUATION',
+    bias: 'BEARISH',
+    startSide: 'H',
+    endSide: 'L',
+    waypoints: [
+      [0.0, 0.86],
+      [0.12, 0.08],
+      [0.24, -0.66],
+      [0.36, 0.14],
+      [0.48, -0.48],
+      [0.60, -0.02],
+      [0.71, -0.34],
+      [0.80, -0.12],
+      [0.90, -0.52],
+      [1.0, -0.86],
+    ],
+  },
+};
+
+// Every sequence contains all 11 Reversal & Continuation patterns with seamless L/H boundary handoffs
+const AUTO_MIXED_SEQUENCES: readonly (readonly AutoMixedChartPatternKind[])[] = [
+  [
+    'DOUBLE_TOP',
+    'BULLISH_RECTANGLE',
+    'DOUBLE_BOTTOM',
+    'BEARISH_PENNANT',
+    'HEAD_AND_SHOULDERS',
+    'FALLING_WEDGE_CONT',
+    'INVERSE_HEAD_AND_SHOULDERS',
+    'BEARISH_RECTANGLE',
+    'RISING_WEDGE',
+    'BULLISH_PENNANT',
+    'FALLING_WEDGE_REV',
+    'BEARISH_PENNANT',
+  ],
+  [
+    'HEAD_AND_SHOULDERS',
+    'FALLING_WEDGE_CONT',
+    'DOUBLE_BOTTOM',
+    'BEARISH_RECTANGLE',
+    'RISING_WEDGE',
+    'BULLISH_PENNANT',
+    'INVERSE_HEAD_AND_SHOULDERS',
+    'BEARISH_PENNANT',
+    'DOUBLE_TOP',
+    'BULLISH_RECTANGLE',
+    'FALLING_WEDGE_REV',
+    'BEARISH_RECTANGLE',
+  ],
+  [
+    'RISING_WEDGE',
+    'BULLISH_PENNANT',
+    'INVERSE_HEAD_AND_SHOULDERS',
+    'BEARISH_PENNANT',
+    'DOUBLE_TOP',
+    'FALLING_WEDGE_CONT',
+    'FALLING_WEDGE_REV',
+    'BEARISH_RECTANGLE',
+    'HEAD_AND_SHOULDERS',
+    'BULLISH_RECTANGLE',
+    'DOUBLE_BOTTOM',
+    'BEARISH_RECTANGLE',
+  ],
+];
+
+const AUTO_MIXED_SYMBOL_PROFILES: Partial<
+  Record<
+    AssetSymbol,
+    {
+      seqIdx: number;
+      episodeOffset: number;
+      episodeBars: number;
+      phaseFrac: number;
+      bandMult: number;
+    }
+  >
+> = {
+  EURUSD_OTC: { seqIdx: 0, episodeOffset: 0, episodeBars: 108, phaseFrac: 0.08, bandMult: 0.96 },
+  GBPUSD_OTC: { seqIdx: 1, episodeOffset: 2, episodeBars: 116, phaseFrac: 0.43, bandMult: 1.06 },
+  USDJPY_OTC: { seqIdx: 2, episodeOffset: 4, episodeBars: 104, phaseFrac: 0.71, bandMult: 1.10 },
+  EURJPY_OTC: { seqIdx: 0, episodeOffset: 6, episodeBars: 120, phaseFrac: 0.27, bandMult: 0.92 },
+  CADJPY_OTC: { seqIdx: 1, episodeOffset: 8, episodeBars: 112, phaseFrac: 0.59, bandMult: 1.02 },
+  USDCAD_OTC: { seqIdx: 2, episodeOffset: 10, episodeBars: 124, phaseFrac: 0.84, bandMult: 1.08 },
+  EURCAD_OTC: { seqIdx: 0, episodeOffset: 3, episodeBars: 100, phaseFrac: 0.19, bandMult: 0.90 },
+  USDBRL_OTC: { seqIdx: 1, episodeOffset: 7, episodeBars: 114, phaseFrac: 0.52, bandMult: 1.04 },
+  USDMXN_OTC: { seqIdx: 2, episodeOffset: 1, episodeBars: 118, phaseFrac: 0.66, bandMult: 0.98 },
+};
+
+function getAutoMixedProfile(symbol: AssetSymbol): {
+  seq: readonly AutoMixedChartPatternKind[];
+  episodeOffset: number;
+  episodeBars: number;
+  phaseOffset: number;
+  bandMult: number;
+} {
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const p = AUTO_MIXED_SYMBOL_PROFILES[symbol];
+  const seqIdx = p ? p.seqIdx : Math.floor(hashUnit(symSeed, 1801, 1) * AUTO_MIXED_SEQUENCES.length);
+  const seq = AUTO_MIXED_SEQUENCES[seqIdx % AUTO_MIXED_SEQUENCES.length];
+  const episodeOffset = p ? p.episodeOffset : Math.floor(hashUnit(symSeed, 1807, 2) * seq.length);
+  const episodeBars = p ? p.episodeBars : 104 + Math.floor(hashUnit(symSeed, 1811, 3) * 20);
+  const phaseFrac = p ? p.phaseFrac : hashUnit(symSeed, 1817, 4);
+  const phaseOffset = Math.floor(phaseFrac * episodeBars);
+  const bandMult = p ? p.bandMult : 0.92 + hashUnit(symSeed, 1819, 5) * 0.18;
+  return { seq, episodeOffset, episodeBars, phaseOffset, bandMult };
+}
+
+function sampleAutoMixedRawAtRelBar(
+  symbol: AssetSymbol,
+  relBar: number
+): {
+  episodeIndex: number;
+  pattern: AutoMixedChartPatternKind;
+  u: number;
+  val: number;
+} {
+  const symSeed = getDeterministicSymbolSeed(symbol);
+  const { seq, episodeOffset, episodeBars, phaseOffset } = getAutoMixedProfile(symbol);
+  const shiftedPos = relBar + phaseOffset;
+  const episodeIndex = Math.floor(shiftedPos / episodeBars);
+  const u = Math.max(0, Math.min(0.999999, (shiftedPos - episodeIndex * episodeBars) / episodeBars));
+
+  const seqLen = seq.length;
+  const slot = (((episodeIndex + episodeOffset) % seqLen) + seqLen) % seqLen;
+  const pattern = seq[slot];
+  const wps = AUTO_MIXED_PATTERN_SPECS[pattern].waypoints;
+
+  let segIdx = 0;
+  while (segIdx < wps.length - 2 && u > wps[segIdx + 1][0]) {
+    segIdx += 1;
+  }
+  const [u0, y0] = wps[segIdx];
+  const [u1, y1] = wps[segIdx + 1];
+  const segSpan = Math.max(1e-6, u1 - u0);
+  const segU = Math.max(0, Math.min(1, (u - u0) / segSpan));
+  const smoothSegU = segU * 0.60 + ((1 - Math.cos(segU * Math.PI)) * 0.5) * 0.40;
+
+  const epAmp = 0.95 + hashUnit(symSeed, 1823, episodeIndex) * 0.10;
+  const microWave =
+    Math.sin(segU * Math.PI * 2 + hashUnit(symSeed, 1829, episodeIndex * 13 + segIdx) * Math.PI) *
+    0.03 *
+    Math.sin(Math.PI * segU);
+  const rawY = y0 + (y1 - y0) * smoothSegU;
+  // Scale interior pattern heights cleanly while preserving exact +-0.86 endpoint handoffs
+  const endpointBlend = Math.max(Math.abs(rawY) < 0.01 ? 1 : 0, Math.sin(Math.PI * u));
+  const val = rawY * (1 + (epAmp - 1) * endpointBlend) + microWave;
+  return { episodeIndex, pattern, u, val };
+}
+
+function sampleAutoMixedMacroAtRelBar(symbol: AssetSymbol, relBar: number): number {
+  const c0 = sampleAutoMixedRawAtRelBar(symbol, relBar).val;
+  const cm1 = sampleAutoMixedRawAtRelBar(symbol, relBar - 1).val;
+  const cp1 = sampleAutoMixedRawAtRelBar(symbol, relBar + 1).val;
+  return c0 * 0.56 + (cm1 + cp1) * 0.22;
+}
+
+export function inspectAutoMixedPatternAtMs(
+  symbol: AssetSymbol,
+  evalMs: number,
+  controlUpdatedAt = 0
+): AutoMixedPatternSnapshot {
+  const t0 =
+    typeof controlUpdatedAt === 'number' && Number.isFinite(controlUpdatedAt) && controlUpdatedAt > 0
+      ? controlUpdatedAt
+      : 0;
+  const relBar = t0 > 0 ? (evalMs - t0) / (SEC_15S * 1000) : evalMs / (SEC_15S * 1000);
+  const raw = sampleAutoMixedRawAtRelBar(symbol, relBar);
+  const spec = AUTO_MIXED_PATTERN_SPECS[raw.pattern];
+  const phase: AutoMixedPatternSnapshot['phase'] =
+    raw.u < 0.22 ? 'LEAD_IN' : raw.u < 0.80 ? 'STRUCTURE' : 'BREAKOUT';
+  return {
+    episodeIndex: raw.episodeIndex,
+    pattern: raw.pattern,
+    category: spec.category,
+    bias: spec.bias,
+    episodeProgress: raw.u,
+    normalizedY: sampleAutoMixedMacroAtRelBar(symbol, relBar),
+    phase,
+  };
+}
+
 function getRawAdjusted15sEndpoint(
   symbol: AssetSymbol,
   bar15sIdx: number,
@@ -1404,6 +1797,39 @@ function getRawAdjusted15sEndpoint(
         : rawOffset;
 
     adjusted = rangeCenter + softBoundedOffset;
+  } else if (control.marketPattern === 'AUTO_MIXED') {
+    const asset = ASSET_MAP[symbol];
+    const tickSize = Math.pow(10, -asset.decimals);
+    const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+    const { bandMult } = getAutoMixedProfile(symbol);
+
+    let baseCenter = asset.basePrice;
+    let idx0 = 0;
+    if (t0 > 0) {
+      const t015s = t0 / (SEC_15S * 1000);
+      idx0 = Math.floor(t015s);
+      const f0 = t015s - idx0;
+      baseCenter =
+        getRawUnscaled15sPrice(symbol, idx0) * (1 - f0) +
+        getRawUnscaled15sPrice(symbol, idx0 + 1) * f0;
+    }
+
+    const halfBand = unitVol * 6.2 * bandMult * sizeScale * smoothWeights.ampScale;
+    const anchorHalfBand =
+      unitVol *
+      6.2 *
+      bandMult *
+      getEffectiveSizeScale(control.candleSizeMode, t0 > 0 ? t0 : barMs, t0) *
+      smoothWeights.ampScale;
+    const relBar = t0 > 0 ? bar15sIdx - idx0 : bar15sIdx;
+    const rangeCenter =
+      t0 > 0 ? baseCenter - sampleAutoMixedMacroAtRelBar(symbol, 0) * anchorHalfBand : baseCenter;
+    const macroVal = sampleAutoMixedMacroAtRelBar(symbol, relBar);
+
+    const baseDeviation = (smoothedRaw - linear15m) * effectiveWaveScale * 0.72;
+    const clampedTexture =
+      Math.tanh(baseDeviation / Math.max(halfBand * 0.42, tickSize)) * (halfBand * 0.08);
+    adjusted = rangeCenter + macroVal * halfBand + clampedTexture;
   } else if (t0 > 0 && barMs > t0 && control.marketPattern === 'SIDEWAYS') {
     const t015s = t0 / (SEC_15S * 1000);
     const idx0 = Math.floor(t015s);
@@ -1468,7 +1894,7 @@ function getBase15sEndpointUnmixed(
   const containWeight = (1 - Math.cos(rawContain * Math.PI)) * 0.5;
 
   let shaped = rawAdjusted;
-  if (containWeight > 0) {
+  if (containWeight > 0 && control.marketPattern !== 'AUTO_MIXED') {
     const channelScale = 1.05 * sizeScale;
     const supBound = srtr.supportLevel * channelScale;
     const resBound = srtr.resistanceLevel * channelScale;
@@ -1621,10 +2047,13 @@ function getForwardMixed1mEndpoint(
       : 0;
 
   // Anchor deterministically at the first minute at or after t0 (or an aligned 24h epoch for
-  // RANGING / older anchors so bars before and after t0 stay completely seamless).
+  // RANGING / AUTO_MIXED / older anchors so bars before and after t0 stay completely seamless).
   const rawAnchorM = t0 > 0 ? Math.floor(t0 / 60_000) : Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN;
   const useRollingEpoch =
-    control.marketPattern === 'RANGING' || mIdx - rawAnchorM > MIX_CAP_BARS - 120 || mIdx < rawAnchorM;
+    control.marketPattern === 'RANGING' ||
+    control.marketPattern === 'AUTO_MIXED' ||
+    mIdx - rawAnchorM > MIX_CAP_BARS - 120 ||
+    mIdx < rawAnchorM;
 
   if (!useRollingEpoch) {
     return evalForwardMixed1mBuffer(symbol, mIdx, rawAnchorM, control, t0, carry);
@@ -1707,7 +2136,7 @@ function getBase15sEndpointWithControl(
       ? control.controlUpdatedAt
       : 0;
   const barMs = bar15sIdx * SEC_15S * 1000;
-  if (control.marketPattern !== 'RANGING' && t0 > 0 && barMs <= t0) {
+  if (control.marketPattern !== 'RANGING' && control.marketPattern !== 'AUTO_MIXED' && t0 > 0 && barMs <= t0) {
     return unmixed;
   }
 
@@ -1743,7 +2172,12 @@ function getBase15sEndpointWithControl(
   }
 
   const mixDelta = (interpMixed - interpRaw) + subMicroPull;
-  const ramp = control.marketPattern === 'RANGING' ? 1 : t0 > 0 ? Math.min(1, (barMs - t0) / 30_000) : 1;
+  const ramp =
+    control.marketPattern === 'RANGING' || control.marketPattern === 'AUTO_MIXED'
+      ? 1
+      : t0 > 0
+        ? Math.min(1, (barMs - t0) / 30_000)
+        : 1;
   return unmixed + mixDelta * ramp;
 }
 
