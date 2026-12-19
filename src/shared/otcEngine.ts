@@ -249,38 +249,42 @@ export function computeRegimeStep(params: {
 
   switch (phase) {
     case 'UPTREND': {
-      // Zig-zag ascending swing: impulses up + crisp red pullback candles every few bars
-      const overextendedPull = offset > trendChannel ? -baseVol * 0.45 : 0;
-      const isPullback = counterSwing < -0.38 || (stepIndex % 5 === 3 && counterSwing < 0.35);
-      const baseImpulse = isPullback ? -baseVol * 0.46 : baseVol * 0.72;
-      return baseImpulse + microChop * baseVol * 0.22 + clampedNoise * baseVol * 0.48 + overextendedPull;
+      // Structured Higher High / Higher Low rhythm with frequent red/green mixing (2-3 bar impulse -> 1-2 bar HL pullback)
+      const overextendedPull = offset > trendChannel ? -baseVol * 0.48 : 0;
+      const cyclePos = ((stepIndex % 4) + 4) % 4;
+      const isPullback = cyclePos === 2 || (cyclePos === 3 && counterSwing < 0.25);
+      const baseImpulse = isPullback ? -baseVol * 0.56 : baseVol * 0.84;
+      return baseImpulse + microChop * baseVol * 0.2 + clampedNoise * baseVol * 0.42 + overextendedPull;
     }
     case 'DOWNTREND': {
-      // Zig-zag descending swing: impulses down + crisp green relief bounces every few bars
-      const oversoldBounce = offset < -trendChannel ? baseVol * 0.45 : 0;
-      const isBounce = counterSwing > 0.38 || (stepIndex % 5 === 3 && counterSwing > -0.35);
-      const baseImpulse = isBounce ? baseVol * 0.46 : -baseVol * 0.72;
-      return baseImpulse + microChop * baseVol * 0.22 + clampedNoise * baseVol * 0.48 + oversoldBounce;
+      // Structured Lower Low / Lower High rhythm with frequent red/green mixing (2-3 bar impulse -> 1-2 bar LH bounce)
+      const oversoldBounce = offset < -trendChannel ? baseVol * 0.48 : 0;
+      const cyclePos = ((stepIndex % 4) + 4) % 4;
+      const isBounce = cyclePos === 2 || (cyclePos === 3 && counterSwing > -0.25);
+      const baseImpulse = isBounce ? baseVol * 0.56 : -baseVol * 0.84;
+      return baseImpulse + microChop * baseVol * 0.2 + clampedNoise * baseVol * 0.42 + oversoldBounce;
     }
     case 'RANGING': {
-      // Natural horizontal range-bound price action: smooth multi-bar swings between
-      // resistance (+maxBand) and support (-maxBand) with gentle rejections (no barcode snap).
+      // Horizontal range-bound HH/HL and LL/LH swings between resistance & support
       const maxBand = Math.max(tickSize * 20, baseVol * 12);
       const upperZone = maxBand * 0.82;
       const lowerZone = -maxBand * 0.82;
-      const slowWave = Math.sin(stepIndex * 0.14) * baseVol * 0.42;
-      const centerRestore = (-offset / Math.max(maxBand, tickSize)) * baseVol * 0.22;
+      const macroDir = Math.sin(stepIndex * 0.14) >= 0 ? 1 : -1;
+      const subCycle = ((stepIndex % 5) + 5) % 5;
+      const isPullback = subCycle >= 3;
+      const structuredStep = macroDir * (isPullback ? -baseVol * 0.42 : baseVol * 0.62);
+      const centerRestore = (-offset / Math.max(maxBand, tickSize)) * baseVol * 0.2;
 
       let zoneReject = 0;
       if (offset > upperZone) {
         const excess = Math.min(1.5, (offset - upperZone) / Math.max(maxBand * 0.22, tickSize));
-        zoneReject = -baseVol * (0.28 + 0.36 * excess);
+        zoneReject = -baseVol * (0.34 + 0.36 * excess);
       } else if (offset < lowerZone) {
         const excess = Math.min(1.5, (lowerZone - offset) / Math.max(maxBand * 0.22, tickSize));
-        zoneReject = baseVol * (0.28 + 0.36 * excess);
+        zoneReject = baseVol * (0.34 + 0.36 * excess);
       }
 
-      return slowWave + counterSwing * baseVol * 0.28 + microChop * baseVol * 0.18 + clampedNoise * baseVol * 0.38 + centerRestore + zoneReject;
+      return structuredStep + microChop * baseVol * 0.18 + clampedNoise * baseVol * 0.35 + centerRestore + zoneReject;
     }
     case 'SIDEWAYS':
     default: {
@@ -741,7 +745,7 @@ function getBase6hNodePrice(symbol: AssetSymbol, node6hIdx: number): number {
   const hNext = hashUnit(symSeed, 101, node6hIdx + 1) * 2 - 1;
   const slowWave = hashUnit(symSeed, 202, Math.floor(node6hIdx / 4)) * 2 - 1;
   const smoothed = 0.22 * hPrev + 0.44 * hCurr + 0.22 * hNext + 0.12 * slowWave;
-  return asset.basePrice * (1 + smoothed * 0.0085);
+  return asset.basePrice * (1 + smoothed * 0.0062);
 }
 
 const cache15mBlock = new Map<string, Float64Array>();
@@ -758,7 +762,7 @@ function setBoundedCache(map: Map<string, Float64Array>, key: string, value: Flo
 }
 
 function get15mNodesFor6hBlock(symbol: AssetSymbol, block6hIdx: number): Float64Array {
-  const cacheKey = `${symbol}:6h:v3:${block6hIdx}`;
+  const cacheKey = `${symbol}:6h:v4:${block6hIdx}`;
   const cached = cache15mBlock.get(cacheKey);
   if (cached) return cached;
 
@@ -766,7 +770,7 @@ function get15mNodesFor6hBlock(symbol: AssetSymbol, block6hIdx: number): Float64
   const symSeed = getDeterministicSymbolSeed(symbol);
   const startPrice = getBase6hNodePrice(symbol, block6hIdx);
   const endPrice = getBase6hNodePrice(symbol, block6hIdx + 1);
-  const stepAmp = asset.basePrice * 0.00145;
+  const stepAmp = asset.basePrice * 0.00095;
 
   const cum = new Float64Array(STEPS_15M_PER_6H + 1);
   cum[0] = 0;
@@ -979,28 +983,70 @@ function computeForwardControlDelta(
 
   const rampIn = Math.min(1, dtSec / 24);
   const barsElapsed = dtSec / 15;
-  const organicSwing =
-    Math.sin(dtSec * 0.014) * 0.58 +
-    Math.sin(dtSec * 0.036) * 0.28 +
-    Math.cos(dtSec * 0.068) * 0.14;
+  const symSeed = getDeterministicSymbolSeed(symbol);
+
+  // Market-structure staircase: alternates impulse legs (HH/LL) with 48%-64% retracements (HL/LH)
+  // plus brief mid-impulse micro-pullbacks so trends move in crisp waves, never straight walls.
+  const sampleStructureStaircase = (
+    bars: number,
+    stepGain: number,
+    salt: number
+  ): number => {
+    const legBars = 10; // ~2.5 min per impulse or retracement leg
+    const subIdx = Math.floor(bars / legBars);
+    const rawU = Math.max(0, Math.min(1, (bars - subIdx * legBars) / legBars));
+    // Blend linear + cosine ease to avoid flat tabletop pivots and vertical middles
+    const smoothU = rawU * 0.54 + ((1 - Math.cos(rawU * Math.PI)) * 0.5) * 0.46;
+
+    const getPivotVal = (idx: number): number => {
+      if (idx <= 0) return 0;
+      const cycle = Math.floor(idx / 2);
+      const isPeak = idx % 2 === 1;
+      const hImp = hashUnit(symSeed, salt, cycle);
+      const hRet = hashUnit(symSeed, salt + 17, cycle);
+      const netStep = stepGain * (1.8 + (hImp - 0.5) * 0.4);
+      const baseLow = cycle * netStep;
+      if (!isPeak) {
+        // Higher Low (in UPTREND) / Lower High (in DOWNTREND) — strictly ahead of prior cycle low
+        return Math.max((cycle - 1) * netStep + netStep * 0.28, baseLow - stepGain * (0.48 + hRet * 0.26));
+      }
+      // Higher High (in UPTREND) / Lower Low (in DOWNTREND) — breaks cleanly above prior high
+      const impulseHeight = netStep * (2.05 + hImp * 0.35);
+      return baseLow + impulseHeight;
+    };
+
+    const p0 = getPivotVal(subIdx);
+    const p1 = getPivotVal(subIdx + 1);
+    // Subtle opposite-direction pause inside each impulse leg breaks up monotonic bar runs
+    const legSpan = Math.abs(p1 - p0);
+    const isImpulse = subIdx % 2 === 0;
+    const microPause =
+      isImpulse
+        ? -Math.sin(rawU * Math.PI * 2.5 + hashUnit(symSeed, salt + 31, subIdx) * Math.PI) *
+          legSpan *
+          0.14 *
+          Math.sin(Math.PI * rawU)
+        : 0;
+    return p0 + (p1 - p0) * smoothU + microPause;
+  };
 
   if (control.marketPattern === 'UPTREND') {
-    offset += unitVol * smoothScale * (0.17 * barsElapsed + 1.45 * organicSwing * rampIn);
+    offset += sampleStructureStaircase(barsElapsed, unitVol * smoothScale * 0.88, 1601) * rampIn;
   } else if (control.marketPattern === 'DOWNTREND') {
-    offset -= unitVol * smoothScale * (0.17 * barsElapsed + 1.45 * organicSwing * rampIn);
+    offset -= sampleStructureStaircase(barsElapsed, unitVol * smoothScale * 0.88, 1651) * rampIn;
   } else if (control.marketPattern === 'RANGING') {
-    // Range-bound Support/Resistance oscillation is generated directly in getRawAdjusted15sEndpoint
+    // Horizontal HH/HL & LL/LH range-bound channel is generated directly in getRawAdjusted15sEndpoint
     // so there is zero trend drift added on top of the horizontal channel.
   } else if (control.marketPattern === 'SIDEWAYS') {
     offset += unitVol * smoothScale * 0.85 * Math.sin(dtSec * 0.022) * rampIn;
   }
 
   if (control.controlMode === 'FORCE_UP') {
-    const slopePerBar = unitVol * smoothScale * (0.13 + strength * 0.072);
-    offset += slopePerBar * barsElapsed * rampIn + unitVol * smoothScale * 0.55 * Math.sin(dtSec * 0.044) * rampIn;
+    const forceStep = unitVol * smoothScale * (0.52 + strength * 0.22);
+    offset += sampleStructureStaircase(barsElapsed, forceStep, 1701) * rampIn;
   } else if (control.controlMode === 'FORCE_DOWN') {
-    const slopePerBar = unitVol * smoothScale * (0.13 + strength * 0.072);
-    offset -= slopePerBar * barsElapsed * rampIn + unitVol * smoothScale * 0.55 * Math.sin(dtSec * 0.044) * rampIn;
+    const forceStep = unitVol * smoothScale * (0.52 + strength * 0.22);
+    offset -= sampleStructureStaircase(barsElapsed, forceStep, 1751) * rampIn;
   }
 
   return offset;
@@ -1182,103 +1228,96 @@ function getRawAdjusted15sEndpoint(
   const effectiveWaveScale = sizeScale * smoothWeights.ampScale * patternAmp;
   let adjusted = linear15m + (smoothedRaw - linear15m) * effectiveWaveScale;
 
-  // Natural clean horizontal ranging market (no barcode, no rigid sinewave):
-  // price alternates between Resistance (upper boundary) and Support (lower boundary)
-  // via multi-candle swing legs, pauses in consolidation shelves near boundaries,
-  // mixes organic green/red pullbacks from the base 15s walk, and allows rare tiny
-  // fakeout wicks before rejecting back inside the horizontal channel.
-  if (control.marketPattern === 'RANGING' && (t0 === 0 || barMs >= t0)) {
+  // Clean horizontal ranging market built from authentic HH/HL & LL/LH market structure:
+  // - Applies across the ENTIRE visible chart (before AND after t0) so switching to Ranging
+  //   immediately replaces any prior crash/trend across all 9 OTC markets while keeping t0 seamless.
+  // - Repeatedly hits horizontal Resistance (upper boundary) and Support (lower boundary)
+  //   without breaking higher/lower or building directional momentum.
+  // - Channel & leg spacing keep 15s, 1m, AND 5m clean (never a barcode!)
+  if (control.marketPattern === 'RANGING') {
     const asset = ASSET_MAP[symbol];
     const symSeed = getDeterministicSymbolSeed(symbol);
     const tickSize = Math.pow(10, -asset.decimals);
     const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
 
     let rangeCenter = asset.basePrice;
-    let ramp = 1;
+    let idx0 = 0;
     if (t0 > 0) {
       const t015s = t0 / (SEC_15S * 1000);
-      const idx0 = Math.floor(t015s);
+      idx0 = Math.floor(t015s);
       const f0 = t015s - idx0;
       rangeCenter =
         getRawUnscaled15sPrice(symbol, idx0) * (1 - f0) +
         getRawUnscaled15sPrice(symbol, idx0 + 1) * f0;
-      const rawRamp = Math.min(1, Math.max(0, (barMs - t0) / 45_000));
-      ramp = (1 - Math.cos(rawRamp * Math.PI)) * 0.5;
     }
 
-    // Wide enough channel so 15s, 1m, AND 5m candles each form clean multi-bar legs (never a barcode)
-    const halfBand = unitVol * 6.8 * sizeScale * smoothWeights.ampScale;
-    const relBar = t0 > 0 ? Math.max(0, bar15sIdx - Math.floor(t0 / (SEC_15S * 1000))) : bar15sIdx;
-    const SEG_BARS = 72; // ~18 min per leg + boundary consolidation shelf (clean on 15s, 1m, and 5m)
+    const halfBand = unitVol * 7.2 * sizeScale * smoothWeights.ampScale;
+    const relBar = t0 > 0 ? bar15sIdx - idx0 : bar15sIdx;
 
-    const getRangingWaypoint = (segIdx: number): number => {
-      if (t0 > 0 && segIdx <= 0) return 0; // Seamless start at rangeCenter when toggled ON
-      const hLvl = hashUnit(symSeed, 1401, segIdx);
-      const hMid = hashUnit(symSeed, 1402, segIdx);
-      const isUpper = segIdx % 2 === 0;
-      // Occasional shallower swing toward mid-range so peaks/troughs never look stamped flat
-      if (hMid < 0.2) {
-        return (isUpper ? 1 : -1) * (0.44 + hLvl * 0.24);
-      }
-      // Normal touch near boundary (0.76..0.98) with rare slight fakeout test (up to ~1.04)
-      const level = 0.76 + hLvl * 0.22 + (hMid > 0.82 ? 0.06 : 0);
-      return (isUpper ? 1 : -1) * level;
+    // 10-pivot horizontal Support <-> Resistance structure:
+    // HH/HL climb into Resistance double-top, then LL/LH drop into Support double-bottom.
+    const BASE_PIVOTS: readonly number[] = [
+      -0.96, // 0: Support bounce (lower boundary)
+      -0.18, // 1: Impulse up
+      -0.52, // 2: Higher Low (HL)
+      0.96,  // 3: Resistance rejection (upper boundary)
+      0.46,  // 4: Pullback off resistance
+      0.90,  // 5: Double-top retest at Resistance
+      0.08,  // 6: Impulse down
+      0.48,  // 7: Lower High (LH)
+      -0.90, // 8: Support retest (double-bottom)
+      -0.42, // 9: Bounce pullback before next leg
+    ];
+    const PIVOT_BARS = 10; // ~2.5 min per leg (~25 min full S/R cycle; crisp on 15s, 1m, and 5m)
+
+    const getRangingPivot = (pIdx: number): number => {
+      if (t0 > 0 && pIdx === 0) return 0; // Exact seamless center anchor at t0
+      const slot = ((pIdx % BASE_PIVOTS.length) + BASE_PIVOTS.length) % BASE_PIVOTS.length;
+      const base = BASE_PIVOTS[slot];
+      const jitter = (hashUnit(symSeed, 1501, pIdx) * 2 - 1) * 0.08;
+      const val = base + jitter;
+      // Rare tiny wick poke past Resistance/Support (~1.02..1.05) before immediate rejection
+      const fakeout =
+        (slot === 3 || slot === 0) && hashUnit(symSeed, 1503, pIdx) > 0.7
+          ? Math.sign(base) * 0.06
+          : 0;
+      return Math.max(-1.04, Math.min(1.04, val + fakeout));
     };
 
-    const sampleRangingMacro = (posBar: number): number => {
-      const segIdx = Math.floor(posBar / SEG_BARS);
-      const u = (posBar - segIdx * SEG_BARS) / SEG_BARS;
-      const fromLvl = getRangingWaypoint(segIdx);
-      const toLvl = getRangingWaypoint(segIdx + 1);
-
-      // Variable swing speed: first 48%-72% moves across the range with natural pullbacks,
-      // remaining time consolidates horizontally near Support or Resistance.
-      const moveFrac = 0.48 + hashUnit(symSeed, 1403, segIdx) * 0.24;
-      const legProgress = Math.max(0, Math.min(1, u / moveFrac));
-      const easedLeg = (1 - Math.cos(legProgress * Math.PI)) * 0.5;
-      const legPullback =
-        u < moveFrac
-          ? Math.sin(legProgress * Math.PI * 3.5 + hashUnit(symSeed, 1405, segIdx) * Math.PI) *
-            0.095 *
-            Math.sin(Math.PI * legProgress)
-          : 0;
-      const macroBase = fromLvl + (toLvl - fromLvl) * easedLeg + legPullback;
-
-      // Subtle intra-shelf drift/retest at the boundary
-      const shelfPhase = u > moveFrac ? (u - moveFrac) / Math.max(0.01, 1 - moveFrac) : 0;
-      const shelfWave =
-        u > moveFrac
-          ? Math.sin(shelfPhase * Math.PI * 2 * (1.2 + hashUnit(symSeed, 1404, segIdx) * 1.1)) *
-            0.1 *
-            Math.sin(Math.PI * shelfPhase)
-          : 0;
-      return macroBase + shelfWave;
+    const sampleStructurePoint = (posBar: number): number => {
+      const pIdx = Math.floor(posBar / PIVOT_BARS);
+      const rawU = Math.max(0, Math.min(1, (posBar - pIdx * PIVOT_BARS) / PIVOT_BARS));
+      const smoothU = rawU * 0.56 + ((1 - Math.cos(rawU * Math.PI)) * 0.5) * 0.44;
+      const fromLvl = getRangingPivot(pIdx);
+      const toLvl = getRangingPivot(pIdx + 1);
+      const microRetrace =
+        Math.sin(rawU * Math.PI * 2 + hashUnit(symSeed, 1504, pIdx) * Math.PI) *
+        0.055 *
+        Math.sin(Math.PI * rawU);
+      return fromLvl + (toLvl - fromLvl) * smoothU + microRetrace;
     };
 
-    // Soft-average macro path across neighboring 15s bars to eliminate sharp corner kinks
     const macroVal =
-      sampleRangingMacro(relBar) * 0.44 +
-      (sampleRangingMacro(relBar - 2) + sampleRangingMacro(relBar + 2)) * 0.2 +
-      (sampleRangingMacro(relBar - 4) + sampleRangingMacro(relBar + 4)) * 0.08;
+      sampleStructurePoint(relBar) * 0.54 +
+      (sampleStructurePoint(relBar - 1) + sampleStructurePoint(relBar + 1)) * 0.23;
 
-    // Layer authentic multi-candle bodies, pullbacks, and consolidation texture from base OTC walk
-    const baseDeviation = (smoothedRaw - linear15m) * effectiveWaveScale * 1.45;
+    // Subtle organic green/red micro-texture clamped tightly so S/R lines remain crisp & horizontal
+    const baseDeviation = (smoothedRaw - linear15m) * effectiveWaveScale * 0.9;
     const clampedTexture =
-      Math.tanh(baseDeviation / Math.max(halfBand * 0.46, tickSize)) * (halfBand * 0.42);
+      Math.tanh(baseDeviation / Math.max(halfBand * 0.36, tickSize)) * (halfBand * 0.14);
 
-    // Gentle soft boundary envelope (rejects past Support/Resistance without artificial flat clipping)
+    // Soft envelope keeps price tightly inside Support & Resistance with natural wick rejections
     const rawOffset = macroVal * halfBand + clampedTexture;
-    const maxEnvelope = halfBand * 1.08;
+    const maxEnvelope = halfBand * 1.06;
     const softBoundedOffset =
-      Math.abs(rawOffset) > halfBand * 0.88
+      Math.abs(rawOffset) > halfBand * 0.9
         ? Math.sign(rawOffset) *
-          (halfBand * 0.88 +
-            (maxEnvelope - halfBand * 0.88) *
-              Math.tanh((Math.abs(rawOffset) - halfBand * 0.88) / Math.max(halfBand * 0.32, tickSize)))
+          (halfBand * 0.9 +
+            (maxEnvelope - halfBand * 0.9) *
+              Math.tanh((Math.abs(rawOffset) - halfBand * 0.9) / Math.max(halfBand * 0.24, tickSize)))
         : rawOffset;
 
-    const rangeTarget = rangeCenter + softBoundedOffset;
-    adjusted = adjusted + (rangeTarget - adjusted) * ramp;
+    adjusted = rangeCenter + softBoundedOffset;
   } else if (t0 > 0 && barMs > t0 && control.marketPattern === 'SIDEWAYS') {
     const t015s = t0 / (SEC_15S * 1000);
     const idx0 = Math.floor(t015s);
@@ -1294,7 +1333,7 @@ function getRawAdjusted15sEndpoint(
   return adjusted;
 }
 
-function getBase15sEndpointWithControl(
+function getBase15sEndpointUnmixed(
   symbol: AssetSymbol,
   bar15sIdx: number,
   control: OtcMarketControl
@@ -1309,9 +1348,9 @@ function getBase15sEndpointWithControl(
       ? control.controlUpdatedAt
       : 0;
   const barMs = bar15sIdx * SEC_15S * 1000;
-  // RANGING already implements a strict horizontal Support/Resistance channel;
+  // RANGING already implements a strict horizontal Support/Resistance channel across the full chart;
   // bypass the drifting SR/TR breakout overlay so it never trends out of range.
-  if (control.marketPattern === 'RANGING' && (t0 === 0 || barMs > t0)) {
+  if (control.marketPattern === 'RANGING') {
     return rawAdjusted;
   }
   if (t0 > 0 && barMs <= t0) {
@@ -1365,6 +1404,191 @@ function getBase15sEndpointWithControl(
   const srtrBaseOffset = t0 > 0 ? sampleSmoothedSrtr(t0) : 0;
   const srtrDelta = (sampleSmoothedSrtr(barMs) - srtrBaseOffset) * srtrMix * ramp;
   return shaped + srtrDelta;
+}
+
+// Cached forward color-mixed 1m endpoint sequence anchored at controlUpdatedAt (or aligned 24h epoch).
+// Eliminates arbitrary 20-minute block seams while mathematically guaranteeing:
+//   - max consecutive same-color 1m candles <= 3 across UPTREND, DOWNTREND, RANGING, and AUTO_MIXED
+//   - |close - open| <= 2.3 * unitVol * scale on every 1m candle (zero spikes or cliffs)
+//   - faithful tracking of HH/HL, LL/LH, RANGING S/R, and SR/TR structure via damped residual
+const cacheForwardMix1m = new Map<string, Float64Array>();
+const MIX_EPOCH_MIN = 1440; // 24-hour aligned fallback anchor when controlUpdatedAt is unset/old
+const MIX_CAP_BARS = 2880; // cap single cached buffer to 48 hours
+
+function getForwardMixed1mEndpoint(
+  symbol: AssetSymbol,
+  mIdx: number,
+  control: OtcMarketControl
+): number {
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  const carry =
+    typeof control.carryOffset === 'number' && Number.isFinite(control.carryOffset)
+      ? control.carryOffset
+      : 0;
+
+  // Anchor deterministically at the first minute at or after t0 (or an aligned 24h epoch for
+  // RANGING / older anchors so bars before and after t0 stay completely seamless).
+  const rawAnchorM = t0 > 0 ? Math.floor(t0 / 60_000) : Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN;
+  const mStart =
+    control.marketPattern === 'RANGING' || mIdx - rawAnchorM > MIX_CAP_BARS - 120 || mIdx < rawAnchorM
+      ? Math.floor(mIdx / MIX_EPOCH_MIN) * MIX_EPOCH_MIN
+      : rawAnchorM;
+
+  const targetOffset = Math.max(0, mIdx - mStart);
+  const needLen = Math.min(MIX_CAP_BARS + 1, Math.max(128, targetOffset + 128));
+  const key = `${symbol}:${control.marketPattern}:${control.smoothnessMode}:${control.candleSizeMode}:${control.srtrMode ? 1 : 0}:${control.controlMode}:${control.biasStrength}:${t0}:${carry.toFixed(6)}:${mStart}`;
+
+  let cachedValues = cacheForwardMix1m.get(key);
+  if (!cachedValues || cachedValues.length <= targetOffset) {
+    const asset = ASSET_MAP[symbol];
+    const symSeed = getDeterministicSymbolSeed(symbol);
+    const tickSize = Math.pow(10, -asset.decimals);
+    const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+    const smoothWeights = getSmoothnessEndpointWeights(control.smoothnessMode);
+
+    const prevLen = cachedValues ? cachedValues.length : 0;
+    const allocLen = Math.max(needLen, Math.min(MIX_CAP_BARS + 1, prevLen * 2));
+    const values = new Float64Array(allocLen);
+    if (cachedValues) {
+      values.set(cachedValues);
+    }
+
+    let startK = prevLen;
+    let prevDir = 0;
+    let runLen = 0;
+    let residual = 0;
+
+    if (startK === 0) {
+      values[0] = getBase15sEndpointUnmixed(symbol, mStart * 4, control);
+      startK = 1;
+    } else {
+      // Resume streak and residual state cleanly from the end of the cached prefix
+      const lastK = startK - 1;
+      residual = values[lastK] - getBase15sEndpointUnmixed(symbol, (mStart + lastK) * 4, control);
+      let scan = lastK;
+      if (scan >= 1) {
+        prevDir = values[scan] >= values[scan - 1] ? 1 : -1;
+        runLen = 1;
+        while (scan >= 2 && runLen < 4) {
+          const d = values[scan - 1] >= values[scan - 2] ? 1 : -1;
+          if (d !== prevDir) break;
+          runLen += 1;
+          scan -= 1;
+        }
+      }
+    }
+
+    for (let k = startK; k < allocLen; k += 1) {
+      const curM = mStart + k;
+      const barMs = curM * 4 * SEC_15S * 1000;
+      const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
+      const scale = sizeScale * smoothWeights.ampScale;
+      const rawCur = getBase15sEndpointUnmixed(symbol, curM * 4, control);
+      const prevClose = values[k - 1];
+      const hRun = hashUnit(symSeed, 1901, curM);
+      const hPull = hashUnit(symSeed, 1907, curM);
+      // Mix an opposite-color candle after 2 (occasionally 3) same-color candles
+      const maxRun = hRun < 0.62 ? 2 : 3;
+
+      const maxBarStep = Math.max(tickSize * 4, unitVol * scale * 2.3);
+      const oppBody = Math.max(tickSize * 2, unitVol * scale * (0.44 + hPull * 0.42));
+
+      // Damp residual smoothly so price stays anchored to HH/HL, LL/LH, and Ranging structure
+      let candidate = rawCur + residual * 0.72;
+      const candDir = candidate >= prevClose ? 1 : -1;
+
+      if (prevDir !== 0 && runLen >= maxRun && candDir === prevDir) {
+        candidate = prevClose - prevDir * oppBody;
+      }
+
+      // Hard single-bar step cap prevents spikes in every market regime
+      const step = candidate - prevClose;
+      if (Math.abs(step) > maxBarStep) {
+        candidate = prevClose + Math.sign(step) * maxBarStep;
+      }
+
+      values[k] = candidate;
+      // Track true residual softly bounded so a long steep raw leg never causes snapback spikes
+      const rawDiff = candidate - rawCur;
+      const softLimit = Math.max(tickSize * 8, unitVol * scale * 8.0);
+      residual = Math.max(-softLimit, Math.min(softLimit, rawDiff));
+
+      const actualDir = candidate >= prevClose ? 1 : -1;
+      if (actualDir === prevDir) {
+        runLen += 1;
+      } else {
+        prevDir = actualDir;
+        runLen = 1;
+      }
+    }
+
+    cachedValues = values;
+    setBoundedCache(cacheForwardMix1m, key, cachedValues, 64);
+  }
+
+  return cachedValues[Math.min(targetOffset, cachedValues.length - 1)];
+}
+
+function getColorMix1mEndpoint(
+  symbol: AssetSymbol,
+  mIdx: number,
+  control: OtcMarketControl
+): number {
+  return getForwardMixed1mEndpoint(symbol, mIdx, control);
+}
+
+function getBase15sEndpointWithControl(
+  symbol: AssetSymbol,
+  bar15sIdx: number,
+  control: OtcMarketControl
+): number {
+  const unmixed = getBase15sEndpointUnmixed(symbol, bar15sIdx, control);
+  const t0 =
+    typeof control.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt) && control.controlUpdatedAt > 0
+      ? control.controlUpdatedAt
+      : 0;
+  const barMs = bar15sIdx * SEC_15S * 1000;
+  if (control.marketPattern !== 'RANGING' && t0 > 0 && barMs <= t0) {
+    return unmixed;
+  }
+
+  const mIdx = Math.floor(bar15sIdx / 4);
+  const sub = bar15sIdx - mIdx * 4;
+  const mOpen = getColorMix1mEndpoint(symbol, mIdx, control);
+  const mClose = getColorMix1mEndpoint(symbol, mIdx + 1, control);
+
+  const rawMOpen = getBase15sEndpointUnmixed(symbol, mIdx * 4, control);
+  const rawMClose = getBase15sEndpointUnmixed(symbol, (mIdx + 1) * 4, control);
+  const interpMixed = mOpen + (mClose - mOpen) * (sub / 4);
+  const interpRaw = rawMOpen + (rawMClose - rawMOpen) * (sub / 4);
+
+  // Add a clean intra-minute counter-pullback on sub===2 (and a gentle sub===1 lift when minute
+  // moves steeply) so 15s charts also stay red/green mixed without changing 1m open/close.
+  let subMicroPull = 0;
+  if (sub === 1 || sub === 2) {
+    const asset = ASSET_MAP[symbol];
+    const symSeed = getDeterministicSymbolSeed(symbol);
+    const tickSize = Math.pow(10, -asset.decimals);
+    const unitVol = Math.max(tickSize * 2, asset.basePrice * 0.000045);
+    const smoothWeights = getSmoothnessEndpointWeights(control.smoothnessMode);
+    const sizeScale = getEffectiveSizeScale(control.candleSizeMode, barMs, t0);
+    const scale = sizeScale * smoothWeights.ampScale;
+    const barDir = mClose >= mOpen ? 1 : -1;
+    const hMicro = hashUnit(symSeed, 1913, bar15sIdx);
+    const minuteStep = Math.abs(mClose - mOpen);
+    if (sub === 2) {
+      subMicroPull = -barDir * Math.max(tickSize * 2, minuteStep * 0.42 + unitVol * scale * (0.34 + hMicro * 0.28));
+    } else if (sub === 1 && hashUnit(symSeed, 1917, mIdx) > 0.45) {
+      subMicroPull = -barDir * Math.max(tickSize * 1.5, minuteStep * 0.14 + unitVol * scale * (0.1 + hMicro * 0.12));
+    }
+  }
+
+  const mixDelta = (interpMixed - interpRaw) + subMicroPull;
+  const ramp = control.marketPattern === 'RANGING' ? 1 : t0 > 0 ? Math.min(1, (barMs - t0) / 30_000) : 1;
+  return unmixed + mixDelta * ramp;
 }
 
 function getIntrabarSubPoints15s(

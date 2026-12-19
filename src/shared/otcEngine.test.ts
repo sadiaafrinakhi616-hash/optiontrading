@@ -305,6 +305,89 @@ test('RANGING market mood stays sideways inside horizontal Support/Resistance wi
   assert.ok(Math.abs(price - anchor) < 0.0006, `Expected end price near anchor ${anchor}, got ${price}`);
 });
 
+test('switching to RANGING immediately puts ALL 9 OTC markets into horizontal Support/Resistance range across full visible chart', () => {
+  const nowMs = Date.UTC(2026, 11, 19, 8, 57, 26);
+  const t0 = nowMs - 5 * 60_000; // switched just 5 minutes ago
+
+  for (const symbol of OTC_SYMBOLS) {
+    const control = {
+      ...DEFAULT_OTC_CONTROLS[symbol],
+      marketPattern: 'RANGING' as const,
+      smoothnessMode: 'SMOOTH' as const,
+      candleSizeMode: 'REALISTIC' as const,
+      srtrMode: true,
+      controlMode: 'NEUTRAL' as const,
+      controlUpdatedAt: t0,
+      carryOffset: 0,
+    };
+    const bars = buildDeterministicOtcCandles({
+      symbol,
+      timeframe: '1m',
+      count: 120,
+      nowMs,
+      control,
+    });
+    const maxHigh = Math.max(...bars.map((b) => b.high));
+    const minLow = Math.min(...bars.map((b) => b.low));
+    const span = maxHigh - minLow;
+    const unitVol = Math.max(Math.pow(10, -ASSET_MAP[symbol].decimals) * 2, ASSET_MAP[symbol].basePrice * 0.000045);
+
+    // Compact horizontal range channel (no leftover 40-60 pip crash from before t0)
+    assert.ok(
+      span > unitVol * 4 && span < unitVol * 16,
+      `Expected clean horizontal S/R span for ${symbol}, got span=${span}, unitVol=${unitVol}`
+    );
+
+    const upperBand = maxHigh - span * 0.22;
+    const lowerBand = minLow + span * 0.22;
+    let upperTouches = 0;
+    let lowerTouches = 0;
+    let inUpper = false;
+    let inLower = false;
+    let maxRun = 0;
+    let curRun = 0;
+    let lastDir = 0;
+
+    for (const b of bars) {
+      if (b.high >= upperBand) {
+        if (!inUpper) {
+          upperTouches += 1;
+          inUpper = true;
+        }
+      } else if (b.high < upperBand - span * 0.12) {
+        inUpper = false;
+      }
+
+      if (b.low <= lowerBand) {
+        if (!inLower) {
+          lowerTouches += 1;
+          inLower = true;
+        }
+      } else if (b.low > lowerBand + span * 0.12) {
+        inLower = false;
+      }
+
+      const d = b.close > b.open ? 1 : b.close < b.open ? -1 : 0;
+      if (d !== 0 && d === lastDir) {
+        curRun += 1;
+      } else {
+        curRun = d !== 0 ? 1 : 0;
+        lastDir = d;
+      }
+      if (curRun > maxRun) maxRun = curRun;
+    }
+
+    assert.ok(
+      upperTouches >= 4 && lowerTouches >= 4,
+      `Expected repeated S/R bounces across all 9 pairs for ${symbol}: U=${upperTouches}, L=${lowerTouches}`
+    );
+    assert.ok(maxRun <= 3, `Expected mixed candles (maxRun <= 3) in RANGING for ${symbol}, got ${maxRun}`);
+    for (let i = 1; i < bars.length; i += 1) {
+      assert.equal(bars[i].open, bars[i - 1].close);
+    }
+  }
+});
+
 test('switching any OTC control button with large carryOffset never creates vertical cliff or giant spike candles', () => {
   const t0 = 1_797_622_000_000;
   // Exact scenario from EURUSD_OTC live state: large accumulated carryOffset (-82.1 pips)
@@ -370,6 +453,184 @@ test('switching any OTC control button with large carryOffset never creates vert
 
     ctrl = nextCtrl;
     now += 180_000;
+  }
+});
+
+test('UPTREND forms HH/HL, DOWNTREND forms LL/LH, and RANGING moves in pullbacks without flat shelves or straight walls', () => {
+  const t0 = 1_776_000_000_000;
+  const nowMs = t0 + 90 * 60_000;
+
+  const findSwingPivots = (bars: ReturnType<typeof buildDeterministicOtcCandles>) => {
+    const highs: Array<{ i: number; v: number }> = [];
+    const lows: Array<{ i: number; v: number }> = [];
+    const w = 2;
+    for (let i = w; i < bars.length - w; i += 1) {
+      const h = bars[i].high;
+      const l = bars[i].low;
+      let isHigh = true;
+      let isLow = true;
+      for (let k = i - w; k <= i + w; k += 1) {
+        if (k === i) continue;
+        if (bars[k].high > h) isHigh = false;
+        if (bars[k].low < l) isLow = false;
+      }
+      if (isHigh && (!highs.length || i - highs[highs.length - 1].i >= 3)) highs.push({ i, v: h });
+      if (isLow && (!lows.length || i - lows[lows.length - 1].i >= 3)) lows.push({ i, v: l });
+    }
+    return { highs, lows };
+  };
+
+  // UPTREND must rise with real HH & HL pivots and pullback red candles
+  const upBars = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 90,
+    nowMs,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      marketPattern: 'UPTREND',
+      smoothnessMode: 'SMOOTH',
+      candleSizeMode: 'REALISTIC',
+      controlUpdatedAt: t0,
+    },
+  });
+  const upPivots = findSwingPivots(upBars);
+  const hhCount = upPivots.highs.slice(1).filter((p, idx) => p.v > upPivots.highs[idx].v).length;
+  const hlCount = upPivots.lows.slice(1).filter((p, idx) => p.v > upPivots.lows[idx].v).length;
+  const upRedCount = upBars.filter((b) => b.close < b.open).length;
+  assert.ok(upBars[upBars.length - 1].close > upBars[0].open, 'Expected UPTREND net gain');
+  assert.ok(hhCount >= 3 && hlCount >= 3, `Expected HH/HL swings in UPTREND: hh=${hhCount}, hl=${hlCount}`);
+  assert.ok(upRedCount >= 18, `Expected healthy red pullback candles in UPTREND, got ${upRedCount}`);
+
+  // DOWNTREND must fall with real LL & LH pivots and bounce green candles
+  const downBars = buildDeterministicOtcCandles({
+    symbol: 'EURUSD_OTC',
+    timeframe: '1m',
+    count: 90,
+    nowMs,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      marketPattern: 'DOWNTREND',
+      smoothnessMode: 'SMOOTH',
+      candleSizeMode: 'REALISTIC',
+      controlUpdatedAt: t0,
+    },
+  });
+  const downPivots = findSwingPivots(downBars);
+  const llCount = downPivots.lows.slice(1).filter((p, idx) => p.v < downPivots.lows[idx].v).length;
+  const lhCount = downPivots.highs.slice(1).filter((p, idx) => p.v < downPivots.highs[idx].v).length;
+  const downGreenCount = downBars.filter((b) => b.close > b.open).length;
+  assert.ok(downBars[downBars.length - 1].close < downBars[0].open, 'Expected DOWNTREND net decline');
+  assert.ok(llCount >= 3 && lhCount >= 3, `Expected LL/LH swings in DOWNTREND: ll=${llCount}, lh=${lhCount}`);
+  assert.ok(downGreenCount >= 18, `Expected healthy green bounce candles in DOWNTREND, got ${downGreenCount}`);
+
+  // RANGING on GBPUSD_OTC must include balanced green/red bars & multiple internal pivots (no flat tabletops)
+  const rngBars = buildDeterministicOtcCandles({
+    symbol: 'GBPUSD_OTC',
+    timeframe: '1m',
+    count: 90,
+    nowMs,
+    control: {
+      ...DEFAULT_OTC_CONTROLS.GBPUSD_OTC,
+      marketPattern: 'RANGING',
+      smoothnessMode: 'SMOOTH',
+      candleSizeMode: 'REALISTIC',
+      srtrMode: true,
+      controlUpdatedAt: t0,
+    },
+  });
+  const rngPivots = findSwingPivots(rngBars);
+  const rngGreen = rngBars.filter((b) => b.close >= b.open).length;
+  const rngRed = rngBars.length - rngGreen;
+  let maxSameRun = 1;
+  let run = 1;
+  for (let i = 1; i < rngBars.length; i += 1) {
+    if ((rngBars[i].close >= rngBars[i].open) === (rngBars[i - 1].close >= rngBars[i - 1].open)) {
+      run += 1;
+      if (run > maxSameRun) maxSameRun = run;
+    } else {
+      run = 1;
+    }
+  }
+  assert.ok(
+    rngPivots.highs.length >= 6 && rngPivots.lows.length >= 6,
+    `Expected rich internal HH/HL/LH/LL pivots in RANGING: highs=${rngPivots.highs.length}, lows=${rngPivots.lows.length}`
+  );
+  assert.ok(rngGreen >= 28 && rngRed >= 28, `Expected balanced alternating bars in RANGING: G=${rngGreen}, R=${rngRed}`);
+  assert.ok(maxSameRun <= 8, `Expected no long straight elevator wall in RANGING, got maxSameRun=${maxSameRun}`);
+});
+
+test('UPTREND, DOWNTREND, RANGING, and AUTO_MIXED mix red and green candles without long back-to-back streaks or seam spikes', () => {
+  const t0 = 1_776_000_000_000;
+  const nowMs = t0 + 360 * 60_000;
+  const symbols = ['EURUSD_OTC', 'GBPUSD_OTC', 'USDJPY_OTC'] as const;
+  const patterns = ['UPTREND', 'DOWNTREND', 'RANGING', 'AUTO_MIXED'] as const;
+
+  const measure = (bars: ReturnType<typeof buildDeterministicOtcCandles>) => {
+    let maxRun = 0;
+    let curRun = 0;
+    let lastDir = 0;
+    let greens = 0;
+    let reds = 0;
+    for (const b of bars) {
+      const dir = b.close > b.open ? 1 : b.close < b.open ? -1 : 0;
+      if (dir > 0) greens += 1;
+      else if (dir < 0) reds += 1;
+      if (dir !== 0 && dir === lastDir) {
+        curRun += 1;
+      } else {
+        curRun = dir !== 0 ? 1 : 0;
+        lastDir = dir;
+      }
+      if (curRun > maxRun) maxRun = curRun;
+    }
+    const ranges = bars.map((b) => b.high - b.low).sort((a, b) => a - b);
+    const medRange = ranges[Math.floor(ranges.length / 2)] || 0;
+    const maxRange = ranges[ranges.length - 1] || 0;
+    return { maxRun, greens, reds, medRange, maxRange };
+  };
+
+  for (const symbol of symbols) {
+    for (const pattern of patterns) {
+      const control = {
+        ...DEFAULT_OTC_CONTROLS[symbol],
+        marketPattern: pattern,
+        controlMode: 'NEUTRAL' as const,
+        smoothnessMode: 'NORMAL' as const,
+        candleSizeMode: 'REALISTIC' as const,
+        controlUpdatedAt: t0,
+        carryOffset: 0,
+      };
+
+      const bars1m = buildDeterministicOtcCandles({ symbol, timeframe: '1m', count: 60, nowMs, control });
+      const m1 = measure(bars1m);
+      assert.ok(
+        m1.maxRun <= 3,
+        `Expected 1m ${symbol} ${pattern} maxRun <= 3, got ${m1.maxRun}`
+      );
+      assert.ok(
+        m1.greens >= 16 && m1.reds >= 16,
+        `Expected balanced green/red mix on 1m ${symbol} ${pattern}: G=${m1.greens}, R=${m1.reds}`
+      );
+      assert.ok(
+        m1.maxRange <= m1.medRange * 3.8,
+        `Expected no seam spike on 1m ${symbol} ${pattern}: max=${m1.maxRange}, med=${m1.medRange}`
+      );
+      for (let i = 1; i < bars1m.length; i += 1) {
+        assert.equal(bars1m[i].open, bars1m[i - 1].close);
+      }
+
+      const bars15s = buildDeterministicOtcCandles({ symbol, timeframe: '15s', count: 60, nowMs, control });
+      const m15 = measure(bars15s);
+      assert.ok(
+        m15.maxRun <= 5,
+        `Expected 15s ${symbol} ${pattern} maxRun <= 5, got ${m15.maxRun}`
+      );
+      assert.ok(
+        m15.greens >= 16 && m15.reds >= 16,
+        `Expected balanced green/red mix on 15s ${symbol} ${pattern}: G=${m15.greens}, R=${m15.reds}`
+      );
+    }
   }
 });
 
