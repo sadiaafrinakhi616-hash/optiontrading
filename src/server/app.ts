@@ -3406,12 +3406,14 @@ export async function createBrokerApp(
       return;
     }
 
+    const otcControl = getOtcControl(symbolParam);
     const candles = getEngineCandles(symbolParam, interval, getAllPlatformLiveActiveTrades());
     res.json({
       symbol: symbolParam,
       interval,
       source: 'otc',
-      controlSig: buildOtcControlSignature(getOtcControl(symbolParam)),
+      control: otcControl,
+      controlSig: buildOtcControlSignature(otcControl),
       forexMarketStatus,
       candles,
       streamSupported: !isServerless,

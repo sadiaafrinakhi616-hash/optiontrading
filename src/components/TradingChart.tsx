@@ -45,6 +45,7 @@ import {
   type AssetPayoutMap,
   type AssetSymbol,
   type OtcControlMap,
+  type OtcMarketControl,
   type Timeframe,
 } from '../shared/trading';
 import {
@@ -159,6 +160,18 @@ function formatChartAxisTimestamp(
   return formatTimeWithOffset(sec * 1000, offsetMinutes, includeSeconds);
 }
 
+function getControlUpdatedAt(control: OtcMarketControl | null | undefined): number {
+  return typeof control?.controlUpdatedAt === 'number' && Number.isFinite(control.controlUpdatedAt)
+    ? control.controlUpdatedAt
+    : 0;
+}
+
+function isValidOtcControl(value: unknown): value is OtcMarketControl {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<OtcMarketControl>;
+  return typeof candidate.controlMode === 'string' && typeof candidate.marketPattern === 'string';
+}
+
 export const TradingChart: React.FC<TradingChartProps> = ({
   selectedSymbol,
   onSelectSymbol,
@@ -223,6 +236,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const otcFeedModeRef = useRef(otcFeedMode);
   otcFeedModeRef.current = otcFeedMode;
   const loadedControlSigRef = useRef<string | null>(null);
+  const loadedOtcControlRef = useRef<OtcMarketControl | null>(null);
+  const lastAttemptedControlResyncSigRef = useRef<string | null>(null);
   const lastLocalControlSigRef = useRef<string | null>(null);
   const resyncInFlightRef = useRef(false);
   const lastResyncAtRef = useRef(0);
@@ -386,7 +401,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const updateClockTexts = () => {
       const rawAdjusted = Date.now() + clockOffsetRef.current;
       const otcCtrl = isOtcSymbol(selectedSymbol)
-        ? otcControlsRef.current?.[selectedSymbol]
+        ? loadedOtcControlRef.current ?? otcControlsRef.current?.[selectedSymbol]
         : undefined;
       const adjusted =
         otcCtrl && isOtcSymbol(selectedSymbol)
@@ -1000,6 +1015,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     loadedSymbolTfKeyRef.current = '';
     setLoadedSymbolTfKey('');
     loadedControlSigRef.current = null;
+    loadedOtcControlRef.current = null;
+    lastAttemptedControlResyncSigRef.current = null;
     resyncInFlightRef.current = false;
     lastResyncAtRef.current = 0;
     candlesRef.current = [];
@@ -1077,6 +1094,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         .then((res) =>
           parseApiResponse<{
             candles?: Candle[];
+            control?: OtcMarketControl;
             controlSig?: string;
             serverTime?: number;
           }>(res, 'Failed to resync candles')
@@ -1092,8 +1110,28 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             Array.isArray(parsed.data.candles) &&
             parsed.data.candles.length > 0
           ) {
-            if (typeof parsed.data.controlSig === 'string') {
-              loadedControlSigRef.current = parsed.data.controlSig;
+            usedClientFallback = false;
+            if (isOtcSymbol(selectedSymbol)) {
+              const serverCtrl = isValidOtcControl(parsed.data.control)
+                ? parsed.data.control
+                : null;
+              if (serverCtrl) {
+                loadedOtcControlRef.current = serverCtrl;
+              }
+              if (typeof parsed.data.controlSig === 'string') {
+                loadedControlSigRef.current = parsed.data.controlSig;
+              } else if (serverCtrl) {
+                loadedControlSigRef.current = buildOtcControlSignature(serverCtrl);
+              }
+              if (
+                lastAttemptedControlResyncSigRef.current &&
+                lastAttemptedControlResyncSigRef.current === loadedControlSigRef.current
+              ) {
+                lastAttemptedControlResyncSigRef.current = null;
+              }
+            } else {
+              loadedOtcControlRef.current = null;
+              loadedControlSigRef.current = null;
             }
             applyLoadedCandles(parsed.data.candles, { preserveView: true });
           }
@@ -1151,7 +1189,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           return;
         }
         const activeCtrl =
-          otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol];
+          loadedOtcControlRef.current ??
+          otcControlsRef.current?.[selectedSymbol] ??
+          DEFAULT_OTC_CONTROLS[selectedSymbol];
         const isManualForce =
           activeCtrl?.controlMode === 'FORCE_UP' || activeCtrl?.controlMode === 'FORCE_DOWN';
         if (prevLast && !isManualForce) {
@@ -1352,6 +1392,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const parsed = await parseApiResponse<{
           candles?: Candle[];
           source?: 'otc' | 'live_fx';
+          control?: OtcMarketControl;
           controlSig?: string;
           streamSupported?: boolean;
           serverTime?: number;
@@ -1369,14 +1410,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         }
 
         if (parsed.ok && parsed.data && Array.isArray(parsed.data.candles) && parsed.data.candles.length > 0) {
-          loadedControlSigRef.current =
-            typeof parsed.data.controlSig === 'string'
-              ? parsed.data.controlSig
-              : isOtcSymbol(selectedSymbol)
-                ? buildOtcControlSignature(
-                    otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
-                  )
-                : null;
+          usedClientFallback = false;
+          if (isOtcSymbol(selectedSymbol)) {
+            const serverCtrl = isValidOtcControl(parsed.data.control)
+              ? parsed.data.control
+              : null;
+            loadedOtcControlRef.current = serverCtrl;
+            loadedControlSigRef.current =
+              typeof parsed.data.controlSig === 'string'
+                ? parsed.data.controlSig
+                : serverCtrl
+                  ? buildOtcControlSignature(serverCtrl)
+                  : buildOtcControlSignature(
+                      otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
+                    );
+          } else {
+            loadedOtcControlRef.current = null;
+            loadedControlSigRef.current = null;
+          }
           applyLoadedCandles(parsed.data.candles);
           await waitOnePaintFrame();
           await waitOnePaintFrame();
@@ -1386,6 +1437,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const fallbackCtrl = isOtcSymbol(selectedSymbol)
           ? otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
           : undefined;
+        loadedOtcControlRef.current = fallbackCtrl ?? null;
         loadedControlSigRef.current = fallbackCtrl ? buildOtcControlSignature(fallbackCtrl) : null;
         applyLoadedCandles(
           buildClientFallbackCandles(
@@ -1405,6 +1457,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           const fallbackCtrl = isOtcSymbol(selectedSymbol)
             ? otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol]
             : undefined;
+          loadedOtcControlRef.current = fallbackCtrl ?? null;
           loadedControlSigRef.current = fallbackCtrl ? buildOtcControlSignature(fallbackCtrl) : null;
           applyLoadedCandles(
             buildClientFallbackCandles(
@@ -1496,11 +1549,82 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           isRealMarketSymbol(selectedSymbol) || otcFeedModeRef.current === 'EXTERNAL_API_LIVE';
 
         if (!useExternalTarget && isOtcSymbol(selectedSymbol)) {
-          const control =
+          const incomingControl =
             otcControlsRef.current?.[selectedSymbol] ?? DEFAULT_OTC_CONTROLS[selectedSymbol];
+          const incomingSig = buildOtcControlSignature(incomingControl);
+          const loadedControl = loadedOtcControlRef.current;
+          const loadedSig = loadedControlSigRef.current;
+
+          if (!usedClientFallback) {
+            if (loadedControl) {
+              if (loadedControl.enabled === false) {
+                return;
+              }
+              if (loadedSig && incomingSig !== loadedSig) {
+                const incomingUpdatedAt = getControlUpdatedAt(incomingControl);
+                const loadedUpdatedAt = getControlUpdatedAt(loadedControl);
+                const enabledFlipped =
+                  incomingUpdatedAt > 0 &&
+                  Boolean(incomingControl.enabled) !== Boolean(loadedControl.enabled);
+                if (
+                  (incomingUpdatedAt > loadedUpdatedAt || enabledFlipped) &&
+                  lastAttemptedControlResyncSigRef.current !== incomingSig
+                ) {
+                  lastAttemptedControlResyncSigRef.current = incomingSig;
+                  scheduleAtomicResync();
+                }
+              }
+              const nextBar = computeDeterministicOtcLiveBar({
+                symbol: selectedSymbol,
+                timeframe,
+                nowMs,
+                control: loadedControl,
+                activeTrades:
+                  accountModeRef.current === 'LIVE'
+                    ? activeTradesRef.current.filter((t) => t.symbol === selectedSymbol)
+                    : [],
+              });
+              pushLiveBarToSeries(nextBar, loadedSig ?? buildOtcControlSignature(loadedControl));
+              return;
+            }
+            // Server candles arrived without a control payload: never wipe them with client
+            // fallback candles when local/default otcControls disagree with controlSig.
+            if (loadedSig && incomingSig !== loadedSig) {
+              if (
+                getControlUpdatedAt(incomingControl) > 0 &&
+                lastAttemptedControlResyncSigRef.current !== incomingSig
+              ) {
+                lastAttemptedControlResyncSigRef.current = incomingSig;
+                scheduleAtomicResync();
+              }
+              return;
+            }
+            loadedOtcControlRef.current = incomingControl;
+          } else if (loadedSig && incomingSig !== loadedSig) {
+            const incomingUpdatedAt = getControlUpdatedAt(incomingControl);
+            const loadedUpdatedAt = getControlUpdatedAt(loadedControl);
+            if (incomingUpdatedAt > loadedUpdatedAt) {
+              loadedOtcControlRef.current = incomingControl;
+              loadedControlSigRef.current = incomingSig;
+              applyLoadedCandles(
+                buildClientFallbackCandles(
+                  selectedSymbol,
+                  timeframe,
+                  160,
+                  nowMs,
+                  incomingControl,
+                  accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
+                )
+              );
+              return;
+            }
+          }
+
+          const control = loadedOtcControlRef.current ?? incomingControl;
           if (control && control.enabled === false) {
             return;
           }
+          const nextSig = loadedControlSigRef.current ?? buildOtcControlSignature(control);
           const nextBar = computeDeterministicOtcLiveBar({
             symbol: selectedSymbol,
             timeframe,
@@ -1511,21 +1635,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 ? activeTradesRef.current.filter((t) => t.symbol === selectedSymbol)
                 : [],
           });
-          const nextSig = buildOtcControlSignature(control);
-          if (loadedControlSigRef.current && nextSig !== loadedControlSigRef.current) {
-            loadedControlSigRef.current = nextSig;
-            applyLoadedCandles(
-              buildClientFallbackCandles(
-                selectedSymbol,
-                timeframe,
-                160,
-                nowMs,
-                control,
-                accountModeRef.current === 'LIVE' ? activeTradesRef.current : []
-              )
-            );
-            return;
-          }
           pushLiveBarToSeries(nextBar, nextSig);
           return;
         }
@@ -1638,7 +1747,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       loadedSymbolTfKeyRef.current === symbolTfKey &&
       loadedControlSigRef.current !== activeOtcControlSig
     ) {
-      reloadCandlesRef.current?.();
+      const incomingControl = otcControlsRef.current?.[selectedSymbol];
+      const loadedControl = loadedOtcControlRef.current;
+      const incomingUpdatedAt = getControlUpdatedAt(incomingControl);
+      const loadedUpdatedAt = getControlUpdatedAt(loadedControl);
+      const enabledFlipped =
+        loadedControl !== null &&
+        incomingUpdatedAt > 0 &&
+        Boolean(incomingControl?.enabled) !== Boolean(loadedControl.enabled);
+      if (
+        (incomingUpdatedAt > loadedUpdatedAt || enabledFlipped) &&
+        lastAttemptedControlResyncSigRef.current !== activeOtcControlSig
+      ) {
+        lastAttemptedControlResyncSigRef.current = activeOtcControlSig;
+        reloadCandlesRef.current?.();
+      }
     }
   }, [selectedSymbol, activeOtcControlSig, symbolTfKey]);
 
