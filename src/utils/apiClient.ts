@@ -92,6 +92,9 @@ export async function parseApiResponse<T>(
   const contentType = res.headers?.get('content-type') ?? '';
   const looksHtml = isHtmlPayload(trimmed, contentType);
   const missingStatus = res.status === 404 || res.status === 405 || res.status === 501;
+  const payloadTooLargeStatus = res.status === 413;
+  const payloadTooLargeMessage =
+    'Uploaded files are too large. Please upload smaller photos and try again.';
   const transientGatewayStatus =
     res.status === 502 || res.status === 503 || res.status === 504;
 
@@ -109,11 +112,13 @@ export async function parseApiResponse<T>(
       ok: false,
       status: res.status,
       data: null,
-      error: missingStatus
-        ? BACKEND_UNAVAILABLE_AUTH_MESSAGE
-        : transientGatewayStatus
-          ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
-          : `${fallbackError} (HTTP ${res.status})`,
+      error: payloadTooLargeStatus
+        ? payloadTooLargeMessage
+        : missingStatus
+          ? BACKEND_UNAVAILABLE_AUTH_MESSAGE
+          : transientGatewayStatus
+            ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
+            : `${fallbackError} (HTTP ${res.status})`,
       isBackendUnavailable: missingStatus,
     };
   }
@@ -123,10 +128,12 @@ export async function parseApiResponse<T>(
       ok: false,
       status: res.status,
       data: null,
-      error: transientGatewayStatus
-        ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
-        : BACKEND_UNAVAILABLE_AUTH_MESSAGE,
-      isBackendUnavailable: !transientGatewayStatus,
+      error: payloadTooLargeStatus
+        ? payloadTooLargeMessage
+        : transientGatewayStatus
+          ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
+          : BACKEND_UNAVAILABLE_AUTH_MESSAGE,
+      isBackendUnavailable: !transientGatewayStatus && !payloadTooLargeStatus,
     };
   }
 
@@ -141,7 +148,7 @@ export async function parseApiResponse<T>(
         ok: false,
         status: res.status,
         data: parsed,
-        error: serverError ?? fallbackError,
+        error: serverError ?? (payloadTooLargeStatus ? payloadTooLargeMessage : fallbackError),
         isBackendUnavailable: false,
       };
     }
@@ -157,11 +164,13 @@ export async function parseApiResponse<T>(
       ok: false,
       status: res.status,
       data: null,
-      error: missingStatus
-        ? BACKEND_UNAVAILABLE_AUTH_MESSAGE
-        : transientGatewayStatus
-          ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
-          : `${fallbackError} (Invalid JSON response from server.)`,
+      error: payloadTooLargeStatus
+        ? payloadTooLargeMessage
+        : missingStatus
+          ? BACKEND_UNAVAILABLE_AUTH_MESSAGE
+          : transientGatewayStatus
+            ? `${fallbackError} (Server is starting up. Please try again in a moment.)`
+            : `${fallbackError} (Invalid JSON response from server.)`,
       isBackendUnavailable: missingStatus,
     };
   }

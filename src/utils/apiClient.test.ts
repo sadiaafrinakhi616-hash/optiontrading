@@ -60,6 +60,42 @@ test('parseApiResponse never throws SyntaxError on empty 404 or HTML responses f
   assert.equal(r4.data?.otpRequired, true);
 });
 
+test('parseApiResponse returns a clear file-too-large message for HTTP 413 responses', async () => {
+  const expectedMsg = 'Uploaded files are too large. Please upload smaller photos and try again.';
+
+  const plain413 = new Response('Request Entity Too Large', {
+    status: 413,
+    headers: { 'content-type': 'text/plain' },
+  });
+  const r1 = await parseApiResponse(plain413, 'Failed to submit ID verification.');
+  assert.equal(r1.ok, false);
+  assert.equal(r1.status, 413);
+  assert.equal(r1.isBackendUnavailable, false);
+  assert.equal(r1.error, expectedMsg);
+
+  const empty413 = new Response('', { status: 413 });
+  const r2 = await parseApiResponse(empty413, 'Failed to submit ID verification.');
+  assert.equal(r2.ok, false);
+  assert.equal(r2.error, expectedMsg);
+
+  const html413 = new Response('<html><body>413 Payload Too Large</body></html>', {
+    status: 413,
+    headers: { 'content-type': 'text/html' },
+  });
+  const r3 = await parseApiResponse(html413, 'Failed to submit ID verification.');
+  assert.equal(r3.ok, false);
+  assert.equal(r3.isBackendUnavailable, false);
+  assert.equal(r3.error, expectedMsg);
+
+  const json413 = new Response(JSON.stringify({ error: 'Custom 413 message' }), {
+    status: 413,
+    headers: { 'content-type': 'application/json' },
+  });
+  const r4 = await parseApiResponse(json413, 'Failed to submit ID verification.');
+  assert.equal(r4.ok, false);
+  assert.equal(r4.error, 'Custom 413 message');
+});
+
 test('buildClientFallbackCandles produces continuous bounded OHLC bars for static fallback', () => {
   const bars = buildClientFallbackCandles('EURUSD_OTC', '1m', 50, 1700000000000);
   assert.equal(bars.length, 50);

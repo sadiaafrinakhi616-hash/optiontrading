@@ -1150,6 +1150,7 @@ export async function ensureUserProfileInSupabaseRest(params: {
   role?: string;
   demoBalance?: number;
   liveBalance?: number;
+  skipInitialSelect?: boolean;
 }): Promise<Record<string, unknown> | null> {
   if (!isServerSupabaseConfigured()) return null;
   const cleanId = params.uid.trim();
@@ -1161,19 +1162,21 @@ export async function ensureUserProfileInSupabaseRest(params: {
 
   const nowMs = Date.now();
   try {
-    const existing = await fetchSingleProfileFromSupabaseRest(cleanId, cleanEmail);
-    if (existing) {
-      if (validHash && !extractPasswordHashFromProfileRow(existing)) {
-        const saved = await saveUserPasswordHashToSupabaseRest({
-          uid: typeof existing.id === 'string' ? existing.id : cleanId,
-          email: cleanEmail,
-          passwordHash: validHash,
-        }).catch(() => false);
-        if (saved) {
-          return { ...existing, password_hash: validHash };
+    if (!params.skipInitialSelect) {
+      const existing = await fetchSingleProfileFromSupabaseRest(cleanId, cleanEmail);
+      if (existing) {
+        if (validHash && !extractPasswordHashFromProfileRow(existing)) {
+          const saved = await saveUserPasswordHashToSupabaseRest({
+            uid: typeof existing.id === 'string' ? existing.id : cleanId,
+            email: cleanEmail,
+            passwordHash: validHash,
+          }).catch(() => false);
+          if (saved) {
+            return { ...existing, password_hash: validHash };
+          }
         }
+        return existing;
       }
-      return existing;
     }
 
     const basePayload = {

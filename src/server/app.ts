@@ -2230,32 +2230,39 @@ export async function createBrokerApp(
       Promise.race([
         (async () => {
           if (!isServerSupabaseConfigured()) return;
-          const row = await ensureUserProfileInSupabaseRest({
-            uid: user.id,
-            email: user.email,
-            passwordHash: user.passwordHash,
-            fullName: user.fullName,
-            country: user.country,
-            role: 'user',
-            demoBalance: 10000,
-            liveBalance: 0,
-          }).catch(() => null);
-          if (row && extractPasswordHashFromProfileRow(row)) {
-            cloudPasswordSaved = true;
-            return;
-          }
-          if (user.passwordHash) {
-            const patched = await saveUserPasswordHashToSupabaseRest({
-              uid: typeof row?.id === 'string' ? row.id : user.id,
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (attempt > 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 250));
+            }
+            const row = await ensureUserProfileInSupabaseRest({
+              uid: user.id,
               email: user.email,
               passwordHash: user.passwordHash,
-            }).catch(() => false);
-            if (patched) {
+              fullName: user.fullName,
+              country: user.country,
+              role: 'user',
+              demoBalance: 10000,
+              liveBalance: 0,
+              skipInitialSelect: attempt === 0,
+            }).catch(() => null);
+            if (row && extractPasswordHashFromProfileRow(row)) {
               cloudPasswordSaved = true;
+              return;
+            }
+            if (user.passwordHash) {
+              const patched = await saveUserPasswordHashToSupabaseRest({
+                uid: typeof row?.id === 'string' ? row.id : user.id,
+                email: user.email,
+                passwordHash: user.passwordHash,
+              }).catch(() => false);
+              if (patched) {
+                cloudPasswordSaved = true;
+                return;
+              }
             }
           }
         })(),
-        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+        new Promise<void>((resolve) => setTimeout(resolve, 9000)),
       ]),
     ]);
     if (!cloudPasswordSaved && isServerSupabaseConfigured() && user.passwordHash) {
@@ -2289,23 +2296,31 @@ export async function createBrokerApp(
     const cleanEmail = typeof email === 'string' ? email.trim() : '';
     const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
     let user = findUserByEmail(cleanEmail);
-    let checkedSupabaseDirectly = false;
+    let lastCheckedSbRow: Record<string, unknown> | null = null;
     if (!user || !user.passwordHash) {
       await Promise.race([
         (async () => {
           if (isServerSupabaseConfigured()) {
-            checkedSupabaseDirectly = true;
-            const sbRow = await fetchSingleProfileFromSupabaseRest(user?.id, cleanEmail).catch(
-              () => null
-            );
-            mergeSingleSupabaseProfileRow(sbRow);
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              if (attempt > 0) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 250));
+              }
+              const sbRow = await fetchSingleProfileFromSupabaseRest(user?.id, cleanEmail).catch(
+                () => null
+              );
+              if (sbRow) {
+                lastCheckedSbRow = sbRow;
+                mergeSingleSupabaseProfileRow(sbRow);
+                break;
+              }
+            }
           }
           user = findUserByEmail(cleanEmail);
           if (!user || !user.passwordHash) {
             await hydratePlatformFromCloud(true).catch(() => {});
           }
         })(),
-        new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+        new Promise<void>((resolve) => setTimeout(resolve, 6500)),
       ]);
       user = findUserByEmail(cleanEmail);
     } else {
@@ -2313,13 +2328,16 @@ export async function createBrokerApp(
     }
 
     // If local password check fails, verify against latest cloud password hash before rejecting
-    // (handles cross-instance password resets and cold-start cache desync).
+    // (handles cross-instance signups, password resets, and cold-start cache desync).
     let passwordMatched = Boolean(user && user.passwordHash && verifyPassword(password, user.passwordHash));
-    if (user && !passwordMatched && isServerSupabaseConfigured() && !checkedSupabaseDirectly) {
-      const sbRow = await Promise.race([
-        fetchSingleProfileFromSupabaseRest(user.id, cleanEmail).catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-      ]);
+    if (user && !passwordMatched && isServerSupabaseConfigured()) {
+      const sbRow =
+        lastCheckedSbRow && extractPasswordHashFromProfileRow(lastCheckedSbRow)
+          ? lastCheckedSbRow
+          : await Promise.race([
+              fetchSingleProfileFromSupabaseRest(user.id, cleanEmail).catch(() => null),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+            ]);
       const cloudHash = extractPasswordHashFromProfileRow(sbRow);
       if (cloudHash && cloudHash !== user.passwordHash && verifyPassword(password, cloudHash)) {
         user.passwordHash = cloudHash;
@@ -5561,13 +5579,18 @@ export async function createBrokerApp(
         return;
       }
       if (req.path.startsWith('/api')) {
+        const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
         const status =
-          err && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
-            ? err.status
-            : 500;
+          errObj?.type === 'entity.too.large'
+            ? 413
+            : typeof errObj?.status === 'number'
+              ? errObj.status
+              : typeof errObj?.statusCode === 'number'
+                ? errObj.statusCode
+                : 500;
         const message =
           status === 413
-            ? 'Request payload too large.'
+            ? 'Uploaded files are too large. Please upload smaller photos and try again.'
             : status === 400
               ? 'Invalid request payload.'
               : 'Internal server error.';

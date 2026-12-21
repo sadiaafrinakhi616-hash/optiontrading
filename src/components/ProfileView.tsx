@@ -48,6 +48,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const MAX_RAW_PHOTO_BYTES = 12 * 1024 * 1024; // 12MB raw camera photo before compression
+const TARGET_COMPRESSED_BYTES = 650 * 1024; // 650KB binary max per compressed ID photo
+const MAX_COMBINED_PAYLOAD_BYTES = 3.5 * 1024 * 1024; // Stay safely under Vercel's 4.5MB limit
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return dataUrl.length;
+  const b64Len = dataUrl.length - commaIdx - 1;
+  const padding = dataUrl.endsWith('==') ? 2 : dataUrl.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64Len * 3) / 4) - padding);
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -58,6 +70,69 @@ function readFileAsDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('Failed to read selected file.'));
     reader.readAsDataURL(file);
   });
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not decode image file.'));
+    img.src = src;
+  });
+}
+
+async function compressImageToDataUrl(file: File): Promise<{
+  dataUrl: string;
+  mime: string;
+  compressedBytes: number;
+}> {
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const img = await loadImageElement(rawDataUrl);
+  const srcWidth = img.naturalWidth || img.width;
+  const srcHeight = img.naturalHeight || img.height;
+  if (!srcWidth || !srcHeight) {
+    throw new Error('Image dimensions could not be determined.');
+  }
+
+  const maxDims = [1280, 1024, 860];
+  const qualities = [0.8, 0.68, 0.56, 0.45];
+  let bestDataUrl = rawDataUrl;
+  let bestBytes = estimateDataUrlBytes(rawDataUrl);
+
+  for (const maxDim of maxDims) {
+    const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
+    const targetW = Math.max(1, Math.round(srcWidth * scale));
+    const targetH = Math.max(1, Math.round(srcHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      break;
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    for (const q of qualities) {
+      const candidate = canvas.toDataURL('image/jpeg', q);
+      const bytes = estimateDataUrlBytes(candidate);
+      if (bytes < bestBytes) {
+        bestDataUrl = candidate;
+        bestBytes = bytes;
+      }
+      if (bytes <= TARGET_COMPRESSED_BYTES) {
+        return { dataUrl: candidate, mime: 'image/jpeg', compressedBytes: bytes };
+      }
+    }
+  }
+
+  return {
+    dataUrl: bestDataUrl,
+    mime: bestDataUrl.startsWith('data:image/jpeg') ? 'image/jpeg' : file.type,
+    compressedBytes: bestBytes,
+  };
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -118,8 +193,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setKycError(null);
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      setKycError(`${file.name} exceeds the 5 MB limit.`);
+    e.target.value = '';
+    if (file.size > MAX_RAW_PHOTO_BYTES) {
+      setKycError(`${file.name} exceeds the 12 MB limit.`);
       return;
     }
     const allowedImages = ['image/jpeg', 'image/png', 'image/webp'];
@@ -133,15 +209,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
     try {
-      const dataUrl = await readFileAsDataUrl(file);
-      setter({
-        fileName: file.name,
-        sizeLabel: formatBytes(file.size),
-        mime: file.type,
-        dataUrl,
-      });
+      if (allowPdf && file.type === 'application/pdf') {
+        if (file.size > 2 * 1024 * 1024) {
+          setKycError(`${file.name} exceeds the 2 MB PDF limit.`);
+          return;
+        }
+        const dataUrl = await readFileAsDataUrl(file);
+        setter({
+          fileName: file.name,
+          sizeLabel: formatBytes(file.size),
+          mime: file.type,
+          dataUrl,
+        });
+      } else {
+        const compressed = await compressImageToDataUrl(file);
+        setter({
+          fileName: file.name,
+          sizeLabel: formatBytes(compressed.compressedBytes),
+          mime: compressed.mime,
+          dataUrl: compressed.dataUrl,
+        });
+      }
     } catch {
-      setKycError(`Could not read ${file.name}.`);
+      setKycError(`Could not process ${file.name}. Please try a clearer JPG or PNG photo.`);
     }
   };
 
@@ -156,6 +246,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
     if (!frontPhoto || !backPhoto) {
       setKycError('Please upload both ID Front Photo and ID Back Photo.');
+      return;
+    }
+    const payloadSize = frontPhoto.dataUrl.length + backPhoto.dataUrl.length;
+    if (payloadSize > MAX_COMBINED_PAYLOAD_BYTES) {
+      setKycError('Selected photos are too large. Please choose smaller or lower-resolution photos.');
       return;
     }
 
