@@ -523,5 +523,48 @@ test('buildLiveDailyLeaderboard & reconcileCurrentUserLeaderboardEntries merge A
   assert.equal(reconciled[3].isCurrentUser, true);
 });
 
+test('reconcileCurrentUserLeaderboardEntries deduplicates duplicate trade IDs and current-user display aliases', () => {
+  const now = Date.UTC(2026, 11, 21, 10, 0, 0);
+  const tradeA = makeClosedTrade({ id: 'dup-1', amount: 10000, profitLoss: 9200, settledAt: now - 5000 });
+  const tradeB = makeClosedTrade({ id: 'dup-2', amount: 10000, profitLoss: 29780, settledAt: now - 3000 });
+  const reconciled = reconcileCurrentUserLeaderboardEntries({
+    entries: [
+      {
+        rank: 1,
+        traderName: 'Shifatfx',
+        country: 'BD',
+        winRate: 90,
+        tradesCount: 70,
+        netProfit: 50000,
+        grossProfit24h: 50000,
+        grossLoss24h: 0,
+        isCurrentUser: false,
+      },
+      {
+        rank: 2,
+        traderName: 'michal',
+        country: 'US',
+        winRate: 80,
+        tradesCount: 40,
+        netProfit: 14220,
+        grossProfit24h: 14220,
+        grossLoss24h: 0,
+        isCurrentUser: false,
+      },
+    ],
+    userId: 'usr-shifat',
+    traderName: 'shifatfx86',
+    currentUserAliases: ['shifatfx86', 'Shifatfx'],
+    country: 'BD',
+    // Duplicate tradeA must NOT inflate netProfit above 38980
+    liveClosedTrades: [tradeA, tradeA, tradeB],
+    nowMs: now,
+  });
 
-
+  assert.equal(reconciled.length, 2);
+  assert.equal(reconciled[0].traderName, 'shifatfx86');
+  assert.equal(reconciled[0].isCurrentUser, true);
+  assert.equal(reconciled[0].tradesCount, 2);
+  assert.equal(reconciled[0].netProfit, 38980);
+  assert.equal(reconciled[1].traderName, 'michal');
+});

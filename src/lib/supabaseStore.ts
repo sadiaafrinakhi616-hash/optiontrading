@@ -91,6 +91,8 @@ export interface LoadedUserSubcollections {
   transactions: WalletTransaction[];
   demoClosedTrades: ClosedTrade[];
   liveClosedTrades: ClosedTrade[];
+  hadTradesError?: boolean;
+  hadWalletError?: boolean;
 }
 
 export type OpenLiveTradeSupabaseResult =
@@ -1683,6 +1685,9 @@ export async function loadUserSubcollectionsFromSupabase(
         : Promise.resolve({ data: [], error: null }),
     ]);
 
+    const hadWalletError = Boolean(walletRes.error);
+    const hadTradesError = Boolean(tradesRes.error);
+
     const deposits: CryptoDepositRequest[] = [];
     const withdrawals: CryptoWithdrawalRequest[] = [];
     const transactions: WalletTransaction[] = [];
@@ -1814,20 +1819,36 @@ export async function loadUserSubcollectionsFromSupabase(
       });
     }
 
+    const liveClosedById = new Map<string, ClosedTrade>();
+    for (const trade of liveClosedTrades) {
+      const existing = liveClosedById.get(trade.id);
+      if (!existing || trade.settledAt >= existing.settledAt) {
+        liveClosedById.set(trade.id, trade);
+      }
+    }
+    const dedupedLiveClosedTrades = Array.from(liveClosedById.values()).sort(
+      (a, b) => b.settledAt - a.settledAt
+    );
+
     deposits.sort((a, b) => b.createdAt - a.createdAt);
     withdrawals.sort((a, b) => b.createdAt - a.createdAt);
     transactions.sort((a, b) => b.timestamp - a.timestamp);
-    liveClosedTrades.sort((a, b) => b.settledAt - a.settledAt);
 
     return {
       deposits,
       withdrawals,
       transactions,
       demoClosedTrades: [],
-      liveClosedTrades,
+      liveClosedTrades: dedupedLiveClosedTrades,
+      ...(hadTradesError ? { hadTradesError: true } : {}),
+      ...(hadWalletError ? { hadWalletError: true } : {}),
     };
   } catch {
-    return empty;
+    return {
+      ...empty,
+      hadTradesError: true,
+      hadWalletError: true,
+    };
   }
 }
 
@@ -2003,9 +2024,15 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
   const nowMs = params.nowMs ?? Date.now();
   const bounds = getLeaderboardWindowBounds(nowMs);
   const dayKey = getUtcDayKey(bounds.periodStartMs);
-  const todaysTrades = params.liveClosedTrades.filter(
-    (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
-  );
+  const todaysTradesById = new Map<string, ClosedTrade>();
+  for (const t of params.liveClosedTrades) {
+    if (t.settledAt < bounds.periodStartMs || t.settledAt >= bounds.nextResetAtMs) continue;
+    const prev = todaysTradesById.get(t.id);
+    if (!prev || t.settledAt >= prev.settledAt) {
+      todaysTradesById.set(t.id, t);
+    }
+  }
+  const todaysTrades = Array.from(todaysTradesById.values());
   if (todaysTrades.length === 0) return null;
 
   let netProfitUsd = 0;

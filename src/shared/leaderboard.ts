@@ -369,9 +369,15 @@ function summarizeLiveParticipant(
   participant: LiveTraderParticipant,
   bounds: LeaderboardWindowBounds
 ): Omit<LeaderboardEntry, 'rank'> {
-  const dailyLiveTrades = participant.liveClosedTrades.filter(
-    (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
-  );
+  const dailyTradesById = new Map<string, ClosedTrade>();
+  for (const t of participant.liveClosedTrades) {
+    if (t.settledAt < bounds.periodStartMs || t.settledAt >= bounds.nextResetAtMs) continue;
+    const prev = dailyTradesById.get(t.id);
+    if (!prev || t.settledAt >= prev.settledAt) {
+      dailyTradesById.set(t.id, t);
+    }
+  }
+  const dailyLiveTrades = Array.from(dailyTradesById.values());
   const tradesCount = dailyLiveTrades.length;
   const wins = dailyLiveTrades.filter((t) => t.outcome === 'WON').length;
   const winRate = tradesCount > 0 ? Math.round((wins / tradesCount) * 1000) / 10 : 0;
@@ -468,7 +474,15 @@ export function applyAdminLeaderboardSettingsToSummaries(
     return automaticSummaries;
   }
   const normalized = normalizeAdminLeaderboardSettings(adminLeaderboardSettings);
-  const customSummaries = adminCustomEntriesToSummaries(normalized);
+  const rawCustomSummaries = adminCustomEntriesToSummaries(normalized);
+  const seenCustomKeys = new Set<string>();
+  const customSummaries: Omit<LeaderboardEntry, 'rank'>[] = [];
+  for (const entry of rawCustomSummaries) {
+    const key = `${entry.traderName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(entry.country)}`;
+    if (seenCustomKeys.has(key)) continue;
+    seenCustomKeys.add(key);
+    customSummaries.push(entry);
+  }
   if (customSummaries.length === 0) {
     return normalized.mergeWithAutomatic ? automaticSummaries : automaticSummaries.filter((s) => s.isCurrentUser);
   }
@@ -562,6 +576,7 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   entries: readonly LeaderboardEntry[];
   userId?: string;
   traderName?: string;
+  currentUserAliases?: readonly string[];
   country?: string;
   liveClosedTrades: readonly ClosedTrade[];
   nowMs?: number;
@@ -571,6 +586,13 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   const bounds = getLeaderboardWindowBounds(nowMs);
   const label = params.traderName?.trim() || 'You (Active Trader)';
   const normLabel = label.toLowerCase();
+  const aliasSet = new Set<string>([normLabel]);
+  if (params.currentUserAliases) {
+    for (const alias of params.currentUserAliases) {
+      const cleaned = alias?.trim().toLowerCase();
+      if (cleaned) aliasSet.add(cleaned);
+    }
+  }
 
   const currentSummary = summarizeLiveParticipant(
     {
@@ -588,7 +610,7 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   for (const entry of params.entries) {
     if (entry.isCurrentUser) continue;
     const entryNormName = entry.traderName.trim().toLowerCase();
-    if (entryNormName === normLabel) continue;
+    if (aliasSet.has(entryNormName)) continue;
     const dedupeKey = `${entryNormName}::${normalizeLeaderboardCountryCode(entry.country)}`;
     if (seenOtherKeys.has(dedupeKey)) continue;
     seenOtherKeys.add(dedupeKey);
