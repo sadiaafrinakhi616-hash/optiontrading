@@ -66,6 +66,7 @@ import {
   mergeCloudUserSubcollectionsIntoLocal,
   mergeQuotexUsersIntoLocal,
   readKycFileForUser,
+  removeUserById,
   restoreOrMergeCloudTraders,
   revokeUserSessions,
   saveKycDocumentsForUser,
@@ -2266,6 +2267,15 @@ export async function createBrokerApp(
       ]),
     ]);
     if (!cloudPasswordSaved && isServerSupabaseConfigured() && user.passwordHash) {
+      if (isServerless) {
+        removeUserById(user.id);
+        res.status(503).json({
+          error:
+            'Unable to save your account to the cloud database right now. Please try again in a few seconds.',
+          code: 'CLOUD_SAVE_FAILED',
+        });
+        return;
+      }
       schedulePasswordHashCloudRetry({
         uid: user.id,
         email: user.email,
@@ -2355,6 +2365,14 @@ export async function createBrokerApp(
       res.status(401).json({
         error:
           'No password is saved for this account yet. Sign in with Google below or click "Forgot your password?" to set a password.',
+      });
+      return;
+    }
+    if (!user && isServerless && !isServerSupabaseConfigured()) {
+      res.status(503).json({
+        error:
+          'Account sync is temporarily unavailable on this server. Please sign in with Google or try again after the database is connected.',
+        code: 'CLOUD_DB_NOT_CONFIGURED',
       });
       return;
     }

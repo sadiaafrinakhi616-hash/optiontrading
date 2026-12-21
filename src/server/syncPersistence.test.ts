@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ensureUserProfileInSupabaseRest,
+  extractPasswordHashFromProfileRow,
   getPublicSupabaseClientConfigServer,
   pickAuthoritativeProfileRowRest,
 } from './supabaseRest';
@@ -178,5 +180,58 @@ test('getPublicSupabaseClientConfigServer returns SUPABASE_URL and SUPABASE_ANON
     else process.env.VITE_SUPABASE_ANON_KEY = prevViteAnon;
     if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+  }
+});
+
+test('ensureUserProfileInSupabaseRest falls back to minimal schema insert and preserves password hash and country', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevFetch = globalThis.fetch;
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const sampleHash = `${'a'.repeat(32)}:${'b'.repeat(128)}`;
+
+  try {
+    process.env.SUPABASE_URL = 'https://mock-proj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'public-anon-key-0123456789abcdef';
+
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      seenBodies.push(parsed);
+      // Reject attempts 1 & 2 (simulate older profiles table missing password_hash, role, and last_seen_at)
+      if (seenBodies.length <= 2) {
+        return new Response(JSON.stringify({ message: 'column does not exist' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      // Accept minimal schema insert on attempt 3
+      return new Response(JSON.stringify([parsed]), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const inserted = await ensureUserProfileInSupabaseRest({
+      uid: 'usr-minimal-test-1',
+      email: 'newtrader@example.com',
+      passwordHash: sampleHash,
+      fullName: 'New Trader',
+      country: 'Bangladesh',
+      skipInitialSelect: true,
+    });
+
+    assert.ok(inserted);
+    assert.equal(seenBodies.length, 3);
+    assert.equal('password_hash' in seenBodies[2], false);
+    assert.equal('role' in seenBodies[2], false);
+    assert.equal('last_seen_at' in seenBodies[2], false);
+    assert.equal(seenBodies[2].country, 'Bangladesh');
+    assert.equal(extractPasswordHashFromProfileRow(inserted), sampleHash);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
   }
 });

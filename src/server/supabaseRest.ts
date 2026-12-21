@@ -1081,9 +1081,6 @@ export async function saveUserPasswordHashToSupabaseRest(params: {
     }
 
     const idsToUpdate = Array.from(matchedRows.keys());
-    if (idsToUpdate.length === 0 && cleanId) {
-      idsToUpdate.push(cleanId);
-    }
     if (idsToUpdate.length === 0) return false;
 
     const directPatchRes = await supabaseRestFetch(
@@ -1184,7 +1181,7 @@ export async function ensureUserProfileInSupabaseRest(params: {
       email: cleanEmail,
       display_name: (params.fullName || cleanEmail.split('@')[0] || 'Trader').trim().slice(0, 80),
       role: (params.role || 'user').trim(),
-      country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
+      country: (params.country || 'BD').trim().slice(0, 60) || 'BD',
       active_mode: 'DEMO',
       demo_balance: roundUsd(Math.max(0, params.demoBalance ?? 10000)),
       live_balance: roundUsd(Math.max(0, params.liveBalance ?? 0)),
@@ -1225,6 +1222,35 @@ export async function ensureUserProfileInSupabaseRest(params: {
           | null;
         if (Array.isArray(inserted) && inserted.length > 0) {
           return inserted[0];
+        }
+      }
+
+      // Final minimal-schema fallback for older Supabase profiles tables missing role/last_seen_at/password_hash
+      if (!fallbackInsertRes || !fallbackInsertRes.ok) {
+        const minimalInsertRes = await supabaseRestFetch('profiles?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+          body: JSON.stringify({
+            id: cleanId,
+            email: cleanEmail,
+            display_name: basePayload.display_name,
+            country: basePayload.country,
+            active_mode: 'DEMO',
+            demo_balance: basePayload.demo_balance,
+            live_balance: basePayload.live_balance,
+            is_public_leaderboard: true,
+            ledger_updated_at: nowMs,
+            kyc_submission: { _authPasswordHash: validHash },
+            updated_at: basePayload.updated_at,
+          }),
+        });
+        if (minimalInsertRes && minimalInsertRes.ok) {
+          const inserted = (await minimalInsertRes.json().catch(() => null)) as
+            | Record<string, unknown>[]
+            | null;
+          if (Array.isArray(inserted) && inserted.length > 0) {
+            return inserted[0];
+          }
         }
       }
     }

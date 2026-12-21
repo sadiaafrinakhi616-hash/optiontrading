@@ -934,6 +934,10 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                       data-testid="landing-email-input"
                       name="email"
                       type="email"
+                      inputMode="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       autoComplete={mode === 'login' ? 'username' : 'email'}
                       required
                       value={email}
@@ -960,6 +964,9 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                         data-testid="landing-password-input"
                         name="password"
                         type={showPassword ? 'text' : 'password'}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                         required
                         value={password}
@@ -992,6 +999,9 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                         id="landing-confirm-password"
                         name="confirmPassword"
                         type={showPassword ? 'text' : 'password'}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         autoComplete="new-password"
                         required
                         value={confirmPassword}

@@ -491,6 +491,14 @@ export function createUser(params: {
   return user;
 }
 
+export function removeUserById(userId: string): boolean {
+  const idx = usersCache.findIndex((u) => u.id === userId);
+  if (idx < 0) return false;
+  usersCache.splice(idx, 1);
+  saveUsersToDisk();
+  return true;
+}
+
 export function setUserPassword(user: StoredUser, newPassword: string): StoredUser {
   user.passwordHash = hashPassword(newPassword);
   user.passwordUpdatedAt = Date.now();
