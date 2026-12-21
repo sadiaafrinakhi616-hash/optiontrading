@@ -38,6 +38,53 @@ async function startServer() {
     void refreshFxAnchors().catch(() => {});
   }, 5 * 60_000);
 
+  const resolveSiteBaseUrl = (req: express.Request): string => {
+    const envUrl = process.env.APP_URL?.trim();
+    if (envUrl) {
+      return envUrl.replace(/\/+$/, '');
+    }
+    const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+    const host = (req.get('x-forwarded-host') || req.get('host') || 'optiontrading-ly9p.vercel.app')
+      .split(',')[0]
+      .trim();
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  };
+
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = resolveSiteBaseUrl(req);
+    res
+      .type('text/plain')
+      .send(`User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin\n\nSitemap: ${baseUrl}/sitemap.xml\n`);
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const baseUrl = resolveSiteBaseUrl(req);
+    const today = new Date().toISOString().slice(0, 10);
+    res.type('application/xml').send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+        `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+        `  <url>\n` +
+        `    <loc>${baseUrl}/</loc>\n` +
+        `    <lastmod>${today}</lastmod>\n` +
+        `    <changefreq>daily</changefreq>\n` +
+        `    <priority>1.0</priority>\n` +
+        `  </url>\n` +
+        `  <url>\n` +
+        `    <loc>${baseUrl}/about.html</loc>\n` +
+        `    <lastmod>${today}</lastmod>\n` +
+        `    <changefreq>weekly</changefreq>\n` +
+        `    <priority>0.8</priority>\n` +
+        `  </url>\n` +
+        `  <url>\n` +
+        `    <loc>${baseUrl}/faq.html</loc>\n` +
+        `    <lastmod>${today}</lastmod>\n` +
+        `    <changefreq>weekly</changefreq>\n` +
+        `    <priority>0.8</priority>\n` +
+        `  </url>\n` +
+        `</urlset>\n`
+    );
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

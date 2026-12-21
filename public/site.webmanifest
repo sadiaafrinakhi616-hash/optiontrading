@@ -1,0 +1,17 @@
+{
+  "name": "Option Trading",
+  "short_name": "Option Trading",
+  "description": "24/7 OTC markets, live Forex pairs, instant trade execution, and up to 92% payout with a free $10,000 Demo account.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0e11",
+  "theme_color": "#0b0e11",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

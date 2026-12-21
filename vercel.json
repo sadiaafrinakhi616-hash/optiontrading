@@ -47,7 +47,7 @@
       "destination": "/api/index?__vercel_path=$1"
     },
     {
-      "source": "/((?!api(?:/|$)).*)",
+      "source": "/((?!api(?:/|$)|robots\\.txt$|sitemap\\.xml$|site\\.webmanifest$|og-image\\.jpg$|favicon\\.svg$|about\\.html$|faq\\.html$).*)",
       "destination": "/index.html"
     }
   ]

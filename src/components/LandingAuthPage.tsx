@@ -1145,6 +1145,107 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
         </div>
       </main>
 
+      {/* Public SEO Platform Overview, FAQ & Crawlable Footer */}
+      <section
+        aria-label="Option Trading Platform Overview"
+        className="relative z-10 w-full border-t border-white/[0.06] bg-[#070a0f]/75 px-4 py-12"
+      >
+        <div className="max-w-5xl mx-auto space-y-10">
+          <div className="text-center max-w-2xl mx-auto space-y-3">
+            <h2
+              className="text-xl sm:text-2xl font-bold text-white tracking-tight"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Option Trading – 24/7 Live OTC &amp; Forex Broker
+            </h2>
+            <p className="text-sm text-slate-400 leading-relaxed">
+              Trade binary options across live Forex currency pairs and 24/7 OTC markets with real-time
+              candlestick charts, instant execution, competitive payouts up to 92%, and a free $10,000 Demo
+              account.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <article className="rounded-xl border border-white/[0.08] bg-[#0d131d]/90 p-5">
+              <h3 className="text-sm font-semibold text-[#00e676] mb-1.5">24/7 OTC &amp; Forex Markets</h3>
+              <p className="text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Access continuous OTC trading around the clock alongside live global Forex market sessions.
+              </p>
+            </article>
+            <article className="rounded-xl border border-white/[0.08] bg-[#0d131d]/90 p-5">
+              <h3 className="text-sm font-semibold text-[#38bdf8] mb-1.5">Free $10,000 Demo Account</h3>
+              <p className="text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Practice option trading risk-free with virtual funds before switching seamlessly to your Live
+                account.
+              </p>
+            </article>
+            <article className="rounded-xl border border-white/[0.08] bg-[#0d131d]/90 p-5">
+              <h3 className="text-sm font-semibold text-[#f59e0b] mb-1.5">Up to 92% Payout</h3>
+              <p className="text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Fast settlement, transparent payout rates, live trade history, and daily UTC trader rankings.
+              </p>
+            </article>
+          </div>
+
+          <div className="max-w-3xl mx-auto space-y-2.5">
+            <h2 className="text-base font-semibold text-white mb-3 text-center">
+              Frequently Asked Questions
+            </h2>
+            <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
+              <summary className="cursor-pointer font-medium text-slate-100">
+                What is Option Trading?
+              </summary>
+              <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Option Trading is an online binary options trading platform offering 24/7 OTC markets, live
+                Forex currency pairs, interactive candlestick charts, and instant trade execution.
+              </p>
+            </details>
+            <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
+              <summary className="cursor-pointer font-medium text-slate-100">
+                Does Option Trading offer a free demo account?
+              </summary>
+              <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Yes. Every trader can practice strategies risk-free with a $10,000 free Demo account before
+                trading on a Live account.
+              </p>
+            </details>
+            <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
+              <summary className="cursor-pointer font-medium text-slate-100">
+                Are OTC markets available 24/7 on Option Trading?
+              </summary>
+              <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Yes, OTC currency pairs remain open 24 hours a day, 7 days a week, alongside live global Forex
+                market sessions.
+              </p>
+            </details>
+            <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
+              <summary className="cursor-pointer font-medium text-slate-100">
+                What is the maximum payout on Option Trading?
+              </summary>
+              <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
+                Option Trading offers competitive payouts of up to 92% depending on the selected market pair
+                and session conditions.
+              </p>
+            </details>
+          </div>
+
+          <footer className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-6 border-t border-white/[0.06] text-xs text-slate-400">
+            <span>© {new Date().getFullYear()} Option Trading. Risk warning: trading involves risk of loss.</span>
+            <nav aria-label="Footer" className="flex items-center gap-4">
+              <a href="/about.html" className="hover:text-white transition-colors">
+                About
+              </a>
+              <a href="/faq.html" className="hover:text-white transition-colors">
+                FAQ
+              </a>
+              <a href="/sitemap.xml" className="hover:text-white transition-colors">
+                Sitemap
+              </a>
+            </nav>
+          </footer>
+        </div>
+      </section>
+
       {/* Info Modals (About us, FAQ, Blog, Forgot Password) - Obsidian Black 3D */}
       {infoModal && (
         <div
