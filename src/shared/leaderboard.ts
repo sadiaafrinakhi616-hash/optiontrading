@@ -1,6 +1,8 @@
 import {
   DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
+  DEFAULT_LEADERBOARD_DISPLAY_LIMIT,
   MAX_ADMIN_LEADERBOARD_ENTRIES,
+  MAX_LEADERBOARD_DISPLAY_LIMIT,
   type AdminLeaderboardCustomEntry,
   type AdminLeaderboardSettings,
   type ClosedTrade,
@@ -226,10 +228,17 @@ export function normalizeAdminLeaderboardSettings(raw: unknown): AdminLeaderboar
     });
   }
 
+  const rawMaxDisplay = Number(obj.maxDisplayCount);
+  const maxDisplayCount =
+    Number.isFinite(rawMaxDisplay) && rawMaxDisplay >= 1
+      ? Math.min(MAX_LEADERBOARD_DISPLAY_LIMIT, Math.max(1, Math.floor(rawMaxDisplay)))
+      : DEFAULT_LEADERBOARD_DISPLAY_LIMIT;
+
   return {
     enabled: obj.enabled === true,
     mergeWithAutomatic: obj.mergeWithAutomatic !== false,
     customEntries,
+    maxDisplayCount,
     updatedAt:
       typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
         ? Math.floor(obj.updatedAt)
@@ -300,6 +309,22 @@ export function validateAdminLeaderboardSettingsInput(raw: unknown):
     });
   }
 
+  let maxDisplayCount = DEFAULT_LEADERBOARD_DISPLAY_LIMIT;
+  if (obj.maxDisplayCount !== undefined && obj.maxDisplayCount !== null && obj.maxDisplayCount !== '') {
+    const parsedLimit = Number(obj.maxDisplayCount);
+    if (
+      !Number.isFinite(parsedLimit) ||
+      parsedLimit < 1 ||
+      parsedLimit > MAX_LEADERBOARD_DISPLAY_LIMIT
+    ) {
+      return {
+        ok: false,
+        error: `Visible leaderboard limit must be between 1 and ${MAX_LEADERBOARD_DISPLAY_LIMIT}.`,
+      };
+    }
+    maxDisplayCount = Math.floor(parsedLimit);
+  }
+
   sanitizedEntries.sort((a, b) => b.netProfit - a.netProfit);
 
   return {
@@ -308,6 +333,7 @@ export function validateAdminLeaderboardSettingsInput(raw: unknown):
       enabled: obj.enabled === true,
       mergeWithAutomatic: obj.mergeWithAutomatic !== false,
       customEntries: sanitizedEntries,
+      maxDisplayCount,
       updatedAt:
         typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
           ? Math.floor(obj.updatedAt)

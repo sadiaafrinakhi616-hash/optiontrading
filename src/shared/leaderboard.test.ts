@@ -566,3 +566,40 @@ test('reconcileCurrentUserLeaderboardEntries deduplicates duplicate trade IDs an
   assert.equal(reconciled[0].netProfit, 38980);
   assert.equal(reconciled[1].traderName, 'michal');
 });
+
+test('leaderboard maxDisplayCount defaults to 15 and validates admin overrides (1..50)', () => {
+  const defaultNorm = normalizeAdminLeaderboardSettings({ enabled: true, customEntries: [] });
+  assert.equal(defaultNorm.maxDisplayCount, 15);
+
+  const clampedHigh = normalizeAdminLeaderboardSettings({
+    enabled: true,
+    customEntries: [],
+    maxDisplayCount: 120,
+  });
+  assert.equal(clampedHigh.maxDisplayCount, 50);
+
+  const validOverride = validateAdminLeaderboardSettingsInput({
+    enabled: true,
+    mergeWithAutomatic: true,
+    maxDisplayCount: 25,
+    customEntries: [],
+  });
+  assert.equal(validOverride.ok, true);
+  if (validOverride.ok) {
+    assert.equal(validOverride.settings.maxDisplayCount, 25);
+  }
+
+  const invalidLow = validateAdminLeaderboardSettingsInput({
+    enabled: true,
+    maxDisplayCount: 0,
+    customEntries: [],
+  });
+  assert.equal(invalidLow.ok, false);
+
+  const invalidHigh = validateAdminLeaderboardSettingsInput({
+    enabled: true,
+    maxDisplayCount: 51,
+    customEntries: [],
+  });
+  assert.equal(invalidHigh.ok, false);
+});

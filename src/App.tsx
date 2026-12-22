@@ -146,6 +146,7 @@ import {
   DEMO_REFILL_TARGET,
   DEFAULT_ASSET_PAYOUTS,
   DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
+  DEFAULT_LEADERBOARD_DISPLAY_LIMIT,
   DEFAULT_OTC_CONTROLS,
   DEFAULT_PAYMENT_METHODS,
   applyOptimisticTradeToState,
@@ -342,6 +343,76 @@ function loadReadNotificationIds(): string[] {
   }
 }
 
+const DELETED_NOTIFICATIONS_KEY = 'option_trading_deleted_notifications_v1';
+
+function loadDeletedNotificationIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(DELETED_NOTIFICATIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string').slice(-150)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDeletedNotificationIds(ids: Set<string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      DELETED_NOTIFICATIONS_KEY,
+      JSON.stringify(Array.from(ids).slice(-150))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function mergeNotificationsStable(
+  prev: AdminBroadcastNotification[],
+  incoming: readonly AdminBroadcastNotification[],
+  deletedIds?: ReadonlySet<string>
+): AdminBroadcastNotification[] {
+  if (incoming.length === 0) return prev;
+  const map = new Map<string, AdminBroadcastNotification>();
+  for (const item of prev) {
+    if (!deletedIds || !deletedIds.has(item.id)) {
+      map.set(item.id, item);
+    }
+  }
+  for (const item of incoming) {
+    if (!item || typeof item.id !== 'string' || !item.id) continue;
+    if (deletedIds && deletedIds.has(item.id)) continue;
+    map.set(item.id, item);
+  }
+  const next = Array.from(map.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 50);
+
+  if (next.length === prev.length) {
+    let identical = true;
+    for (let i = 0; i < next.length; i += 1) {
+      const a = next[i];
+      const b = prev[i];
+      if (
+        a.id !== b.id ||
+        a.title !== b.title ||
+        a.message !== b.message ||
+        a.category !== b.category ||
+        a.createdAt !== b.createdAt
+      ) {
+        identical = false;
+        break;
+      }
+    }
+    if (identical) return prev;
+  }
+  return next;
+}
+
 interface TerminalPrefs {
   selectedSymbol: AssetSymbol;
   timeframe: Timeframe;
@@ -460,7 +531,26 @@ export default function App() {
   const [readNotificationIds, setReadNotificationIds] = useState<string[]>(() =>
     loadReadNotificationIds()
   );
+  const deletedNotificationIdsRef = useRef<Set<string>>(new Set(loadDeletedNotificationIds()));
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+
+  const applyNotificationsUpdate = useCallback(
+    (incoming: AdminBroadcastNotification[], options?: { deletedId?: string }) => {
+      if (options?.deletedId) {
+        const cleanId = options.deletedId.trim();
+        if (cleanId) {
+          deletedNotificationIdsRef.current.add(cleanId);
+          saveDeletedNotificationIds(deletedNotificationIdsRef.current);
+          setNotifications((prev) => prev.filter((item) => item.id !== cleanId));
+          return;
+        }
+      }
+      setNotifications((prev) =>
+        mergeNotificationsStable(prev, incoming, deletedNotificationIdsRef.current)
+      );
+    },
+    []
+  );
 
   const [user, setUser] = useState<UserProfile | null>(null);
   const currentUserRef = useRef<UserProfile | null>(null);
@@ -1284,7 +1374,9 @@ export default function App() {
         });
       }
       if (cloudNotifications && cloudNotifications.length > 0) {
-        setNotifications(cloudNotifications);
+        setNotifications((prev) =>
+          mergeNotificationsStable(prev, cloudNotifications, deletedNotificationIdsRef.current)
+        );
       }
     } catch {
       // Non-fatal fallback
@@ -2526,7 +2618,10 @@ export default function App() {
             )
             .then((notifParsed) => {
               if (notifParsed.ok && notifParsed.data && Array.isArray(notifParsed.data.notifications)) {
-                setNotifications(notifParsed.data.notifications);
+                const incoming = notifParsed.data.notifications;
+                setNotifications((prev) =>
+                  mergeNotificationsStable(prev, incoming, deletedNotificationIdsRef.current)
+                );
               }
             })
             .catch(() => undefined);
@@ -2903,13 +2998,9 @@ export default function App() {
 
     const unsubNotifications = subscribeNotificationsFromSupabase((cloudNotifs) => {
       if (!active) return;
-      setNotifications((prev) => {
-        if (cloudNotifs.length === 0 && prev.length > 0) return prev;
-        const map = new Map<string, AdminBroadcastNotification>();
-        for (const item of prev) map.set(item.id, item);
-        for (const item of cloudNotifs) map.set(item.id, item);
-        return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
-      });
+      setNotifications((prev) =>
+        mergeNotificationsStable(prev, cloudNotifs, deletedNotificationIdsRef.current)
+      );
     });
 
     const unsubBonusCodes = subscribeBonusCodesFromSupabase((cloudCodes) => {
@@ -3802,8 +3893,11 @@ export default function App() {
         if (typeof data.forexMarketStatus?.open === 'boolean') {
           setForexMarketOpen(data.forexMarketStatus.open);
         }
-        if (Array.isArray(data.notifications)) {
-          setNotifications(data.notifications);
+        if (Array.isArray(data.notifications) && data.notifications.length > 0) {
+          const incomingNotifs = data.notifications;
+          setNotifications((prev) =>
+            mergeNotificationsStable(prev, incomingNotifs, deletedNotificationIdsRef.current)
+          );
         }
       } catch {
         // Fallback to SSE stream / client simulation updates
@@ -6525,7 +6619,7 @@ export default function App() {
           })
         }
         onPaymentMethodsUpdated={setPaymentMethods}
-        onNotificationsUpdated={setNotifications}
+        onNotificationsUpdated={applyNotificationsUpdate}
         onOtpSettingsUpdated={setOtpSettings}
         onWalletUpdated={bootstrapSessionAndMarket}
       />
@@ -6683,6 +6777,9 @@ export default function App() {
                 user={user}
                 resetAtMs={effectiveLeaderboardResetAt}
                 clockOffsetMs={clockOffsetMs}
+                maxDisplayCount={
+                  leaderboardSettings.maxDisplayCount ?? DEFAULT_LEADERBOARD_DISPLAY_LIMIT
+                }
                 onAutoRefresh={() => void refreshLeaderboardState()}
                 onClose={() => setLeaderboardOpen(false)}
               />
@@ -6700,6 +6797,9 @@ export default function App() {
                   user={user}
                   resetAtMs={effectiveLeaderboardResetAt}
                   clockOffsetMs={clockOffsetMs}
+                  maxDisplayCount={
+                    leaderboardSettings.maxDisplayCount ?? DEFAULT_LEADERBOARD_DISPLAY_LIMIT
+                  }
                   onAutoRefresh={() => void refreshLeaderboardState()}
                   onClose={() => setLeaderboardOpen(false)}
                 />

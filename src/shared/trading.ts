@@ -1102,6 +1102,8 @@ export interface LeaderboardEntry {
 }
 
 export const MAX_ADMIN_LEADERBOARD_ENTRIES = 20;
+export const DEFAULT_LEADERBOARD_DISPLAY_LIMIT = 15;
+export const MAX_LEADERBOARD_DISPLAY_LIMIT = 50;
 
 export interface AdminLeaderboardCustomEntry {
   id: string;
@@ -1116,6 +1118,7 @@ export interface AdminLeaderboardSettings {
   enabled: boolean;
   mergeWithAutomatic: boolean;
   customEntries: AdminLeaderboardCustomEntry[];
+  maxDisplayCount?: number;
   updatedAt?: number;
 }
 
@@ -1123,6 +1126,7 @@ export const DEFAULT_ADMIN_LEADERBOARD_SETTINGS: AdminLeaderboardSettings = {
   enabled: false,
   mergeWithAutomatic: true,
   customEntries: [],
+  maxDisplayCount: DEFAULT_LEADERBOARD_DISPLAY_LIMIT,
   updatedAt: 0,
 };
 

@@ -6,13 +6,19 @@ import {
   getLeaderboardWindowBounds,
   normalizeLeaderboardCountryCode,
 } from '../shared/leaderboard';
-import { formatCurrency, type LeaderboardEntry } from '../shared/trading';
+import {
+  DEFAULT_LEADERBOARD_DISPLAY_LIMIT,
+  MAX_LEADERBOARD_DISPLAY_LIMIT,
+  formatCurrency,
+  type LeaderboardEntry,
+} from '../shared/trading';
 
 interface LeaderboardViewProps {
   entries: LeaderboardEntry[];
   user?: UserProfile | null;
   resetAtMs?: number;
   clockOffsetMs?: number;
+  maxDisplayCount?: number;
   onAutoRefresh?: () => void;
   onClose?: () => void;
 }
@@ -429,6 +435,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   user,
   resetAtMs,
   clockOffsetMs = 0,
+  maxDisplayCount = DEFAULT_LEADERBOARD_DISPLAY_LIMIT,
   onAutoRefresh,
   onClose,
 }) => {
@@ -485,13 +492,18 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     [effectiveEntries]
   );
 
+  const effectiveMaxDisplay =
+    typeof maxDisplayCount === 'number' && Number.isFinite(maxDisplayCount)
+      ? Math.min(MAX_LEADERBOARD_DISPLAY_LIMIT, Math.max(1, Math.floor(maxDisplayCount)))
+      : DEFAULT_LEADERBOARD_DISPLAY_LIMIT;
+
   const topProfitEntries = useMemo(() => {
     const profitable = effectiveEntries.filter((entry) => entry.netProfit > 0);
-    return profitable.slice(0, 50).map((entry, idx) => ({
+    return profitable.slice(0, effectiveMaxDisplay).map((entry, idx) => ({
       ...entry,
       displayRank: idx + 1,
     }));
-  }, [effectiveEntries]);
+  }, [effectiveEntries, effectiveMaxDisplay]);
 
   const userCode = user?.fullName?.trim() ? user.fullName : toNumericUserCode(user);
   const userCountry = resolveCountryCode(user?.country ?? 'BD');

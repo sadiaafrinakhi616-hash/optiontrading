@@ -54,8 +54,10 @@ import {
   ASSET_MAP,
   DEFAULT_ADMIN_LEADERBOARD_SETTINGS,
   DEFAULT_ASSET_PAYOUTS,
+  DEFAULT_LEADERBOARD_DISPLAY_LIMIT,
   DEFAULT_OTC_CONTROLS,
   MAX_ADMIN_LEADERBOARD_ENTRIES,
+  MAX_LEADERBOARD_DISPLAY_LIMIT,
   OTC_SYMBOLS,
   formatAssetPrice,
   formatCurrency,
@@ -193,7 +195,10 @@ interface AdminDashboardProps {
     settingsUpdatedAt?: number
   ) => void;
   onPaymentMethodsUpdated: (methods: PaymentMethodConfig[]) => void;
-  onNotificationsUpdated?: (notifications: AdminBroadcastNotification[]) => void;
+  onNotificationsUpdated?: (
+    notifications: AdminBroadcastNotification[],
+    options?: { deletedId?: string }
+  ) => void;
   onOtpSettingsUpdated?: (settings: OtpSecuritySettings) => void;
   onWalletUpdated: () => Promise<void>;
 }
@@ -1060,9 +1065,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             prev.length === 0 ? incomingTraders : mergeTraderFromCloudEmail(prev, incomingTraders)
           );
         }
-        if (Array.isArray(data.notifications)) {
-          setNotifications(data.notifications);
-          onNotificationsUpdatedRef.current?.(data.notifications);
+        if (Array.isArray(data.notifications) && data.notifications.length > 0) {
+          const incomingNotifs = data.notifications;
+          setNotifications((prev) => {
+            const map = new Map<string, AdminBroadcastNotification>();
+            for (const item of prev) map.set(item.id, item);
+            for (const item of incomingNotifs) map.set(item.id, item);
+            return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
+          });
+          onNotificationsUpdatedRef.current?.(incomingNotifs);
         }
         if (Array.isArray(data.bonusCodes)) {
           setBonusCodes(data.bonusCodes);
@@ -1731,7 +1742,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setNotifications(data.notifications);
         onNotificationsUpdatedRef.current?.(data.notifications);
       }
-      if (isCloudAdmin && data.notification) {
+      if ((getSupabaseConfig().configured || isCloudAdmin) && data.notification) {
         await saveNotificationToSupabase(data.notification);
         setCloudLastSyncedAt(Date.now());
       }
@@ -1765,9 +1776,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }>(res, 'Failed to remove notification.');
       if (Array.isArray(data.notifications)) {
         setNotifications(data.notifications);
-        onNotificationsUpdatedRef.current?.(data.notifications);
+        onNotificationsUpdatedRef.current?.(data.notifications, { deletedId: notifId });
       }
-      if (isCloudAdmin) {
+      if (getSupabaseConfig().configured || isCloudAdmin) {
         await deleteNotificationFromSupabase(notifId);
         setCloudLastSyncedAt(Date.now());
       }
@@ -1812,7 +1823,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (Array.isArray(data.bonusCodes)) {
         setBonusCodes(data.bonusCodes);
       }
-      if (isCloudAdmin) {
+      if (getSupabaseConfig().configured || isCloudAdmin) {
         await saveBonusCodeToSupabase(data.bonusCode);
         setCloudLastSyncedAt(Date.now());
       }
@@ -1855,7 +1866,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (Array.isArray(data.bonusCodes)) {
         setBonusCodes(data.bonusCodes);
       }
-      if (isCloudAdmin) {
+      if (getSupabaseConfig().configured || isCloudAdmin) {
         await saveBonusCodeToSupabase(data.bonusCode);
         setCloudLastSyncedAt(Date.now());
       }
@@ -1891,7 +1902,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (Array.isArray(data.bonusCodes)) {
         setBonusCodes(data.bonusCodes);
       }
-      if (isCloudAdmin) {
+      if (getSupabaseConfig().configured || isCloudAdmin) {
         await deleteBonusCodeFromSupabase(item.id);
         setCloudLastSyncedAt(Date.now());
       }
@@ -3708,6 +3719,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         body: JSON.stringify({
           enabled: lbDraft.enabled,
           mergeWithAutomatic: lbDraft.mergeWithAutomatic,
+          maxDisplayCount: Math.min(
+            MAX_LEADERBOARD_DISPLAY_LIMIT,
+            Math.max(
+              1,
+              Math.floor(
+                Number(lbDraft.maxDisplayCount) || DEFAULT_LEADERBOARD_DISPLAY_LIMIT
+              )
+            )
+          ),
           customEntries: lbDraft.customEntries.map((row) => ({
             id: row.id,
             traderName: row.traderName.trim(),
@@ -6525,6 +6545,63 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     >
                       {lbDraft.mergeWithAutomatic ? 'Keep ON' : 'Custom Only'}
                     </button>
+                  </div>
+                </div>
+
+                {/* Visible Leaderboard Positions Limit (default Top 15) */}
+                <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <div className="text-sm font-bold text-white flex items-center gap-2">
+                      <span>Visible Leaderboard Positions</span>
+                      <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-amber-500/15 text-amber-300 tabular-nums">
+                        Top {lbDraft.maxDisplayCount ?? DEFAULT_LEADERBOARD_DISPLAY_LIMIT}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Default shows up to Top {DEFAULT_LEADERBOARD_DISPLAY_LIMIT} profitable traders on the terminal leaderboard. Increase here to display more positions (1–{MAX_LEADERBOARD_DISPLAY_LIMIT}).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[10, 15, 20, 50].map((preset) => {
+                      const active =
+                        (lbDraft.maxDisplayCount ?? DEFAULT_LEADERBOARD_DISPLAY_LIMIT) === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          data-testid={`lb-limit-preset-${preset}`}
+                          onClick={() => {
+                            setLbDraft((prev) => ({ ...prev, maxDisplayCount: preset }));
+                            setLbDirty(true);
+                          }}
+                          className={`px-2.5 h-8 rounded-lg text-xs font-bold tabular-nums cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-amber-400 text-[#1b1200]'
+                              : 'bg-white/[0.07] text-slate-300 hover:bg-white/[0.14] hover:text-white'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      );
+                    })}
+                    <input
+                      type="number"
+                      min={1}
+                      max={MAX_LEADERBOARD_DISPLAY_LIMIT}
+                      step={1}
+                      aria-label="Visible leaderboard positions limit"
+                      data-testid="lb-max-display-input"
+                      value={lbDraft.maxDisplayCount ?? DEFAULT_LEADERBOARD_DISPLAY_LIMIT}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        const nextLimit = Number.isFinite(raw)
+                          ? Math.min(MAX_LEADERBOARD_DISPLAY_LIMIT, Math.max(1, Math.floor(raw)))
+                          : DEFAULT_LEADERBOARD_DISPLAY_LIMIT;
+                        setLbDraft((prev) => ({ ...prev, maxDisplayCount: nextLimit }));
+                        setLbDirty(true);
+                      }}
+                      className="w-16 h-8 px-2 rounded-lg bg-[#151a21] border border-white/[0.14] text-xs font-bold font-mono tabular-nums text-white text-center focus:outline-none focus:border-amber-400/60"
+                    />
                   </div>
                 </div>
 
