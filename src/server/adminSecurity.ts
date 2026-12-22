@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 
-export const ADMIN_SESSION_MAX_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours absolute max
-export const ADMIN_SESSION_IDLE_TTL_MS = 10 * 60 * 1000; // 10 minutes inactivity timeout
+export const ADMIN_SESSION_MAX_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours absolute max
+export const ADMIN_SESSION_IDLE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours inactivity timeout
 export const MAX_ADMIN_LOGIN_FAILURES = 5;
 export const ADMIN_LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes lockout after 5 wrong passcodes
 

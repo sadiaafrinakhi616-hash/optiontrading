@@ -278,7 +278,7 @@ function formatMethodLabel(network: string): string {
 }
 
 const ADMIN_TAB_UNLOCKED_KEY = 'ot_admin_tab_unlocked';
-const DEFAULT_IDLE_LOCK_MS = 10 * 60 * 1000;
+const DEFAULT_IDLE_LOCK_MS = 2 * 60 * 60 * 1000;
 
 function markAdminTabUnlocked(unlocked: boolean): void {
   try {
@@ -2841,22 +2841,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
   }, []);
 
-  // Auto-lock after inactivity inside the admin panel.
+  // Auto-lock after inactivity inside the admin panel and keep active server sessions alive.
   useEffect(() => {
     if (!adminToken) return;
+    let lastInteractionAt = Date.now();
+    let lastResetAt = lastInteractionAt;
     let timer = window.setTimeout(() => {
       void handleLockAdmin('Admin session locked automatically due to inactivity.');
     }, idleTimeoutMs);
 
-    const resetIdleTimer = () => {
+    const scheduleIdleTimer = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         void handleLockAdmin('Admin session locked automatically due to inactivity.');
       }, idleTimeoutMs);
     };
 
+    const resetIdleTimer = () => {
+      const now = Date.now();
+      lastInteractionAt = now;
+      if (now - lastResetAt < 1000) return;
+      lastResetAt = now;
+      scheduleIdleTimer();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastInteractionAt < idleTimeoutMs) {
+          lastInteractionAt = now;
+          lastResetAt = now;
+          scheduleIdleTimer();
+        }
+      }
+    };
+
     const events: Array<keyof WindowEventMap> = [
       'pointerdown',
+      'mousemove',
+      'wheel',
       'keydown',
       'scroll',
       'touchstart',
@@ -2864,13 +2887,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     for (const ev of events) {
       window.addEventListener(ev, resetIdleTimer, { passive: true });
     }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    // Keep server-side admin session alive while the panel is open and recently used.
+    const keepaliveTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastInteractionAt >= idleTimeoutMs) return;
+      const currentToken = adminTokenRef.current;
+      if (!currentToken) return;
+      void adminFetch('/api/admin/status', {
+        headers: {
+          Authorization: `Bearer ${currentToken}`,
+          'X-Admin-Tab-Unlocked': '1',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      })
+        .then(async (res) => {
+          if (res.status === 403) {
+            markAdminTabUnlocked(false);
+            clearAllOnUnauthorized();
+            onBackToTradeRef.current();
+            return;
+          }
+          if (!res.ok) return;
+          const json = (await res.json().catch(() => null)) as {
+            authenticated?: boolean;
+            idleTimeoutMs?: number;
+            adminToken?: string;
+          } | null;
+          if (!json) return;
+          if (typeof json.idleTimeoutMs === 'number' && json.idleTimeoutMs > 0) {
+            setIdleTimeoutMs(json.idleTimeoutMs);
+          }
+          if (json.authenticated === false) {
+            markAdminTabUnlocked(false);
+            lockSessionPreservingData();
+            setLockNotice('Admin session locked or expired. Enter your passcode again.');
+          } else if (json.adminToken && json.adminToken !== adminTokenRef.current) {
+            adminTokenRef.current = json.adminToken;
+            setAdminToken(json.adminToken);
+          }
+        })
+        .catch(() => undefined);
+    }, 4 * 60 * 1000);
+
     return () => {
       window.clearTimeout(timer);
+      window.clearInterval(keepaliveTimer);
       for (const ev of events) {
         window.removeEventListener(ev, resetIdleTimer);
       }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [adminToken, handleLockAdmin, idleTimeoutMs]);
+  }, [adminToken, clearAllOnUnauthorized, handleLockAdmin, idleTimeoutMs, lockSessionPreservingData]);
 
   const handleReviewDeposit = async (id: string, action: 'approve' | 'reject') => {
     if (!adminToken) return;

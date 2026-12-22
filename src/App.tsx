@@ -2311,9 +2311,12 @@ export default function App() {
               if (isBootstrapAborted()) {
                 return;
               }
+              const shouldShowHydrationLoader = !hasHydratedUserAccountRef.current;
               currentUserRef.current = authData.user;
               applyInitialAccountHint(authData.user, authData.state);
-              setIsHydratingAccount(true);
+              if (shouldShowHydrationLoader) {
+                setIsHydratingAccount(true);
+              }
               setUser(authData.user);
               try {
                 await withBootTimeout(
@@ -2335,7 +2338,9 @@ export default function App() {
                   applyAccountState(authData.state);
                 }
               } finally {
-                setIsHydratingAccount(false);
+                if (shouldShowHydrationLoader) {
+                  setIsHydratingAccount(false);
+                }
               }
             } else {
               await waitForFirebaseAuthReady();
@@ -2377,9 +2382,12 @@ export default function App() {
                   }
                   if (googleParsed.ok && googleParsed.data?.user && googleParsed.data.token) {
                     authTokenRef.current = googleParsed.data.token;
+                    const shouldShowHydrationLoader = !hasHydratedUserAccountRef.current;
                     currentUserRef.current = googleParsed.data.user;
                     applyInitialAccountHint(googleParsed.data.user, googleParsed.data.state);
-                    setIsHydratingAccount(true);
+                    if (shouldShowHydrationLoader) {
+                      setIsHydratingAccount(true);
+                    }
                     setUser(googleParsed.data.user);
                     try {
                       await hydrateUserFromSupabase(googleParsed.data.user, {
@@ -2400,7 +2408,9 @@ export default function App() {
                       }
                       restoredViaGoogle = true;
                     } finally {
-                      setIsHydratingAccount(false);
+                      if (shouldShowHydrationLoader) {
+                        setIsHydratingAccount(false);
+                      }
                     }
                   }
                 } catch {
@@ -6481,7 +6491,7 @@ export default function App() {
     ]
   );
 
-  if (isAdminRoute && (!authChecked || isHydratingAccount)) {
+  if (isAdminRoute && !authChecked) {
     return (
       <div className="min-h-[100dvh] w-full bg-[#04060b] text-white flex flex-col items-center justify-center gap-4">
         <Logo />

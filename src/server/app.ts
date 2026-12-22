@@ -236,6 +236,7 @@ import {
 } from './supabaseRest.ts';
 import {
   ADMIN_SESSION_IDLE_TTL_MS,
+  ADMIN_SESSION_MAX_TTL_MS,
   checkAdminLoginRateLimit,
   clearAdminLoginFailures,
   extractAdminClientKey,
@@ -1371,6 +1372,7 @@ export async function createBrokerApp(
         name: 'ot_admin',
         value: token,
         isHttps,
+        maxAgeSeconds: Math.floor(ADMIN_SESSION_MAX_TTL_MS / 1000),
       })
     );
   }
