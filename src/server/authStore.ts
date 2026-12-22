@@ -143,6 +143,19 @@ export function hashPassword(password: string): string {
   return `${salt}:${derived}`;
 }
 
+export function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, derived) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(`${salt}:${derived.toString('hex')}`);
+    });
+  });
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
   if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
@@ -159,6 +172,37 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') {
+    return Promise.resolve(false);
+  }
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return Promise.resolve(false);
+  const [salt, hexHash] = parts;
+  if (!salt || !hexHash || hexHash.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(hexHash)) {
+    return Promise.resolve(false);
+  }
+  let expected: Buffer;
+  try {
+    expected = Buffer.from(hexHash, 'hex');
+  } catch {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    crypto.scrypt(password, salt, 64, (err, derived) => {
+      if (err || derived.length !== expected.length) {
+        resolve(false);
+        return;
+      }
+      try {
+        resolve(crypto.timingSafeEqual(derived, expected));
+      } catch {
+        resolve(false);
+      }
+    });
+  });
 }
 
 export function signTokenPayload(data: Record<string, unknown>): string {
@@ -497,6 +541,43 @@ export function createUser(params: {
   return user;
 }
 
+export async function createUserAsync(params: {
+  fullName: string;
+  email: string;
+  password: string;
+  country?: string;
+  deviceName?: string;
+  ipAddress?: string;
+}): Promise<StoredUser> {
+  const passwordHash = await hashPasswordAsync(params.password);
+  const existing = findUserByEmail(params.email);
+  if (existing) {
+    throw Object.assign(new Error('An account with this email already exists.'), {
+      code: 'EMAIL_EXISTS',
+    });
+  }
+  const user: StoredUser = {
+    id: `usr-${crypto.randomUUID()}`,
+    fullName: params.fullName.trim().slice(0, 80),
+    email: normalizeEmail(params.email),
+    passwordHash,
+    passwordUpdatedAt: Date.now(),
+    country: params.country?.trim().slice(0, 60) || 'United States',
+    phone: '',
+    dateOfBirth: '',
+    deviceName: params.deviceName?.trim().slice(0, 80) || '',
+    ipAddress: params.ipAddress?.trim().slice(0, 45) || '',
+    createdAt: Date.now(),
+    kycStatus: 'UNVERIFIED',
+    kycSubmission: null,
+    kycFiles: null,
+    account: createDefaultAccountData(),
+  };
+  usersCache.push(user);
+  saveUsersToDisk();
+  return user;
+}
+
 export function removeUserById(userId: string): boolean {
   const idx = usersCache.findIndex((u) => u.id === userId);
   if (idx < 0) return false;
@@ -507,6 +588,13 @@ export function removeUserById(userId: string): boolean {
 
 export function setUserPassword(user: StoredUser, newPassword: string): StoredUser {
   user.passwordHash = hashPassword(newPassword);
+  user.passwordUpdatedAt = Date.now();
+  saveUsersToDisk();
+  return user;
+}
+
+export async function setUserPasswordAsync(user: StoredUser, newPassword: string): Promise<StoredUser> {
+  user.passwordHash = await hashPasswordAsync(newPassword);
   user.passwordUpdatedAt = Date.now();
   saveUsersToDisk();
   return user;

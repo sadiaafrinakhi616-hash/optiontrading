@@ -112,4 +112,8 @@ async function startServer() {
   process.once('SIGTERM', handleShutdown);
 }
 
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
+
 void startServer();

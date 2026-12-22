@@ -1300,40 +1300,45 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       const activeSeries = seriesRef.current;
       const activeKind = seriesKindRef.current;
-      if (activeKind === 'area') {
-        (activeSeries as ISeriesApi<'Area'>).update({
-          time: mergedBar.time as UTCTimestamp,
-          value: mergedBar.close,
-        });
-      } else if (activeKind === 'heiken_ashi') {
-        const prevHa = isNewCandle
-          ? haCandlesRef.current[haCandlesRef.current.length - 1] ?? null
-          : haCandlesRef.current.length > 1
-            ? haCandlesRef.current[haCandlesRef.current.length - 2]
-            : null;
-        const haBar = computeNextHeikenAshiBar(mergedBar, prevHa);
-        if (isNewCandle || haCandlesRef.current.length === 0) {
-          haCandlesRef.current = [...haCandlesRef.current, haBar];
+      try {
+        if (activeKind === 'area') {
+          (activeSeries as ISeriesApi<'Area'>).update({
+            time: mergedBar.time as UTCTimestamp,
+            value: mergedBar.close,
+          });
+        } else if (activeKind === 'heiken_ashi') {
+          const prevHa = isNewCandle
+            ? haCandlesRef.current[haCandlesRef.current.length - 1] ?? null
+            : haCandlesRef.current.length > 1
+              ? haCandlesRef.current[haCandlesRef.current.length - 2]
+              : null;
+          const haBar = computeNextHeikenAshiBar(mergedBar, prevHa);
+          if (isNewCandle || haCandlesRef.current.length === 0) {
+            haCandlesRef.current = [...haCandlesRef.current, haBar];
+          } else {
+            const updatedHa = haCandlesRef.current.slice();
+            updatedHa[updatedHa.length - 1] = haBar;
+            haCandlesRef.current = updatedHa;
+          }
+          (activeSeries as ISeriesApi<'Candlestick'>).update({
+            time: haBar.time as UTCTimestamp,
+            open: haBar.open,
+            high: haBar.high,
+            low: haBar.low,
+            close: haBar.close,
+          });
         } else {
-          const updatedHa = haCandlesRef.current.slice();
-          updatedHa[updatedHa.length - 1] = haBar;
-          haCandlesRef.current = updatedHa;
+          (activeSeries as ISeriesApi<'Candlestick' | 'Bar'>).update({
+            time: mergedBar.time as UTCTimestamp,
+            open: mergedBar.open,
+            high: mergedBar.high,
+            low: mergedBar.low,
+            close: mergedBar.close,
+          });
         }
-        (activeSeries as ISeriesApi<'Candlestick'>).update({
-          time: haBar.time as UTCTimestamp,
-          open: haBar.open,
-          high: haBar.high,
-          low: haBar.low,
-          close: haBar.close,
-        });
-      } else {
-        (activeSeries as ISeriesApi<'Candlestick' | 'Bar'>).update({
-          time: mergedBar.time as UTCTimestamp,
-          open: mergedBar.open,
-          high: mergedBar.high,
-          low: mergedBar.low,
-          close: mergedBar.close,
-        });
+      } catch {
+        scheduleAtomicResync();
+        return;
       }
 
       if (isNewCandle) {
@@ -1735,6 +1740,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
       const streamUrl = resolveApiUrl(`/api/market/stream?symbol=${selectedSymbol}&interval=${timeframe}`);
       let receivedStreamMessage = false;
+      let consecutiveErrors = 0;
       try {
         eventSource = new EventSource(streamUrl);
         eventSource.onmessage = (event) => {
@@ -1751,6 +1757,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             }
             if (payload.symbol === selectedSymbol && payload.bar) {
               receivedStreamMessage = true;
+              consecutiveErrors = 0;
               pushLiveBarToSeries(payload.bar, payload.controlSig);
             }
           } catch {
@@ -1758,7 +1765,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           }
         };
         eventSource.onerror = () => {
-          if (!receivedStreamMessage) {
+          if (cancelled) return;
+          consecutiveErrors += 1;
+          const isClosed = eventSource?.readyState === EventSource.CLOSED;
+          if (!receivedStreamMessage || isClosed || consecutiveErrors >= 3) {
             eventSource?.close();
             eventSource = null;
             startServerlessLiveStream();

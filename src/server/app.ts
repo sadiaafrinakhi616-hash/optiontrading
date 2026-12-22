@@ -58,7 +58,7 @@ import {
   applyKycRegistryToUser,
   createRememberToken,
   createSessionToken,
-  createUser,
+  createUserAsync,
   findOrCreateGoogleUser,
   findUserByEmail,
   findUserById,
@@ -73,11 +73,11 @@ import {
   revokeUserSessions,
   saveKycDocumentsForUser,
   saveUsersToDisk,
-  setUserPassword,
+  setUserPasswordAsync,
   signTokenPayload,
   toPublicUserProfile,
   touchUserLedger,
-  verifyPassword,
+  verifyPasswordAsync,
   verifyRememberToken,
   verifySessionToken,
   verifySignedTokenPayload,
@@ -363,6 +363,26 @@ function getDataDir(): string {
 
 function getStateFile(): string {
   return path.resolve(getDataDir(), 'trading-state.json');
+}
+
+let cachedFirebaseApiKey: string | null | undefined;
+function resolveCachedFirebaseApiKey(): string | null {
+  const envKey = process.env.FIREBASE_API_KEY?.trim();
+  if (envKey) return envKey;
+  if (cachedFirebaseApiKey !== undefined) return cachedFirebaseApiKey;
+  try {
+    const cfgPath = resolveFirebaseConfigPath();
+    if (!fs.existsSync(cfgPath)) {
+      cachedFirebaseApiKey = null;
+      return null;
+    }
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: unknown };
+    cachedFirebaseApiKey = typeof cfg.apiKey === 'string' && cfg.apiKey.trim() ? cfg.apiKey.trim() : null;
+    return cachedFirebaseApiKey;
+  } catch {
+    cachedFirebaseApiKey = null;
+    return null;
+  }
 }
 
 function createInitialPersistedData(): PersistedData {
@@ -2288,14 +2308,28 @@ export async function createBrokerApp(
     }
 
     const signupMeta = resolveRequestClientMeta(req);
-    const user = createUser({
-      fullName,
-      email: cleanEmail,
-      password,
-      country: typeof country === 'string' ? country : undefined,
-      deviceName: signupMeta.deviceName !== 'Unknown Device' ? signupMeta.deviceName : undefined,
-      ipAddress: signupMeta.ipAddress || undefined,
-    });
+    let user: StoredUser;
+    try {
+      user = await createUserAsync({
+        fullName,
+        email: cleanEmail,
+        password,
+        country: typeof country === 'string' ? country : undefined,
+        deviceName: signupMeta.deviceName !== 'Unknown Device' ? signupMeta.deviceName : undefined,
+        ipAddress: signupMeta.ipAddress || undefined,
+      });
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'EMAIL_EXISTS') {
+        res.status(409).json({
+          error:
+            'An account with this Gmail/email already exists. You cannot create a second account — please log in instead.',
+          code: 'EMAIL_EXISTS',
+          canonicalEmail: canonicalizeEmail(cleanEmail),
+        });
+        return;
+      }
+      throw err;
+    }
     const cookies = parseCookies(req.headers.cookie);
     const effectiveRef =
       typeof referralCode === 'string' && referralCode.trim()
@@ -2430,7 +2464,9 @@ export async function createBrokerApp(
 
     // If local password check fails, verify against latest cloud password hash before rejecting
     // (handles cross-instance signups, password resets, and cold-start cache desync).
-    let passwordMatched = Boolean(user && user.passwordHash && verifyPassword(password, user.passwordHash));
+    let passwordMatched = Boolean(
+      user && user.passwordHash && (await verifyPasswordAsync(password, user.passwordHash))
+    );
     if (user && !passwordMatched && isServerSupabaseConfigured()) {
       const sbRow =
         lastCheckedSbRow && extractPasswordHashFromProfileRow(lastCheckedSbRow)
@@ -2440,7 +2476,11 @@ export async function createBrokerApp(
               new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
             ]);
       const cloudHash = extractPasswordHashFromProfileRow(sbRow);
-      if (cloudHash && cloudHash !== user.passwordHash && verifyPassword(password, cloudHash)) {
+      if (
+        cloudHash &&
+        cloudHash !== user.passwordHash &&
+        (await verifyPasswordAsync(password, cloudHash))
+      ) {
         user.passwordHash = cloudHash;
         user.passwordUpdatedAt = Date.now();
         saveUsersToDisk();
@@ -2448,7 +2488,7 @@ export async function createBrokerApp(
       } else if (!user.passwordHash && cloudHash) {
         user.passwordHash = cloudHash;
         saveUsersToDisk();
-        passwordMatched = verifyPassword(password, cloudHash);
+        passwordMatched = await verifyPasswordAsync(password, cloudHash);
       }
     }
 
@@ -2769,7 +2809,7 @@ export async function createBrokerApp(
     }
 
     const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
-    setUserPassword(user, cleanNew);
+    await setUserPasswordAsync(user, cleanNew);
     let resetSaved = !isServerSupabaseConfigured();
     if (isServerSupabaseConfigured()) {
       resetSaved = await Promise.race([
@@ -2805,22 +2845,28 @@ export async function createBrokerApp(
     }
 
     try {
-      const cfgPath = resolveFirebaseConfigPath();
-      const cfgRaw = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '{}';
-      const cfg = JSON.parse(cfgRaw) as { apiKey?: string };
-      if (!cfg.apiKey) {
+      const firebaseApiKey = resolveCachedFirebaseApiKey();
+      if (!firebaseApiKey) {
         res.status(503).json({ error: 'Google sign-in is not configured.' });
         return;
       }
 
-      const verifyRes = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken: idToken.trim() }),
-        }
-      );
+      const verifyController = new AbortController();
+      const verifyTimer = setTimeout(() => verifyController.abort(), 8000);
+      let verifyRes: Response;
+      try {
+        verifyRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken: idToken.trim() }),
+            signal: verifyController.signal,
+          }
+        );
+      } finally {
+        clearTimeout(verifyTimer);
+      }
       if (!verifyRes.ok) {
         res.status(401).json({ error: 'Google authentication could not be verified.' });
         return;
@@ -3556,9 +3602,48 @@ export async function createBrokerApp(
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    const unsubscribe = subscribeMarketStream((payload) => {
+    let closed = false;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let unsubscribe: () => void = () => {};
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      unsubscribe();
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // Ignore already-closed stream errors
+        }
+      }
+    };
+
+    const safeWrite = (chunk: string): boolean => {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return false;
+      }
+      try {
+        res.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    safeWrite(': connected\n\n');
+
+    unsubscribe = subscribeMarketStream((payload) => {
+      if (closed) return;
       const data: {
         tickers: typeof payload.tickers;
         bar?: Candle;
@@ -3576,13 +3661,20 @@ export async function createBrokerApp(
           data.controlSig = buildOtcControlSignature(getOtcControl(activeSymbol));
         }
       }
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
+      safeWrite(`data: ${JSON.stringify(data)}\n\n`);
     });
 
-    req.on('close', () => {
-      unsubscribe();
-      res.end();
-    });
+    heartbeatTimer = setInterval(() => {
+      safeWrite(': ping\n\n');
+    }, 15_000);
+    if (typeof heartbeatTimer.unref === 'function') {
+      heartbeatTimer.unref();
+    }
+
+    req.on('close', cleanup);
+    req.on('error', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   });
 
   app.get('/api/market/klines', async (req, res) => {

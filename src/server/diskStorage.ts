@@ -1,5 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+
+let atomicWriteCounter = 0;
 
 export function atomicWriteJsonFile(targetPath: string, payload: unknown): void {
   const dir = path.dirname(targetPath);
@@ -7,18 +10,29 @@ export function atomicWriteJsonFile(targetPath: string, payload: unknown): void 
     fs.mkdirSync(dir, { recursive: true });
   }
   const serialized = JSON.stringify(payload, null, 2);
-  const tmpPath = `${targetPath}.tmp.${process.pid}`;
+  atomicWriteCounter = (atomicWriteCounter + 1) % Number.MAX_SAFE_INTEGER;
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${atomicWriteCounter}.${nonce}`;
   const backupPath = `${targetPath}.bak`;
 
-  fs.writeFileSync(tmpPath, serialized, 'utf8');
-  if (fs.existsSync(targetPath)) {
-    try {
-      fs.copyFileSync(targetPath, backupPath);
-    } catch {
-      // Ignore best-effort backup copy failure
+  try {
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    if (fs.existsSync(targetPath)) {
+      try {
+        fs.copyFileSync(targetPath, backupPath);
+      } catch {
+        // Ignore best-effort backup copy failure
+      }
     }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, targetPath);
 }
 
 export function readJsonWithBackup<T>(targetPath: string): T | null {

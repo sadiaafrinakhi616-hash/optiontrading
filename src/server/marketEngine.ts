@@ -543,8 +543,10 @@ export function restoreOtcMarketsSnapshot(
 }
 
 let lastOtcDiskSaveMs = 0;
+let otcDiskWriteSeq = 0;
 
 export function saveOtcMarketsToDisk(filePath = getDefaultOtcMarketsFile()): void {
+  let tmpPath = '';
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
@@ -552,11 +554,19 @@ export function saveOtcMarketsToDisk(filePath = getDefaultOtcMarketsFile()): voi
     }
     const snapshot = serializeOtcMarketsSnapshot(Date.now());
     if (Object.keys(snapshot.symbols).length === 0) return;
-    const tmpPath = `${filePath}.tmp`;
+    otcDiskWriteSeq = (otcDiskWriteSeq + 1) % Number.MAX_SAFE_INTEGER;
+    tmpPath = `${filePath}.tmp.${process.pid}.${otcDiskWriteSeq}.${Math.random().toString(36).slice(2, 8)}`;
     fs.writeFileSync(tmpPath, JSON.stringify(snapshot), 'utf8');
     fs.renameSync(tmpPath, filePath);
     lastOtcDiskSaveMs = Date.now();
   } catch (err) {
+    if (tmpPath) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
     console.error('Failed to persist OTC market candles:', err);
   }
 }
