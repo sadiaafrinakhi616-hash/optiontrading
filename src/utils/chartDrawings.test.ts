@@ -153,6 +153,20 @@ test('hitTestDrawings prioritizes middle move dot over anchor endpoints and body
     { drawingId: 'hline-1', kind: 'move' }
   );
   assert.equal(hitTestDrawings({ x: 240, y: 219 }, projected, 800, 400, { isTouch: false }), null);
+
+  // Touch ignores unselected line bodies so mobile scroll/pinch never gets locked
+  assert.equal(
+    hitTestDrawings({ x: 500, y: 202 }, projected, 800, 400, { isTouch: true }),
+    null
+  );
+  // Once selected, body drag works cleanly on touch as well
+  assert.deepEqual(
+    hitTestDrawings({ x: 500, y: 202 }, projected, 800, 400, {
+      isTouch: true,
+      selectedDrawingId: 'hline-1',
+    }),
+    { drawingId: 'hline-1', kind: 'body' }
+  );
 });
 
 test('timeSecToLogical and logicalToTimeSec round-trip smoothly across past, interior, and future', () => {

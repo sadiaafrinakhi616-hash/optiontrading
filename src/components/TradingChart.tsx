@@ -145,6 +145,20 @@ interface ChartGeometryState {
   barSpacing: number;
 }
 
+const DEFAULT_CHART_HANDLE_SCROLL = {
+  mouseWheel: true,
+  pressedMouseMove: true,
+  horzTouchDrag: true,
+  vertTouchDrag: true,
+};
+
+const DEFAULT_CHART_HANDLE_SCALE = {
+  mouseWheel: true,
+  pinch: true,
+  axisPressedMouseMove: { time: true, price: true },
+  axisDoubleClickReset: { time: true, price: true },
+};
+
 type ActiveChartSeries =
   | ISeriesApi<'Candlestick'>
   | ISeriesApi<'Bar'>
@@ -333,6 +347,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const hoverDrawingTargetRef = useRef<DrawingHitResult | null>(null);
   const activePreviewPointRef = useRef<ScreenPoint | null>(null);
   const isDraggingDrawingRef = useRef(false);
+  const chartGesturesLockedRef = useRef(false);
+  const capturePointersRef = useRef<Set<number>>(new Set());
+  const captureStrokeRef = useRef<{
+    pointerId: number;
+    tool: DrawingToolType;
+    startPt: ScreenPoint;
+    startAnchor: DrawingAnchor;
+    committedStart: boolean;
+    cancelled: boolean;
+  } | null>(null);
 
   useEffect(() => {
     setDrawingsState({
@@ -519,6 +543,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           labelBackgroundColor: initialPalette.crosshairLabelBg,
         },
       },
+      handleScroll: DEFAULT_CHART_HANDLE_SCROLL,
+      handleScale: DEFAULT_CHART_HANDLE_SCALE,
       rightPriceScale: {
         borderColor: initialPalette.borderColor,
         scaleMargins: { top: 0.14, bottom: 0.14 },
@@ -902,11 +928,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     try {
       chart.priceScale('right').setAutoScale(true);
       chart.applyOptions({
+        handleScroll: DEFAULT_CHART_HANDLE_SCROLL,
+        handleScale: DEFAULT_CHART_HANDLE_SCALE,
         timeScale: {
           barSpacing: defaults.barSpacing,
           rightOffset: defaults.rightOffset,
         },
       });
+      chartGesturesLockedRef.current = false;
       chart.timeScale().scrollToPosition(defaults.rightOffset, false);
     } catch {
       // Ignore transient detached chart state
@@ -2212,8 +2241,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       startAnchors: DrawingAnchor[];
       startProjectedPts: ScreenPoint[];
       moved: boolean;
-      prevHandleScroll: boolean | Record<string, unknown>;
-      prevHandleScale: boolean | Record<string, unknown>;
       workingDrawings: ChartDrawing[];
     };
 
@@ -2253,26 +2280,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       a?.anchorIndex === b?.anchorIndex;
 
     const lockChartGestures = (chart: IChartApi) => {
-      const opts = chart.options();
-      const prevHandleScroll = opts.handleScroll as boolean | Record<string, unknown>;
-      const prevHandleScale = opts.handleScale as boolean | Record<string, unknown>;
+      chartGesturesLockedRef.current = true;
       chart.applyOptions({
         handleScroll: false,
         handleScale: false,
       });
-      return { prevHandleScroll, prevHandleScale };
     };
 
-    const unlockChartGestures = (
-      prevHandleScroll: boolean | Record<string, unknown>,
-      prevHandleScale: boolean | Record<string, unknown>
-    ) => {
+    const unlockChartGestures = (force = false) => {
       const chart = chartApiRef.current;
       if (!chart) return;
+      if (!force && !chartGesturesLockedRef.current) return;
+      chartGesturesLockedRef.current = false;
       try {
         chart.applyOptions({
-          handleScroll: prevHandleScroll as boolean,
-          handleScale: prevHandleScale as boolean,
+          handleScroll: DEFAULT_CHART_HANDLE_SCROLL,
+          handleScale: DEFAULT_CHART_HANDLE_SCALE,
         });
       } catch {
         // Ignore detached chart
@@ -2367,7 +2390,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const session = drag;
       drag = null;
       isDraggingDrawingRef.current = false;
-      unlockChartGestures(session.prevHandleScroll, session.prevHandleScale);
+      unlockChartGestures(true);
       setCursorForHit(hoverDrawingTargetRef.current, false);
 
       if (!cancelled && session.moved) {
@@ -2412,7 +2435,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         event.preventDefault();
       }
 
-      const { prevHandleScroll, prevHandleScale } = lockChartGestures(chart);
+      lockChartGestures(chart);
       drag = {
         pointerId,
         isTouch,
@@ -2423,8 +2446,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         startAnchors: drawing.points.map((a) => ({ ...a })),
         startProjectedPts: projectedPts,
         moved: false,
-        prevHandleScroll,
-        prevHandleScale,
         workingDrawings: drawingsRef.current.slice(),
       };
       isDraggingDrawingRef.current = true;
@@ -2444,22 +2465,28 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const onPointerDown = (event: PointerEvent) => {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
+      // Avoid double-locking when touchstart already grabbed the drawing
+      if (event.pointerType === 'touch' && drag?.isTouch) return;
       // Ignore clicks originating from UI buttons/overlays above chart canvas
       const target = event.target as HTMLElement | null;
       if (target && target.closest('button, input, select, a, [data-testid="chart-drawing-status-bar"]')) {
         return;
       }
-      startDragIfHit(
+      const started = startDragIfHit(
         event.clientX,
         event.clientY,
         event.pointerType === 'touch',
         event.pointerId,
         event
       );
+      if (!started && !drag) {
+        unlockChartGestures();
+      }
     };
 
     const onPointerMove = (event: PointerEvent) => {
       if (drag) {
+        if (drag.isTouch && event.pointerType === 'touch') return;
         if (drag.pointerId !== null && event.pointerId !== drag.pointerId) return;
         event.stopPropagation();
         if (event.cancelable) event.preventDefault();
@@ -2480,6 +2507,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const onPointerUp = (event: PointerEvent) => {
       if (!drag) return;
+      if (drag.isTouch && event.pointerType === 'touch') return;
       if (drag.pointerId !== null && event.pointerId !== drag.pointerId) return;
       finishDrag(false);
     };
@@ -2497,19 +2525,36 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       drawingsPrimitiveRef.current?.updateProps({ hoveredTarget: null }, true);
     };
 
-    // Guard touchstart/touchmove specifically so Lightweight Charts & mobile browsers
-    // never scroll/pan the chart while the user grabs a drawing dot or line!
+    // Guard touchstart/touchmove so dragging a drawing dot works smoothly on mobile,
+    // while ANY 2-finger pinch-zoom immediately cancels drag and unlocks the chart!
     const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length >= 2) {
+        if (drag) {
+          finishDrag(true);
+        } else {
+          unlockChartGestures(true);
+        }
+        return;
+      }
       if (event.touches.length !== 1 || drag) return;
       const target = event.target as HTMLElement | null;
       if (target && target.closest('button, input, select, a, [data-testid="chart-drawing-status-bar"]')) {
         return;
       }
       const touch = event.touches[0];
-      startDragIfHit(touch.clientX, touch.clientY, true, null, event);
+      const started = startDragIfHit(touch.clientX, touch.clientY, true, null, event);
+      if (!started && !drag) {
+        unlockChartGestures();
+      }
     };
 
     const onTouchMove = (event: TouchEvent) => {
+      if (event.touches.length >= 2) {
+        if (drag) {
+          finishDrag(true);
+        }
+        return;
+      }
       if (!drag || !drag.isTouch || event.touches.length !== 1) return;
       event.stopPropagation();
       if (event.cancelable) event.preventDefault();
@@ -2522,36 +2567,61 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       finishDrag(false);
     };
 
+    const onSafetyRelease = () => {
+      if (drag) {
+        finishDrag(true);
+      } else {
+        unlockChartGestures();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        onSafetyRelease();
+      }
+    };
+
     container.addEventListener('pointerdown', onPointerDown, { capture: true });
     container.addEventListener('pointermove', onPointerMove, { capture: true });
     container.addEventListener('pointerleave', onPointerLeave);
     container.addEventListener('touchstart', onTouchStart, { capture: true, passive: false });
+    container.addEventListener('contextmenu', onSafetyRelease, { capture: true });
     window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
     window.addEventListener('pointerup', onPointerUp, { capture: true });
     window.addEventListener('pointercancel', onPointerCancel, { capture: true });
     window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
     window.addEventListener('touchend', onTouchEnd, { capture: true });
     window.addEventListener('touchcancel', onTouchEnd, { capture: true });
+    window.addEventListener('blur', onSafetyRelease);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       if (drag) {
         finishDrag(true);
+      } else {
+        unlockChartGestures();
       }
       container.style.cursor = '';
       container.removeEventListener('pointerdown', onPointerDown, { capture: true });
       container.removeEventListener('pointermove', onPointerMove, { capture: true });
       container.removeEventListener('pointerleave', onPointerLeave);
       container.removeEventListener('touchstart', onTouchStart, { capture: true });
+      container.removeEventListener('contextmenu', onSafetyRelease, { capture: true });
       window.removeEventListener('pointermove', onPointerMove, { capture: true });
       window.removeEventListener('pointerup', onPointerUp, { capture: true });
       window.removeEventListener('pointercancel', onPointerCancel, { capture: true });
       window.removeEventListener('touchmove', onTouchMove, { capture: true });
       window.removeEventListener('touchend', onTouchEnd, { capture: true });
       window.removeEventListener('touchcancel', onTouchEnd, { capture: true });
+      window.removeEventListener('blur', onSafetyRelease);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [screenToAnchor, setDrawings]);
 
   const handleSelectDrawingTool = useCallback((tool: DrawingToolType) => {
+    capturePointersRef.current.clear();
+    captureStrokeRef.current = null;
+    draftAnchorsRef.current = [];
     setActiveDrawingTool(tool);
     setDraftAnchors([]);
     activePreviewPointRef.current = null;
@@ -2587,20 +2657,63 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     setSelectedDrawingId(null);
   }, [selectedSymbol, setDrawings]);
 
-  const handleCapturePointerMove = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      pushActivePreview({
-        x: event.clientX - rect.left,
-        y: event.clientY - rect.top,
-      });
+  const commitDrawingPoint = useCallback(
+    (tool: DrawingToolType, anchor: DrawingAnchor, previewPt?: ScreenPoint) => {
+      const toolDef = DRAWING_TOOL_MAP[tool];
+      const nextAnchors = [...draftAnchorsRef.current, anchor];
+
+      if (nextAnchors.length >= toolDef.requiredPoints) {
+        const newDrawing: ChartDrawing = {
+          id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          type: tool,
+          points: nextAnchors.slice(0, toolDef.requiredPoints),
+          color: toolDef.defaultColor,
+          createdAt: Date.now(),
+        };
+        setDrawings((prev) => {
+          const next = [...prev, newDrawing];
+          saveDrawingsForSymbol(selectedSymbolRef.current, next);
+          return next;
+        });
+        draftAnchorsRef.current = [];
+        setDraftAnchors([]);
+        activePreviewPointRef.current = null;
+        drawingsPrimitiveRef.current?.updateProps({ activePreview: null }, true);
+        setActiveDrawingTool(null);
+        setSelectedDrawingId(newDrawing.id);
+      } else {
+        draftAnchorsRef.current = nextAnchors;
+        setDraftAnchors(nextAnchors);
+        if (previewPt) {
+          pushActivePreview(previewPt);
+        }
+      }
     },
-    [pushActivePreview]
+    [pushActivePreview, setDrawings]
   );
 
-  const handleCaptureClick = useCallback(
-    (event: React.MouseEvent<HTMLDivElement>) => {
-      if (!activeDrawingTool) return;
+  const handleCapturePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const tool = activeDrawingToolRef.current;
+      if (!tool) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+
+      capturePointersRef.current.add(event.pointerId);
+      if (capturePointersRef.current.size >= 2) {
+        if (captureStrokeRef.current) {
+          captureStrokeRef.current.cancelled = true;
+        }
+        pushActivePreview(null);
+        return;
+      }
+
+      if (event.cancelable) event.preventDefault();
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic events without capture support
+      }
+
       const rect = event.currentTarget.getBoundingClientRect();
       const pt: ScreenPoint = {
         x: event.clientX - rect.left,
@@ -2609,34 +2722,85 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const anchor = screenToAnchor(pt);
       if (!anchor) return;
 
-      const toolDef = DRAWING_TOOL_MAP[activeDrawingTool];
-      const nextAnchors = [...draftAnchors, anchor];
-
-      if (nextAnchors.length >= toolDef.requiredPoints) {
-        const newDrawing: ChartDrawing = {
-          id: `drw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          type: activeDrawingTool,
-          points: nextAnchors.slice(0, toolDef.requiredPoints),
-          color: toolDef.defaultColor,
-          createdAt: Date.now(),
-        };
-        setDrawings((prev) => {
-          const next = [...prev, newDrawing];
-          saveDrawingsForSymbol(selectedSymbol, next);
-          return next;
-        });
-        setDraftAnchors([]);
-        activePreviewPointRef.current = null;
-        drawingsPrimitiveRef.current?.updateProps({ activePreview: null }, true);
-        setActiveDrawingTool(null);
-        setSelectedDrawingId(newDrawing.id);
-      } else {
-        setDraftAnchors(nextAnchors);
-        draftAnchorsRef.current = nextAnchors;
-        pushActivePreview(pt);
-      }
+      captureStrokeRef.current = {
+        pointerId: event.pointerId,
+        tool,
+        startPt: pt,
+        startAnchor: anchor,
+        committedStart: false,
+        cancelled: false,
+      };
+      pushActivePreview(pt);
     },
-    [activeDrawingTool, draftAnchors, pushActivePreview, screenToAnchor, selectedSymbol, setDrawings]
+    [pushActivePreview, screenToAnchor]
+  );
+
+  const handleCapturePointerMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (capturePointersRef.current.size >= 2) return;
+      const rect = event.currentTarget.getBoundingClientRect();
+      const pt: ScreenPoint = {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      };
+
+      const stroke = captureStrokeRef.current;
+      if (stroke && !stroke.cancelled && stroke.pointerId === event.pointerId) {
+        const toolDef = DRAWING_TOOL_MAP[stroke.tool];
+        if (
+          toolDef.requiredPoints >= 2 &&
+          !stroke.committedStart &&
+          draftAnchorsRef.current.length === 0 &&
+          Math.hypot(pt.x - stroke.startPt.x, pt.y - stroke.startPt.y) >= 12
+        ) {
+          stroke.committedStart = true;
+          draftAnchorsRef.current = [stroke.startAnchor];
+          setDraftAnchors([stroke.startAnchor]);
+        }
+      }
+      pushActivePreview(pt);
+    },
+    [pushActivePreview]
+  );
+
+  const handleCapturePointerUp = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      capturePointersRef.current.delete(event.pointerId);
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore
+      }
+      const stroke = captureStrokeRef.current;
+      if (!stroke || stroke.pointerId !== event.pointerId) return;
+      captureStrokeRef.current = null;
+      if (stroke.cancelled) return;
+
+      const rect = event.currentTarget.getBoundingClientRect();
+      const pt: ScreenPoint = {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      };
+      const anchor = screenToAnchor(pt) ?? stroke.startAnchor;
+      commitDrawingPoint(stroke.tool, anchor, pt);
+    },
+    [commitDrawingPoint, screenToAnchor]
+  );
+
+  const handleCapturePointerCancel = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      capturePointersRef.current.delete(event.pointerId);
+      const stroke = captureStrokeRef.current;
+      if (stroke && stroke.pointerId === event.pointerId) {
+        if (stroke.committedStart) {
+          draftAnchorsRef.current = [];
+          setDraftAnchors([]);
+        }
+        captureStrokeRef.current = null;
+      }
+      pushActivePreview(null);
+    },
+    [pushActivePreview]
   );
 
   const renderChartStyleIcon = (style: ChartStyle, className = 'w-4 h-4') => {
@@ -3580,12 +3744,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               <>
                 <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
                 <span className="font-semibold">
-                  {DRAWING_TOOL_MAP[activeDrawingTool].label}: Click point{' '}
-                  {Math.min(
-                    draftAnchors.length + 1,
-                    DRAWING_TOOL_MAP[activeDrawingTool].requiredPoints
-                  )}{' '}
-                  of {DRAWING_TOOL_MAP[activeDrawingTool].requiredPoints}
+                  {DRAWING_TOOL_MAP[activeDrawingTool].requiredPoints === 1
+                    ? `${DRAWING_TOOL_MAP[activeDrawingTool].label}: Tap or drag to place`
+                    : `${DRAWING_TOOL_MAP[activeDrawingTool].label}: Tap/drag point ${Math.min(
+                        draftAnchors.length + 1,
+                        DRAWING_TOOL_MAP[activeDrawingTool].requiredPoints
+                      )} of ${DRAWING_TOOL_MAP[activeDrawingTool].requiredPoints}`}
                 </span>
                 <button
                   type="button"
@@ -3632,10 +3796,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {!showOfficialTvWidget && activeDrawingTool && (
           <div
             data-testid="chart-drawing-capture"
+            onPointerDown={handleCapturePointerDown}
             onPointerMove={handleCapturePointerMove}
-            onPointerLeave={() => pushActivePreview(null)}
-            onClick={handleCaptureClick}
-            className="absolute inset-0 z-[12] cursor-crosshair"
+            onPointerUp={handleCapturePointerUp}
+            onPointerCancel={handleCapturePointerCancel}
+            onPointerLeave={() => {
+              if (!captureStrokeRef.current) pushActivePreview(null);
+            }}
+            className="absolute inset-0 z-[12] cursor-crosshair touch-none select-none"
           />
         )}
 

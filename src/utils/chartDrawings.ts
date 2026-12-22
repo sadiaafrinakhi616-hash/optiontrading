@@ -489,8 +489,9 @@ export function hitTestDrawings(
   options?: { selectedDrawingId?: string | null; isTouch?: boolean }
 ): DrawingHitResult | null {
   if (projected.length === 0) return null;
-  const handleRadius = options?.isTouch ? 22 : 14;
-  const bodyTolerance = options?.isTouch ? 16 : 9;
+  const isTouch = Boolean(options?.isTouch);
+  const handleRadius = isTouch ? 24 : 14;
+  const bodyTolerance = isTouch ? 12 : 9;
   const selectedId = options?.selectedDrawingId ?? null;
 
   // Test selected drawing first, then topmost (last drawn) downward
@@ -528,8 +529,12 @@ export function hitTestDrawings(
     }
   }
 
-  // Pass 3: Line / shape body (moves whole drawing smoothly)
+  // Pass 3: Line / shape body
+  // On touchscreens, only allow body drag on the currently selected drawing so
+  // swiping or pinching across unselected horizontal lines/rectangles/channels
+  // never accidentally locks chart pan/zoom.
   for (const item of ordered) {
+    if (isTouch && item.id !== selectedId) continue;
     if (
       isPointOnDrawingBody(point, item.type, item.points, paneWidth, paneHeight, bodyTolerance)
     ) {
