@@ -493,19 +493,12 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     }));
   }, [effectiveEntries]);
 
-  const realLiveLossEntries = useMemo(
-    () => effectiveEntries.filter((entry) => entry.tradesCount > 0 && entry.netProfit < 0),
-    [effectiveEntries]
-  );
-
   const userCode = user?.fullName?.trim() ? user.fullName : toNumericUserCode(user);
   const userCountry = resolveCountryCode(user?.country ?? 'BD');
   const userHasActivity = Boolean(userEntry && userEntry.tradesCount > 0);
   const userProfit = userHasActivity ? (userEntry?.netProfit ?? 0) : 0;
-  const userPositionText =
-    userEntry && userEntry.tradesCount > 0 && userEntry.netProfit > 0
-      ? `#${userEntry.rank}`
-      : '-';
+  const userRankedEntry = topProfitEntries.find((entry) => entry.isCurrentUser);
+  const userPositionText = userRankedEntry ? `#${userRankedEntry.displayRank}` : '-';
 
   return (
     <section
@@ -666,7 +659,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         data-testid="leaderboard-rows"
         className="relative z-10 flex-1 min-h-0 overflow-y-auto px-4 sm:px-5 pb-4 pt-0.5 space-y-2"
       >
-        {topProfitEntries.length === 0 && realLiveLossEntries.length === 0 && (
+        {topProfitEntries.length === 0 && (
           <div
             data-testid="leaderboard-empty-state"
             className="py-8 px-4 text-center rounded-2xl border border-dashed border-white/[0.12] bg-gradient-to-b from-[#10141f] to-[#07090e] shadow-inner mt-1"
@@ -744,34 +737,6 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
             </div>
           );
         })}
-
-        {realLiveLossEntries.map((entry, idx) => (
-          <div
-            key={`loss-${idx}-${entry.traderName}`}
-            data-testid={`leaderboard-loss-row-${idx + 1}`}
-            className={`py-2.5 px-3 flex items-center justify-between gap-2.5 rounded-xl border ${
-              entry.isCurrentUser
-                ? 'bg-gradient-to-r from-[#290b15] via-[#14090e] to-[#080a0f] border-rose-500/45 shadow-[0_8px_18px_-6px_rgba(244,63,94,0.28)]'
-                : 'bg-gradient-to-b from-[#11131b] to-[#080a0f] border-white/[0.06] shadow-[0_4px_10px_rgba(0,0,0,0.7)]'
-            }`}
-          >
-            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-              <div className="w-7 flex items-center justify-center shrink-0">
-                <RankBadge rank={null} />
-              </div>
-              <div className="flex items-center -space-x-2 shrink-0">
-                <CountryFlagCircle code={entry.country} />
-                <TraderAvatar name={entry.traderName} isCurrentUser={entry.isCurrentUser} />
-              </div>
-              <span className="text-[13.5px] font-semibold text-slate-200 truncate">
-                {entry.traderName}
-              </span>
-            </div>
-            <span className="text-[13.5px] sm:text-[14px] font-bold font-mono tabular-nums text-[#ff5376] shrink-0">
-              {formatCurrency(entry.netProfit)}
-            </span>
-          </div>
-        ))}
       </div>
     </section>
   );

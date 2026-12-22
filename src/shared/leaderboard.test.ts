@@ -177,11 +177,9 @@ test('buildLiveDailyLeaderboard starts from $0 each 24h day and ranks profitable
     undefined
   );
 
-  // Real account loss is recorded with negative netProfit strictly after profitable ranks
+  // Non-current losing live accounts do not appear in ranked leaderboard positions
   const loser = res.entries.find((e) => e.traderName === 'Loss Live Trader');
-  assert.ok(loser);
-  assert.equal(loser.netProfit, -350);
-  assert.equal(loser.rank, 3);
+  assert.equal(loser, undefined);
 
   // Next 24h cycle resets cleanly back to empty profitable rankings ($0 baseline)
   const nextCycle = buildLiveDailyLeaderboard(
@@ -327,7 +325,7 @@ test('buildLiveDailyLeaderboard deduplicates country aliases and tallies 5x$1000
   assert.equal(current.grossLoss24h, 5000);
   assert.equal(current.grossProfit24h, 0);
   assert.equal(current.tradesCount, 5);
-  assert.equal(current.rank, 2);
+  assert.equal(current.rank, 0);
 });
 
 test('reconcileCurrentUserLeaderboardEntries eliminates stale -1000 poll flickers after 5 wins', () => {

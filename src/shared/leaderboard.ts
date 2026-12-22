@@ -422,10 +422,11 @@ export function getLeaderboardUtcDayKey(nowMs: number = Date.now()): string {
 function sortAndRankLeaderboardSummaries(
   realSummaries: Omit<LeaderboardEntry, 'rank'>[]
 ): LeaderboardEntry[] {
-  // Include active live traders (those who closed >=1 live trade today) + keep current user card summary
+  // Rank only profitable active live traders; keep the current user's non-profit summary unranked (rank: 0) for the top card
   const activeRealWinners = realSummaries.filter((s) => s.tradesCount > 0 && s.netProfit > 0);
-  const activeRealLosers = realSummaries.filter((s) => s.tradesCount > 0 && s.netProfit <= 0);
-  const currentUserNoTrades = realSummaries.find((s) => s.isCurrentUser && s.tradesCount === 0);
+  const currentUserUnranked = realSummaries.find(
+    (s) => s.isCurrentUser && !(s.tradesCount > 0 && s.netProfit > 0)
+  );
 
   activeRealWinners.sort((a, b) => {
     if (b.netProfit !== a.netProfit) return b.netProfit - a.netProfit;
@@ -433,19 +434,19 @@ function sortAndRankLeaderboardSummaries(
     return b.tradesCount - a.tradesCount;
   });
 
-  // Sort losing real accounts descending (smallest loss above deepest loss)
-  activeRealLosers.sort((a, b) => b.netProfit - a.netProfit);
-
-  const combined: Omit<LeaderboardEntry, 'rank'>[] = [
-    ...activeRealWinners,
-    ...activeRealLosers,
-    ...(currentUserNoTrades ? [currentUserNoTrades] : []),
-  ];
-
-  return combined.map((entry, idx) => ({
+  const rankedWinners: LeaderboardEntry[] = activeRealWinners.map((entry, idx) => ({
     ...entry,
     rank: idx + 1,
   }));
+
+  if (currentUserUnranked) {
+    rankedWinners.push({
+      ...currentUserUnranked,
+      rank: 0,
+    });
+  }
+
+  return rankedWinners;
 }
 
 function adminCustomEntriesToSummaries(
