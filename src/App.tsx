@@ -413,6 +413,80 @@ function mergeNotificationsStable(
   return next;
 }
 
+const USER_SESSION_TOKEN_KEY = 'option_trading_session_token_v1';
+const LAST_ACTIVE_USER_KEY = 'option_trading_active_user_v1';
+
+function readStoredSessionToken(): string | null {
+  if (typeof window === 'undefined' || readExplicitLogoutFlag()) return null;
+  try {
+    const raw = window.localStorage.getItem(USER_SESSION_TOKEN_KEY);
+    return raw && raw.trim().length > 10 ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredActiveUser(): UserProfile | null {
+  if (typeof window === 'undefined' || readExplicitLogoutFlag()) return null;
+  try {
+    const raw = window.localStorage.getItem(LAST_ACTIVE_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserProfile> | null;
+    if (!parsed || typeof parsed.id !== 'string' || typeof parsed.email !== 'string') {
+      return null;
+    }
+    if (!parsed.id.trim() || !parsed.email.includes('@')) return null;
+    return {
+      id: parsed.id,
+      fullName: typeof parsed.fullName === 'string' && parsed.fullName.trim() ? parsed.fullName : 'Trader',
+      email: parsed.email,
+      country: typeof parsed.country === 'string' && parsed.country.trim() ? parsed.country : 'BD',
+      phone: typeof parsed.phone === 'string' ? parsed.phone : '',
+      dateOfBirth: typeof parsed.dateOfBirth === 'string' ? parsed.dateOfBirth : '',
+      createdAt:
+        typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt)
+          ? parsed.createdAt
+          : Date.now(),
+      kycStatus:
+        parsed.kycStatus === 'VERIFIED' || parsed.kycStatus === 'PENDING_REVIEW'
+          ? parsed.kycStatus
+          : 'UNVERIFIED',
+      kycSubmission: null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function persistActiveSession(token: string | null, profile: UserProfile | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token && token.trim().length > 10) {
+      window.localStorage.setItem(USER_SESSION_TOKEN_KEY, token.trim());
+    } else if (token === null) {
+      window.localStorage.removeItem(USER_SESSION_TOKEN_KEY);
+    }
+    if (profile && profile.id && profile.email) {
+      const sanitized: UserProfile = {
+        id: profile.id,
+        fullName: profile.fullName,
+        email: profile.email,
+        country: profile.country,
+        phone: profile.phone,
+        dateOfBirth: profile.dateOfBirth,
+        createdAt: profile.createdAt,
+        kycStatus: profile.kycStatus,
+        kycSubmission: null,
+      };
+      window.localStorage.setItem(LAST_ACTIVE_USER_KEY, JSON.stringify(sanitized));
+    } else if (profile === null) {
+      window.localStorage.removeItem(LAST_ACTIVE_USER_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 interface TerminalPrefs {
   selectedSymbol: AssetSymbol;
   timeframe: Timeframe;
@@ -552,11 +626,25 @@ export default function App() {
     []
   );
 
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const currentUserRef = useRef<UserProfile | null>(null);
+  const initialStoredUserRef = useRef<UserProfile | null>(readStoredActiveUser());
+  const initialStoredTokenRef = useRef<string | null>(readStoredSessionToken());
+  const [user, setUser] = useState<UserProfile | null>(() =>
+    initialStoredTokenRef.current ? initialStoredUserRef.current : null
+  );
+  const currentUserRef = useRef<UserProfile | null>(
+    initialStoredTokenRef.current ? initialStoredUserRef.current : null
+  );
   currentUserRef.current = user;
-  const accountStateOwnerRef = useRef<string | null>(null);
-  const walletRequestsOwnerRef = useRef<string | null>(null);
+  const accountStateOwnerRef = useRef<string | null>(
+    initialStoredTokenRef.current && initialStoredUserRef.current
+      ? initialStoredUserRef.current.id
+      : null
+  );
+  const walletRequestsOwnerRef = useRef<string | null>(
+    initialStoredTokenRef.current && initialStoredUserRef.current
+      ? initialStoredUserRef.current.id
+      : null
+  );
   const isOwnerAdmin = isOwnerAdminEmail(user?.email);
   const [authChecked, setAuthChecked] = useState(false);
   const [isHydratingAccount, setIsHydratingAccount] = useState(false);
@@ -568,7 +656,7 @@ export default function App() {
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountEntry[]>(() =>
     loadSavedAccounts()
   );
-  const authTokenRef = useRef<string | null>(null);
+  const authTokenRef = useRef<string | null>(initialStoredTokenRef.current);
   const firebaseIdTokenRef = useRef<string | null>(null);
   const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
   const firebaseUidRef = useRef<string | null>(null);
@@ -2097,6 +2185,7 @@ export default function App() {
           };
           currentUserRef.current = upgraded;
           setUser(upgraded);
+          persistActiveSession(authTokenRef.current, upgraded);
         }
 
         if (cloudSubs) {
@@ -2333,6 +2422,7 @@ export default function App() {
         firebaseUidRef.current = null;
         authTokenRef.current = null;
         currentUserRef.current = null;
+        persistActiveSession(null, null);
         if (getSupabaseConfig().configured) {
           const dayKey = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
           void Promise.all([
@@ -2370,7 +2460,7 @@ export default function App() {
         try {
           const authRes = await withBootTimeout<Response | null>(
             apiFetch('/api/auth/me').catch(() => null),
-            3500,
+            8000,
             null
           );
           if (isBootstrapAborted()) {
@@ -2378,10 +2468,20 @@ export default function App() {
           }
           if (!authRes) {
             if (attempt < delays.length - 1) continue;
+            // On transient timeout/offline refresh, preserve active logged-in session and hydrate from Supabase
+            if (currentUserRef.current && getSupabaseConfig().configured) {
+              void hydrateUserFromSupabase(currentUserRef.current).catch(() => undefined);
+            }
             return;
           }
           if (authRes.status >= 500 && attempt < delays.length - 1) {
             continue;
+          }
+          if (authRes.status >= 500) {
+            if (currentUserRef.current && getSupabaseConfig().configured) {
+              void hydrateUserFromSupabase(currentUserRef.current).catch(() => undefined);
+            }
+            return;
           }
           const authParsed = await parseApiResponse<{
             authenticated: boolean;
@@ -2405,8 +2505,10 @@ export default function App() {
               if (isBootstrapAborted()) {
                 return;
               }
-              const shouldShowHydrationLoader = !hasHydratedUserAccountRef.current;
+              const shouldShowHydrationLoader =
+                !hasHydratedUserAccountRef.current && !currentUserRef.current;
               currentUserRef.current = authData.user;
+              persistActiveSession(authData.token ?? authTokenRef.current, authData.user);
               applyInitialAccountHint(authData.user, authData.state);
               if (shouldShowHydrationLoader) {
                 setIsHydratingAccount(true);
@@ -2476,7 +2578,9 @@ export default function App() {
                   }
                   if (googleParsed.ok && googleParsed.data?.user && googleParsed.data.token) {
                     authTokenRef.current = googleParsed.data.token;
-                    const shouldShowHydrationLoader = !hasHydratedUserAccountRef.current;
+                    persistActiveSession(googleParsed.data.token, googleParsed.data.user);
+                    const shouldShowHydrationLoader =
+                      !hasHydratedUserAccountRef.current && !currentUserRef.current;
                     currentUserRef.current = googleParsed.data.user;
                     applyInitialAccountHint(googleParsed.data.user, googleParsed.data.state);
                     if (shouldShowHydrationLoader) {
@@ -2519,6 +2623,9 @@ export default function App() {
               }
 
               if (!restoredViaGoogle) {
+                // Only clear persisted session if server explicitly responded HTTP 200 unauthenticated
+                authTokenRef.current = null;
+                persistActiveSession(null, null);
                 currentUserRef.current = authData.user;
                 setUser(authData.user);
                 if (getSupabaseConfig().configured) {
@@ -2594,6 +2701,7 @@ export default function App() {
                 setRecentWithdrawals([]);
               }
               currentUserRef.current = fallbackProfile;
+              persistActiveSession(authTokenRef.current, fallbackProfile);
               setUser(fallbackProfile);
               await hydrateUserFromSupabase(fallbackProfile);
               if (isBootstrapAborted()) {
@@ -3798,7 +3906,7 @@ export default function App() {
     // Hard safety net: never leave the user stuck on the splash spinner if cloud/network stalls
     const bootFailsafe = window.setTimeout(() => {
       setAuthChecked(true);
-    }, 3500);
+    }, 10000);
     void bootstrapSessionAndMarket().finally(() => {
       window.clearTimeout(bootFailsafe);
     });
@@ -4830,6 +4938,7 @@ export default function App() {
       lastLocalLiveOpenAtRef.current = 0;
       lastConfirmedCloudUpdatedAtMsRef.current = 0;
       authTokenRef.current = json.token;
+      persistActiveSession(json.token, json.user);
       ledgerUpdatedAtRef.current = 0;
       lastSavedCloudLedgerAtRef.current = 0;
       ensuredCloudAccountUidRef.current = null;
@@ -4913,6 +5022,7 @@ export default function App() {
     lastLocalLiveOpenAtRef.current = 0;
     lastConfirmedCloudUpdatedAtMsRef.current = 0;
     authTokenRef.current = json.token;
+    persistActiveSession(json.token, json.user);
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
     ensuredCloudAccountUidRef.current = null;
@@ -5076,6 +5186,7 @@ export default function App() {
     lastLocalLiveOpenAtRef.current = 0;
     lastConfirmedCloudUpdatedAtMsRef.current = 0;
     authTokenRef.current = json.token;
+    persistActiveSession(json.token, json.user);
     ledgerUpdatedAtRef.current = 0;
     lastSavedCloudLedgerAtRef.current = 0;
     ensuredCloudAccountUidRef.current = null;
@@ -5230,6 +5341,7 @@ export default function App() {
       throw new Error(parsed.error ?? 'Google authentication failed.');
     }
     authTokenRef.current = json.token;
+    persistActiveSession(json.token, json.user);
     hasHydratedUserAccountRef.current = false;
     quotexHydratedUidRef.current = null;
     quotexInitAttemptedUidRef.current = null;
@@ -5278,6 +5390,7 @@ export default function App() {
     const logoutRequestPromise = apiFetch('/api/auth/logout', { method: 'POST' });
 
     authTokenRef.current = null;
+    persistActiveSession(null, null);
     firebaseIdTokenRef.current = null;
     setFirebaseIdToken(null);
     firebaseUidRef.current = null;
@@ -5392,6 +5505,7 @@ export default function App() {
       throw new Error(parsed.error ?? 'Failed to update profile.');
     }
     setUser(parsed.data.user);
+    persistActiveSession(authTokenRef.current, parsed.data.user);
   };
 
   const handleSubmitVerification = async (params: {
@@ -5417,6 +5531,7 @@ export default function App() {
     }
     const updatedUser = parsed.data.user;
     setUser(updatedUser);
+    persistActiveSession(authTokenRef.current, updatedUser);
     if (getSupabaseConfig().configured && parsed.data.kycCloudSaved === false) {
       const fallbackSaved = await saveKycRegistryToSupabase({
         userId: updatedUser.id,
