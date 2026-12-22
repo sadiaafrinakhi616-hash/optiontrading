@@ -390,8 +390,24 @@ async function waitForFirebaseAuthReady(): Promise<void> {
   if (typeof maybeReady === 'function') {
     await Promise.race([
       maybeReady.call(auth).catch(() => undefined),
-      new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
     ]);
+  }
+}
+
+async function withBootTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: number | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = window.setTimeout(() => resolve(fallback), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
   }
 }
 
@@ -2095,7 +2111,11 @@ export default function App() {
               .catch(() => undefined)
           : Promise.resolve();
 
-      await Promise.all([runtimeConfigPromise, earlyTickersPromise, waitForFirebaseAuthReady()]);
+      await Promise.all([
+        withBootTimeout(runtimeConfigPromise, 2500, getSupabaseConfig()),
+        withBootTimeout(earlyTickersPromise, 2500, undefined),
+        waitForFirebaseAuthReady(),
+      ]);
       if (isBootstrapAborted()) {
         if (authRequestEpochRef.current !== bootstrapEpoch) {
           return;
@@ -2106,14 +2126,16 @@ export default function App() {
         currentUserRef.current = null;
         if (getSupabaseConfig().configured) {
           const dayKey = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
-          const [cloudBoard] = await Promise.all([
-            loadDailyLeaderboardFromSupabase(dayKey).catch(() => []),
+          void Promise.all([
+            loadDailyLeaderboardFromSupabase(dayKey)
+              .then((cloudBoard) => {
+                if (authRequestEpochRef.current === bootstrapEpoch) {
+                  setDailyLeaderboardEntries(cloudBoard);
+                }
+              })
+              .catch(() => undefined),
             hydratePublicSupabaseFallback(),
           ]);
-          if (authRequestEpochRef.current !== bootstrapEpoch) {
-            return;
-          }
-          setDailyLeaderboardEntries(cloudBoard);
         }
         return;
       }
@@ -2137,8 +2159,16 @@ export default function App() {
           return;
         }
         try {
-          const authRes = await apiFetch('/api/auth/me');
+          const authRes = await withBootTimeout<Response | null>(
+            apiFetch('/api/auth/me').catch(() => null),
+            3500,
+            null
+          );
           if (isBootstrapAborted()) {
+            return;
+          }
+          if (!authRes) {
+            if (attempt < delays.length - 1) continue;
             return;
           }
           if (authRes.status >= 500 && attempt < delays.length - 1) {
@@ -2168,12 +2198,16 @@ export default function App() {
               }
               currentUserRef.current = authData.user;
               setUser(authData.user);
-              await hydrateUserFromSupabase(authData.user, {
-                liveBalance: authData.state?.liveBalance,
-                demoBalance: authData.state?.demoBalance,
-                accountMode: authData.state?.accountMode,
-                closedTradesCount: authData.state?.closedTrades?.length,
-              });
+              await withBootTimeout(
+                hydrateUserFromSupabase(authData.user, {
+                  liveBalance: authData.state?.liveBalance,
+                  demoBalance: authData.state?.demoBalance,
+                  accountMode: authData.state?.accountMode,
+                  closedTradesCount: authData.state?.closedTrades?.length,
+                }).catch(() => undefined),
+                3000,
+                undefined
+              );
               if (isBootstrapAborted()) {
                 return;
               }
@@ -2258,29 +2292,39 @@ export default function App() {
                 setUser(authData.user);
                 if (getSupabaseConfig().configured) {
                   const dayKey = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
-                  const [cloudBoard] = await Promise.all([
-                    loadDailyLeaderboardFromSupabase(dayKey).catch(() => []),
+                  void Promise.all([
+                    loadDailyLeaderboardFromSupabase(dayKey)
+                      .then((cloudBoard) => {
+                        if (authRequestEpochRef.current === bootstrapEpoch) {
+                          setDailyLeaderboardEntries(cloudBoard);
+                        }
+                      })
+                      .catch(() => undefined),
                     hydratePublicSupabaseFallback(),
                   ]);
-                  if (authRequestEpochRef.current !== bootstrapEpoch) {
-                    return;
-                  }
-                  setDailyLeaderboardEntries(cloudBoard);
                   applyServerMetadataOnly(authData.state);
                 } else {
-                  const stateRes = await apiFetch('/api/state');
-                  if (authRequestEpochRef.current !== bootstrapEpoch) {
-                    return;
-                  }
-                  const stateParsed = await parseApiResponse<AccountState>(
-                    stateRes,
-                    'Unable to load account state.'
+                  const stateRes = await withBootTimeout<Response | null>(
+                    apiFetch('/api/state').catch(() => null),
+                    2500,
+                    null
                   );
                   if (authRequestEpochRef.current !== bootstrapEpoch) {
                     return;
                   }
-                  if (stateParsed.ok && stateParsed.data) {
-                    applyAccountState(stateParsed.data);
+                  if (stateRes) {
+                    const stateParsed = await parseApiResponse<AccountState>(
+                      stateRes,
+                      'Unable to load account state.'
+                    );
+                    if (authRequestEpochRef.current !== bootstrapEpoch) {
+                      return;
+                    }
+                    if (stateParsed.ok && stateParsed.data) {
+                      applyAccountState(stateParsed.data);
+                    } else {
+                      applyAccountState(authData.state);
+                    }
                   } else {
                     applyAccountState(authData.state);
                   }
@@ -2288,7 +2332,7 @@ export default function App() {
               }
             }
             if (!isBootstrapAborted()) {
-              await refreshWalletRequests();
+              void refreshWalletRequests();
             }
           } else if (authParsed.isBackendUnavailable) {
             if (!hasExternalApiBase()) {
@@ -2335,17 +2379,18 @@ export default function App() {
             await hydratePublicSupabaseFallback();
             return;
           }
-          try {
-            const notifRes = await apiFetch('/api/notifications');
-            const notifParsed = await parseApiResponse<{
-              notifications?: AdminBroadcastNotification[];
-            }>(notifRes, 'Failed to load notifications.');
-            if (notifParsed.ok && notifParsed.data && Array.isArray(notifParsed.data.notifications)) {
-              setNotifications(notifParsed.data.notifications);
-            }
-          } catch {
-            // Ignore transient notification fetch error
-          }
+          void apiFetch('/api/notifications')
+            .then((notifRes) =>
+              parseApiResponse<{
+                notifications?: AdminBroadcastNotification[];
+              }>(notifRes, 'Failed to load notifications.')
+            )
+            .then((notifParsed) => {
+              if (notifParsed.ok && notifParsed.data && Array.isArray(notifParsed.data.notifications)) {
+                setNotifications(notifParsed.data.notifications);
+              }
+            })
+            .catch(() => undefined);
           return;
         } catch {
           if (attempt === delays.length - 1) {
@@ -3516,7 +3561,13 @@ export default function App() {
 
   // Load initial session, account state, and refresh all market tickers periodically
   useEffect(() => {
-    void bootstrapSessionAndMarket();
+    // Hard safety net: never leave the user stuck on the splash spinner if cloud/network stalls
+    const bootFailsafe = window.setTimeout(() => {
+      setAuthChecked(true);
+    }, 3500);
+    void bootstrapSessionAndMarket().finally(() => {
+      window.clearTimeout(bootFailsafe);
+    });
     const handleVisibilityOrOnline = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (hasExplicitlyLoggedOutRef.current || readExplicitLogoutFlag() || !currentUserRef.current) {

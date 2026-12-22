@@ -984,18 +984,35 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
 
     if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
       const gmailRes = await supabaseRestFetch(
-        `profiles?email=ilike.*%40gmail.com&select=*&limit=250`
+        `profiles?email=ilike.*%40gmail.com&select=id,email&limit=250`
       );
       if (gmailRes && gmailRes.ok) {
         const gmailRows = (await gmailRes.json().catch(() => null)) as
           | Record<string, unknown>[]
           | null;
         if (Array.isArray(gmailRows)) {
+          const extraIds: string[] = [];
           for (const r of gmailRows) {
             const rowEmail = normalizeEmail(r.email as string | undefined);
             const id = typeof r.id === 'string' ? r.id.trim() : '';
-            if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
-              byId.set(id, r);
+            if (id && !byId.has(id) && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+              extraIds.push(id);
+            }
+          }
+          if (extraIds.length > 0) {
+            const extraRes = await supabaseRestFetch(
+              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=*&limit=10`
+            );
+            if (extraRes && extraRes.ok) {
+              const extraRows = (await extraRes.json().catch(() => null)) as
+                | Record<string, unknown>[]
+                | null;
+              if (Array.isArray(extraRows)) {
+                for (const r of extraRows) {
+                  const id = typeof r.id === 'string' ? r.id.trim() : '';
+                  if (id) byId.set(id, r);
+                }
+              }
             }
           }
         }

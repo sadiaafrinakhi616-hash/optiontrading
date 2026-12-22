@@ -659,19 +659,33 @@ async function resolveProfileRows(
       }
     }
 
-    // Fallback Gmail dot-variant check if exact/canonical missed
+    // Fallback Gmail dot-variant check if exact/canonical missed (lightweight id,email scan only)
     if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
       const { data: gmailRows, error: gmailErr } = await client
         .from('profiles')
-        .select('*')
+        .select('id,email')
         .ilike('email', '%@gmail.com')
         .limit(250);
       if (!gmailErr && Array.isArray(gmailRows)) {
+        const extraIds: string[] = [];
         for (const raw of gmailRows as Record<string, unknown>[]) {
           const rowEmail = normalizeEmail(raw.email as string | undefined);
           const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-          if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
-            byId.set(id, raw);
+          if (id && !byId.has(id) && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+            extraIds.push(id);
+          }
+        }
+        if (extraIds.length > 0) {
+          const { data: extraRows } = await client
+            .from('profiles')
+            .select('*')
+            .in('id', extraIds)
+            .limit(10);
+          if (Array.isArray(extraRows)) {
+            for (const raw of extraRows as Record<string, unknown>[]) {
+              const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+              if (id) byId.set(id, raw);
+            }
           }
         }
       }
