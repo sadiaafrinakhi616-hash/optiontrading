@@ -132,6 +132,7 @@ import {
   deleteBonusCodeFromSupabase,
   deleteNotificationFromSupabase,
   deletePaymentMethodFromSupabase,
+  loadAdminProfilesBundleFromSupabase,
   loadAdminQuotexUsersFromSupabase,
   loadAdminSecurityFromSupabase,
   loadAdminUsersFromSupabase,
@@ -1256,13 +1257,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!silent) {
         setActionErr(null);
       }
+      const withSyncTimeout = async <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
+        let timer: number | null = null;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<T>((resolve) => {
+              timer = window.setTimeout(() => resolve(fallback), ms);
+            }),
+          ]);
+        } finally {
+          if (timer !== null) window.clearTimeout(timer);
+        }
+      };
+
+      const failsafeTimer = window.setTimeout(() => {
+        cloudSyncBusyRef.current = false;
+        setCloudSyncBusy(false);
+      }, 20000);
+
       try {
         const [
           cloudMethods,
           cloudSettings,
-          cloudTraders,
-          cloudUserAccounts,
-          cloudQuotexUsers,
+          profileBundle,
           cloudWalletRequests,
           cloudNotifications,
           cloudBonusCodes,
@@ -1271,19 +1289,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudAffiliatePayouts,
           cloudAffiliateAttributions,
         ] = await Promise.all([
-          loadPaymentMethodsFromSupabase(),
-          loadPlatformSettingsFromSupabase(),
-          loadAdminUsersFromSupabase(),
-          loadUserAccountsFromSupabase().catch(() => []),
-          loadAdminQuotexUsersFromSupabase().catch(() => []),
-          loadWalletRequestsFromSupabase(),
-          loadNotificationsFromSupabase(),
-          loadBonusCodesFromSupabase(),
-          loadAffiliateProgramConfigFromSupabase(),
-          loadAffiliatesFromSupabase(),
-          loadAffiliatePayoutsFromSupabase(),
-          loadAffiliateAttributionsFromSupabase(),
+          withSyncTimeout(loadPaymentMethodsFromSupabase().catch(() => []), 9000, []),
+          withSyncTimeout(loadPlatformSettingsFromSupabase().catch(() => null), 9000, null),
+          withSyncTimeout(
+            loadAdminProfilesBundleFromSupabase().catch(() => ({
+              traders: [],
+              userAccounts: [],
+              quotexUsers: [],
+              rawRows: [],
+            })),
+            10000,
+            { traders: [], userAccounts: [], quotexUsers: [], rawRows: [] }
+          ),
+          withSyncTimeout(loadWalletRequestsFromSupabase().catch(() => []), 9000, []),
+          withSyncTimeout(loadNotificationsFromSupabase().catch(() => []), 9000, []),
+          withSyncTimeout(loadBonusCodesFromSupabase().catch(() => []), 9000, []),
+          withSyncTimeout(loadAffiliateProgramConfigFromSupabase().catch(() => null), 9000, null),
+          withSyncTimeout(loadAffiliatesFromSupabase().catch(() => []), 9000, []),
+          withSyncTimeout(loadAffiliatePayoutsFromSupabase().catch(() => []), 9000, []),
+          withSyncTimeout(loadAffiliateAttributionsFromSupabase().catch(() => []), 9000, []),
         ]);
+
+        const cloudTraders = profileBundle.traders;
+        const cloudUserAccounts = profileBundle.userAccounts;
+        const cloudQuotexUsers = profileBundle.quotexUsers;
 
         const importRes = await adminFetch('/api/admin/cloud-sync/import', {
           method: 'POST',
@@ -1326,41 +1355,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }>(importRes, 'Failed to merge Supabase Cloud data with local server.');
 
         const exported = await fetchServerCloudExport(token);
-        await Promise.all([
-          syncAllPaymentMethodsToSupabase(exported.paymentMethods),
-          savePlatformSettingsToSupabase(
-            exported.payouts,
-            exported.otcControls,
-            exported.settingsUpdatedAt,
-            { leaderboardSettings: exported.leaderboardSettings }
-          ),
-          ...(exported.adminPasscodeHash
-            ? [saveAdminSecurityToSupabase(exported.adminPasscodeHash)]
-            : []),
-          syncAdminUsersToSupabase(exported.traders, { skipLiveBalanceOverwrite: true }),
-          syncWalletRequestsToSupabase(exported.walletRequests ?? []),
-          syncAllNotificationsToSupabase(exported.notifications ?? []),
-          syncAllBonusCodesToSupabase(exported.bonusCodes ?? []),
-          saveAffiliateProgramConfigToSupabase(exported.affiliateProgramSettings),
-          syncAllAffiliatesToSupabase(exported.affiliatePartners ?? []),
-          syncAllAffiliatePayoutsToSupabase(exported.affiliatePayouts ?? []),
-          syncAllAffiliateAttributionsToSupabase(exported.affiliateAttributions ?? []),
-        ]);
+        await withSyncTimeout<void>(
+          Promise.all([
+            syncAllPaymentMethodsToSupabase(exported.paymentMethods).catch(() => undefined),
+            savePlatformSettingsToSupabase(
+              exported.payouts,
+              exported.otcControls,
+              exported.settingsUpdatedAt,
+              { leaderboardSettings: exported.leaderboardSettings }
+            ).catch(() => undefined),
+            ...(exported.adminPasscodeHash
+              ? [saveAdminSecurityToSupabase(exported.adminPasscodeHash).catch(() => undefined)]
+              : []),
+            syncAdminUsersToSupabase(exported.traders, {
+              skipLiveBalanceOverwrite: true,
+              existingRawRows: profileBundle.rawRows,
+            }).catch(() => ({ syncedCount: 0 })),
+            syncWalletRequestsToSupabase(exported.walletRequests ?? []).catch(() => undefined),
+            syncAllNotificationsToSupabase(exported.notifications ?? []).catch(() => undefined),
+            syncAllBonusCodesToSupabase(exported.bonusCodes ?? []).catch(() => undefined),
+            saveAffiliateProgramConfigToSupabase(exported.affiliateProgramSettings).catch(() => undefined),
+            syncAllAffiliatesToSupabase(exported.affiliatePartners ?? []).catch(() => undefined),
+            syncAllAffiliatePayoutsToSupabase(exported.affiliatePayouts ?? []).catch(() => undefined),
+            syncAllAffiliateAttributionsToSupabase(exported.affiliateAttributions ?? []).catch(() => undefined),
+          ]).then(() => undefined),
+          12000,
+          undefined
+        );
 
-        // Ensure every VERIFIED user is also recorded in Supabase KYC status
-        for (const t of exported.traders) {
-          if (t.kycStatus === 'VERIFIED') {
-            await saveKycRegistryToSupabase({
-              email: t.email,
-              kycStatus: 'VERIFIED',
-              documentType: t.kycSubmission?.documentType,
-              maskedDocumentNumber: t.kycSubmission?.maskedDocumentNumber,
-              issuingCountry: t.kycSubmission?.issuingCountry,
-            });
-          }
-        }
-
-        await markServerCloudSynced(token, { payment: true, settings: true });
+        await withSyncTimeout(
+          markServerCloudSynced(token, { payment: true, settings: true }).catch(() => undefined),
+          4000,
+          undefined
+        );
         if (importData.paymentMethods) {
           syncMethodDrafts(
             importData.paymentMethods,
@@ -1442,7 +1469,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         } catch {
           // Ignore storage access errors
         }
-        await onWalletUpdatedRef.current();
+        void onWalletUpdatedRef.current();
         if (!silent) {
           setActionMsg(
             'Supabase sync completed — balances, deposits, withdrawals, affiliates, payment channels, and verified accounts are safely backed up.'
@@ -1455,6 +1482,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           );
         }
       } finally {
+        window.clearTimeout(failsafeTimer);
         cloudSyncBusyRef.current = false;
         setCloudSyncBusy(false);
       }

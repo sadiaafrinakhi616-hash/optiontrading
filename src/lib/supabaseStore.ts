@@ -3166,9 +3166,16 @@ export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserA
   }
 }
 
-export async function loadAdminQuotexUsersFromSupabase(): Promise<QuotexUserDoc[]> {
+export async function loadAdminProfilesBundleFromSupabase(): Promise<{
+  traders: CloudRestoredUser[];
+  userAccounts: CloudRestoredUserAccount[];
+  quotexUsers: QuotexUserDoc[];
+  rawRows: Record<string, unknown>[];
+}> {
   const client = getSupabaseClient();
-  if (!client) return [];
+  if (!client) {
+    return { traders: [], userAccounts: [], quotexUsers: [], rawRows: [] };
+  }
 
   try {
     const { data, error } = await client
@@ -3177,38 +3184,54 @@ export async function loadAdminQuotexUsersFromSupabase(): Promise<QuotexUserDoc[
       .order('updated_at', { ascending: false })
       .limit(250);
 
-    if (error || !Array.isArray(data)) return [];
-    const consolidated = consolidateProfileRowsByEmail(data as Record<string, unknown>[]);
-    const out: QuotexUserDoc[] = [];
-    for (const row of consolidated) {
-      const parsed = profileRowToQuotexUser(row);
-      if (parsed) out.push(parsed);
+    if (error || !Array.isArray(data)) {
+      return { traders: [], userAccounts: [], quotexUsers: [], rawRows: [] };
     }
-    return out;
+    const rawRows = data as Record<string, unknown>[];
+    const consolidated = consolidateProfileRowsByEmail(rawRows);
+    const traders: CloudRestoredUser[] = [];
+    const userAccounts: CloudRestoredUserAccount[] = [];
+    const quotexUsers: QuotexUserDoc[] = [];
+    for (const row of consolidated) {
+      const t = profileRowToCloudRestoredUser(row);
+      if (t) traders.push(t);
+      const a = profileRowToUserAccount(row);
+      if (a) userAccounts.push(a);
+      const q = profileRowToQuotexUser(row);
+      if (q) quotexUsers.push(q);
+    }
+    return { traders, userAccounts, quotexUsers, rawRows };
   } catch {
-    return [];
+    return { traders: [], userAccounts: [], quotexUsers: [], rawRows: [] };
   }
+}
+
+export async function loadAdminQuotexUsersFromSupabase(): Promise<QuotexUserDoc[]> {
+  const bundle = await loadAdminProfilesBundleFromSupabase();
+  return bundle.quotexUsers;
 }
 
 export async function syncAdminUsersToSupabase(
   traders: AdminUserBackupInput[],
-  options?: { skipLiveBalanceOverwrite?: boolean }
+  options?: { skipLiveBalanceOverwrite?: boolean; existingRawRows?: Record<string, unknown>[] }
 ): Promise<{ syncedCount: number }> {
   const client = getSupabaseClient();
   if (!client || traders.length === 0) return { syncedCount: 0 };
 
   try {
-    const { data: rawProfileRows, error: rawLoadError } = await client
-      .from('profiles')
-      .select('*')
-      .order('updated_at', { ascending: false })
-      .limit(250);
-    if (rawLoadError && !Array.isArray(rawProfileRows)) {
-      return { syncedCount: 0 };
+    let rawProfileRows = options?.existingRawRows;
+    if (!Array.isArray(rawProfileRows)) {
+      const { data, error: rawLoadError } = await client
+        .from('profiles')
+        .select('*')
+        .order('updated_at', { ascending: false })
+        .limit(250);
+      if (rawLoadError && !Array.isArray(data)) {
+        return { syncedCount: 0 };
+      }
+      rawProfileRows = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
     }
-    const consolidatedRows = Array.isArray(rawProfileRows)
-      ? consolidateProfileRowsByEmail(rawProfileRows as Record<string, unknown>[])
-      : [];
+    const consolidatedRows = consolidateProfileRowsByEmail(rawProfileRows);
     const byId = new Map<string, CloudRestoredUserAccount>();
     const byEmail = new Map<string, CloudRestoredUserAccount>();
     const byExactEmail = new Map<string, CloudRestoredUserAccount>();
@@ -3247,6 +3270,7 @@ export async function syncAdminUsersToSupabase(
     }
 
     let syncedCount = 0;
+    const pendingUpserts: Record<string, unknown>[] = [];
     for (const trader of Array.from(dedupedTraders.values()).slice(0, 250)) {
       const cleanEmail = normalizeEmail(trader.email);
       if (!cleanEmail) continue;
@@ -3301,6 +3325,39 @@ export async function syncAdminUsersToSupabase(
         ? Array.from(new Set([...(prev?.depositedMethodIds ?? []), ...trader.depositedMethodIds])).slice(0, 20)
         : prev?.depositedMethodIds ?? [];
 
+      const nextDisplayName = (trader.fullName || prev?.fullName || 'Trader').trim().slice(0, 80) || 'Trader';
+      const nextCountry = (trader.country || 'BD').trim().slice(0, 60) || 'BD';
+      const nextPhone = trader.phone || '';
+      const nextDob = trader.dateOfBirth || '';
+      const nextKycStatus = trader.kycStatus || 'UNVERIFIED';
+
+      // Fast skip: if the existing Supabase profile already matches all synced fields,
+      // do not re-upload the row (especially avoiding redundant base64 ID photo uploads!).
+      if (prev && prevRow) {
+        const prevSubObj =
+          prevRow.kyc_submission && typeof prevRow.kyc_submission === 'object'
+            ? (prevRow.kyc_submission as Record<string, unknown>)
+            : null;
+        const sameKycDoc =
+          (prevSubObj?.maskedDocumentNumber ?? '') === (trader.kycSubmission?.maskedDocumentNumber ?? '') &&
+          (prevSubObj?.documentType ?? '') === (trader.kycSubmission?.documentType ?? '');
+        const unchanged =
+          prev.fullName === nextDisplayName &&
+          (typeof prevRow.country === 'string' ? prevRow.country : '') === nextCountry &&
+          (typeof prevRow.phone === 'string' ? prevRow.phone : '') === nextPhone &&
+          (typeof prevRow.date_of_birth === 'string' ? prevRow.date_of_birth : '') === nextDob &&
+          (typeof prevRow.kyc_status === 'string' ? prevRow.kyc_status : 'UNVERIFIED') === nextKycStatus &&
+          prev.activeMode === activeMode &&
+          Math.abs(prev.demoBalance - demoBalance) < 0.005 &&
+          Math.abs(prev.liveBalance - liveBalance) < 0.005 &&
+          prevLedgerAt >= ledgerUpdatedAt &&
+          sameKycDoc;
+        if (unchanged) {
+          syncedCount += 1;
+          continue;
+        }
+      }
+
       const preservedMeta: Record<string, unknown> = {};
       if (prevRow?.kyc_submission && typeof prevRow.kyc_submission === 'object') {
         const prevSub = prevRow.kyc_submission as Record<string, unknown>;
@@ -3319,26 +3376,39 @@ export async function syncAdminUsersToSupabase(
           ? preservedMeta
           : null;
 
-      const { error } = await client.from('profiles').upsert(
-        {
-          id: targetId,
-          email: prev?.email || cleanEmail,
-          display_name: (trader.fullName || prev?.fullName || 'Trader').trim().slice(0, 80) || 'Trader',
-          country: (trader.country || 'BD').trim().slice(0, 60) || 'BD',
-          phone: trader.phone || '',
-          date_of_birth: trader.dateOfBirth || '',
-          kyc_status: trader.kycStatus || 'UNVERIFIED',
-          kyc_submission: mergedKycSubmission,
-          active_mode: activeMode,
-          demo_balance: demoBalance,
-          live_balance: liveBalance,
-          deposited_method_ids: depositedMethods,
-          ledger_updated_at: ledgerUpdatedAt,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
+      pendingUpserts.push({
+        id: targetId,
+        email: prev?.email || cleanEmail,
+        display_name: nextDisplayName,
+        country: nextCountry,
+        phone: nextPhone,
+        date_of_birth: nextDob,
+        kyc_status: nextKycStatus,
+        kyc_submission: mergedKycSubmission,
+        active_mode: activeMode,
+        demo_balance: demoBalance,
+        live_balance: liveBalance,
+        deposited_method_ids: depositedMethods,
+        ledger_updated_at: ledgerUpdatedAt,
+        updated_at: new Date().toISOString(),
+      });
+    }
+
+    // Batch changed upserts in parallel groups of 5 for fast completion
+    const batchSize = 5;
+    for (let i = 0; i < pendingUpserts.length; i += batchSize) {
+      const batch = pendingUpserts.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map((payload) =>
+          client
+            .from('profiles')
+            .upsert(payload, { onConflict: 'id' })
+            .then(({ error }) => !error)
+        )
       );
-      if (!error) syncedCount += 1;
+      for (const ok of results) {
+        if (ok) syncedCount += 1;
+      }
     }
 
     return { syncedCount };
