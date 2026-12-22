@@ -68,7 +68,6 @@ import {
   clampBarSpacing,
   clampRightOffset,
   computeCandleTimerCoordinates,
-  computeFutureTimeCoordinate,
   computeZoomStepSpacing,
   detectSupportResistanceLevels,
   doesPointOverlapBoxes,
@@ -85,6 +84,10 @@ import {
   type ChartHudFrameSnapshot,
 } from '../utils/chartTradeEntriesPrimitive';
 import {
+  ChartDrawingsPrimitive,
+  type ActiveDrawingPreview,
+} from '../utils/chartDrawingsPrimitive';
+import {
   computeHeikenAshiCandles,
   computeNextHeikenAshiBar,
   mergeCandleBar,
@@ -100,15 +103,12 @@ import {
 import {
   DRAWING_TOOLS,
   DRAWING_TOOL_MAP,
-  computeParallelChannelLines,
-  computePitchfanGeometry,
-  computePitchforkGeometry,
-  computeTrendAngleDeg,
-  extendRayToBounds,
   loadDrawingsForSymbol,
+  logicalToTimeSec,
   saveDrawingsForSymbol,
   type ChartDrawing,
   type DrawingAnchor,
+  type DrawingHitResult,
   type DrawingToolType,
   type ScreenPoint,
 } from '../utils/chartDrawings';
@@ -244,7 +244,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const reloadCandlesRef = useRef<(() => void) | null>(null);
 
   // Imperative HUD refs (updated in lockstep with Lightweight Charts canvas frame)
-  const overlaySvgRef = useRef<SVGSVGElement | null>(null);
   const candleTimerBoxRef = useRef<HTMLDivElement | null>(null);
   const candleTimerTextRef = useRef<HTMLSpanElement | null>(null);
   const clockTextRef = useRef<HTMLSpanElement | null>(null);
@@ -256,6 +255,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const swingLowTextRef = useRef<HTMLSpanElement | null>(null);
 
   const entriesPrimitiveRef = useRef<TradeEntriesPrimitive | null>(null);
+  const drawingsPrimitiveRef = useRef<ChartDrawingsPrimitive | null>(null);
   const syncHtmlHudFnRef = useRef<(snapshot: ChartHudFrameSnapshot) => void>(() => {});
 
   const geometryRef = useRef<ChartGeometryState>({
@@ -298,7 +298,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const [drawingMenuOpen, setDrawingMenuOpen] = useState(false);
   const [activeDrawingTool, setActiveDrawingTool] = useState<DrawingToolType | null>(null);
   const [draftAnchors, setDraftAnchors] = useState<DrawingAnchor[]>([]);
-  const [hoverScreenPoint, setHoverScreenPoint] = useState<ScreenPoint | null>(null);
   const [drawingsState, setDrawingsState] = useState<{
     symbol: AssetSymbol;
     items: ChartDrawing[];
@@ -320,12 +319,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     },
     [selectedSymbol]
   );
-  const drawingsCountRef = useRef(drawings.length);
-  drawingsCountRef.current = drawings.length;
   const activeDrawingToolRef = useRef(activeDrawingTool);
   activeDrawingToolRef.current = activeDrawingTool;
+  const draftAnchorsRef = useRef<DrawingAnchor[]>(draftAnchors);
+  draftAnchorsRef.current = draftAnchors;
+  const drawingsRef = useRef<ChartDrawing[]>(drawings);
+  drawingsRef.current = drawings;
+  const selectedSymbolRef = useRef<AssetSymbol>(selectedSymbol);
+  selectedSymbolRef.current = selectedSymbol;
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
-  const [, setDrawingsRangeTick] = useState(0);
+  const selectedDrawingIdRef = useRef<string | null>(selectedDrawingId);
+  selectedDrawingIdRef.current = selectedDrawingId;
+  const hoverDrawingTargetRef = useRef<DrawingHitResult | null>(null);
+  const activePreviewPointRef = useRef<ScreenPoint | null>(null);
+  const isDraggingDrawingRef = useRef(false);
 
   useEffect(() => {
     setDrawingsState({
@@ -572,6 +579,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     const triggerPrimitiveSync = () => {
       entriesPrimitiveRef.current?.requestUpdate();
+      drawingsPrimitiveRef.current?.requestUpdate();
     };
 
     const handleRangeChange = (logicalRange: { from: number; to: number } | null) => {
@@ -606,9 +614,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
 
       triggerPrimitiveSync();
-      if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
-        setDrawingsRangeTick((prev) => prev + 1);
-      }
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleRangeChange);
 
@@ -673,9 +678,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             chart.applyOptions({ width, height });
           }
           triggerPrimitiveSync();
-          if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
-            setDrawingsRangeTick((prev) => prev + 1);
-          }
         }
       }
     });
@@ -691,6 +693,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       resizeObserver.disconnect();
       srLinesRef.current = [];
       entriesPrimitiveRef.current = null;
+      drawingsPrimitiveRef.current = null;
       chart.remove();
       chartApiRef.current = null;
       seriesRef.current = null;
@@ -707,6 +710,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (entriesPrimitiveRef.current) {
         try {
           prevSeries.detachPrimitive(entriesPrimitiveRef.current);
+        } catch {
+          // Ignore detached primitive
+        }
+      }
+      if (drawingsPrimitiveRef.current) {
+        try {
+          prevSeries.detachPrimitive(drawingsPrimitiveRef.current);
         } catch {
           // Ignore detached primitive
         }
@@ -791,13 +801,37 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     nextSeries.attachPrimitive(entriesPrimitiveRef.current);
 
+    if (!drawingsPrimitiveRef.current) {
+      drawingsPrimitiveRef.current = new ChartDrawingsPrimitive({
+        drawings: drawingsRef.current,
+        selectedDrawingId: selectedDrawingIdRef.current,
+        hoveredTarget: hoverDrawingTargetRef.current,
+        activePreview: null,
+        candles: candlesRef.current,
+        intervalSeconds: intervalSecondsRef.current,
+        symbol: selectedSymbolRef.current,
+        isLoading: isLoadingRef.current,
+        isLightTheme: isLightThemeRef.current,
+      });
+    }
+    nextSeries.attachPrimitive(drawingsPrimitiveRef.current);
+
     if (candlesRef.current.length > 0) {
       entriesPrimitiveRef.current.updateProps({ candles: candlesRef.current }, false);
+      drawingsPrimitiveRef.current.updateProps(
+        {
+          candles: candlesRef.current,
+          symbol: selectedSymbolRef.current,
+          intervalSeconds: intervalSecondsRef.current,
+        },
+        false
+      );
       syncSeriesFullData(nextSeries, chartStyle, candlesRef.current);
     }
 
     setSeriesVersion((v) => v + 1);
     entriesPrimitiveRef.current.requestUpdate();
+    drawingsPrimitiveRef.current.requestUpdate();
   }, [chartStyle]);
 
   useEffect(() => {
@@ -889,6 +923,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
     entriesPrimitiveRef.current?.requestUpdate();
+    drawingsPrimitiveRef.current?.requestUpdate();
   }, []);
 
   const handleZoomStep = useCallback((direction: 'in' | 'out') => {
@@ -926,9 +961,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       suppressRangeEventsRef.current = false;
     }
     entriesPrimitiveRef.current?.requestUpdate();
-    if (drawingsCountRef.current > 0 || activeDrawingToolRef.current !== null) {
-      setDrawingsRangeTick((prev) => prev + 1);
-    }
+    drawingsPrimitiveRef.current?.requestUpdate();
   }, []);
 
   // Sync theme palette, grid opacity, and candle colors across all 4 chart styles
@@ -1043,6 +1076,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     srLinesRef.current = [];
     entriesPrimitiveRef.current?.updateProps({ trades: [], candles: [], isLoading: true }, true);
+    drawingsPrimitiveRef.current?.updateProps({ candles: [], isLoading: true, activePreview: null }, true);
 
     const asset = ASSET_MAP[selectedSymbol];
     const decimals = asset.decimals;
@@ -1233,6 +1267,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       candlesRef.current = nextCandles;
       rawCandleMapRef.current.set(mergedBar.time, mergedBar);
       entriesPrimitiveRef.current?.updateProps({ candles: nextCandles }, false);
+      drawingsPrimitiveRef.current?.updateProps({ candles: nextCandles }, false);
 
       const activeSeries = seriesRef.current;
       const activeKind = seriesKindRef.current;
@@ -1286,6 +1321,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         onLivePriceRef.current(selectedSymbol, mergedBar.close);
       }
       entriesPrimitiveRef.current?.requestUpdate();
+      drawingsPrimitiveRef.current?.requestUpdate();
     };
 
     const applyLoadedCandles = (loaded: Candle[], options?: { preserveView?: boolean }) => {
@@ -1302,6 +1338,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       candlesRef.current = loaded;
       entriesPrimitiveRef.current?.updateProps(
         { trades: activeTradesForSymbolRef.current, candles: loaded, isLoading: false },
+        false
+      );
+      drawingsPrimitiveRef.current?.updateProps(
+        {
+          drawings: drawingsRef.current,
+          candles: loaded,
+          symbol: selectedSymbol,
+          intervalSeconds: intervalSecondsRef.current,
+          isLoading: false,
+        },
         false
       );
       suppressRangeEventsRef.current = true;
@@ -1365,6 +1411,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         onLivePriceRef.current(selectedSymbol, last.close);
       }
       entriesPrimitiveRef.current?.requestUpdate();
+      drawingsPrimitiveRef.current?.requestUpdate();
     };
 
     const waitOnePaintFrame = () =>
@@ -1837,15 +1884,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const height = container.clientHeight || snapshot.paneHeight;
       if (width <= 0 || height <= 0) return;
 
-      if (overlaySvgRef.current) {
-        if (overlaySvgRef.current.getAttribute('width') !== String(width)) {
-          overlaySvgRef.current.setAttribute('width', String(width));
-        }
-        if (overlaySvgRef.current.getAttribute('height') !== String(height)) {
-          overlaySvgRef.current.setAttribute('height', String(height));
-        }
-      }
-
       geometryRef.current = {
         width,
         height,
@@ -2045,9 +2083,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const livePrice =
     (!effectiveLoading ? latestBar?.close : null) ?? quotes[selectedSymbol]?.price ?? 0;
 
-  const plotRightLimit = Math.max(80, geometryRef.current.width - 70);
-  const plotBottomLimit = Math.max(80, geometryRef.current.height - 26);
-
   const screenToAnchor = useCallback(
     (point: ScreenPoint): DrawingAnchor | null => {
       const chart = chartApiRef.current;
@@ -2057,21 +2092,28 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const price = series.coordinateToPrice(point.y);
       if (price === null || !Number.isFinite(price)) return null;
 
-      const rawTime = chart.timeScale().coordinateToTime(point.x);
-      let timeSec =
-        rawTime !== null && rawTime !== undefined && Number.isFinite(Number(rawTime))
-          ? Number(rawTime)
-          : null;
+      let timeSec: number | null = null;
+      const candles = candlesRef.current;
+      const logical = chart.timeScale().coordinateToLogical(point.x);
+      if (logical !== null && Number.isFinite(logical) && candles.length > 0) {
+        timeSec = logicalToTimeSec(logical, candles, intervalSecondsRef.current);
+      }
 
       if (timeSec === null) {
-        const candles = candlesRef.current;
+        const rawTime = chart.timeScale().coordinateToTime(point.x);
+        if (rawTime !== null && rawTime !== undefined && Number.isFinite(Number(rawTime))) {
+          timeSec = Number(rawTime);
+        }
+      }
+
+      if (timeSec === null) {
         const lastBar = candles.length > 0 ? candles[candles.length - 1] : null;
         const geom = geometryRef.current;
         if (lastBar && geom.latestBarX !== null && geom.barSpacing > 0) {
           const deltaBars = (point.x - geom.latestBarX) / geom.barSpacing;
-          timeSec = Math.round(lastBar.time + deltaBars * intervalSeconds);
+          timeSec = lastBar.time + deltaBars * intervalSecondsRef.current;
         } else {
-          timeSec = Math.floor((Date.now() + clockOffsetRef.current) / 1000);
+          timeSec = (Date.now() + clockOffsetRef.current) / 1000;
         }
       }
 
@@ -2080,47 +2122,444 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         price: Number(price),
       };
     },
-    [intervalSeconds]
+    []
   );
 
-  const anchorToScreen = useCallback(
-    (anchor: DrawingAnchor): ScreenPoint | null => {
+  const pushActivePreview = useCallback(
+    (screenPt: ScreenPoint | null) => {
+      activePreviewPointRef.current = screenPt;
+      const tool = activeDrawingToolRef.current;
+      if (!tool || !screenPt) {
+        drawingsPrimitiveRef.current?.updateProps({ activePreview: null }, true);
+        return;
+      }
+      const toolDef = DRAWING_TOOL_MAP[tool];
+      const anchors = draftAnchorsRef.current;
+      if (anchors.length === 0 && toolDef.requiredPoints !== 1) {
+        drawingsPrimitiveRef.current?.updateProps({ activePreview: null }, true);
+        return;
+      }
+      const liveAnchor = screenToAnchor(screenPt);
+      const preview: ActiveDrawingPreview = {
+        type: tool,
+        anchors,
+        liveScreenPoint: screenPt,
+        liveAnchor,
+        color: toolDef.defaultColor,
+      };
+      drawingsPrimitiveRef.current?.updateProps({ activePreview: preview }, true);
+    },
+    [screenToAnchor]
+  );
+
+  // Sync drawing state into the native canvas primitive (zero SVG lag / zero jitter)
+  useEffect(() => {
+    const tool = activeDrawingTool;
+    const previewPt = activePreviewPointRef.current;
+    let activePreview: ActiveDrawingPreview | null = null;
+    if (tool && previewPt) {
+      const toolDef = DRAWING_TOOL_MAP[tool];
+      if (draftAnchors.length > 0 || toolDef.requiredPoints === 1) {
+        activePreview = {
+          type: tool,
+          anchors: draftAnchors,
+          liveScreenPoint: previewPt,
+          liveAnchor: screenToAnchor(previewPt),
+          color: toolDef.defaultColor,
+        };
+      }
+    }
+    drawingsPrimitiveRef.current?.updateProps(
+      {
+        drawings: effectiveLoading ? [] : drawings,
+        selectedDrawingId,
+        hoveredTarget: hoverDrawingTargetRef.current,
+        activePreview,
+        candles: effectiveLoading ? [] : candlesRef.current,
+        intervalSeconds,
+        symbol: selectedSymbol,
+        isLoading: effectiveLoading,
+        isLightTheme,
+      },
+      true
+    );
+  }, [
+    activeDrawingTool,
+    draftAnchors,
+    drawings,
+    effectiveLoading,
+    intervalSeconds,
+    isLightTheme,
+    screenToAnchor,
+    selectedDrawingId,
+    selectedSymbol,
+    seriesVersion,
+  ]);
+
+  // Native capture-phase pointer & touch drag controller for ALL drawings
+  // Allows dragging middle dot, line body, or endpoint handles smoothly without locking or scrolling chart
+  useEffect(() => {
+    const container = chartContainerRef.current;
+    if (!container) return;
+
+    type DragSession = {
+      pointerId: number | null;
+      isTouch: boolean;
+      drawingId: string;
+      mode: 'move' | 'anchor' | 'body';
+      anchorIndex?: number;
+      startScreen: ScreenPoint;
+      startAnchors: DrawingAnchor[];
+      startProjectedPts: ScreenPoint[];
+      moved: boolean;
+      prevHandleScroll: boolean | Record<string, unknown>;
+      prevHandleScale: boolean | Record<string, unknown>;
+      workingDrawings: ChartDrawing[];
+    };
+
+    let drag: DragSession | null = null;
+
+    const getLocalPoint = (clientX: number, clientY: number): ScreenPoint => {
+      const rect = container.getBoundingClientRect();
+      return {
+        x: clientX - rect.left,
+        y: clientY - rect.top,
+      };
+    };
+
+    const setCursorForHit = (hit: DrawingHitResult | null, dragging: boolean) => {
+      if (activeDrawingToolRef.current !== null) {
+        container.style.cursor = 'crosshair';
+        return;
+      }
+      if (dragging) {
+        container.style.cursor = 'grabbing';
+        return;
+      }
+      if (!hit) {
+        container.style.cursor = '';
+        return;
+      }
+      if (hit.kind === 'anchor') {
+        container.style.cursor = 'pointer';
+        return;
+      }
+      container.style.cursor = 'grab';
+    };
+
+    const sameHit = (a: DrawingHitResult | null, b: DrawingHitResult | null) =>
+      a?.drawingId === b?.drawingId &&
+      a?.kind === b?.kind &&
+      a?.anchorIndex === b?.anchorIndex;
+
+    const lockChartGestures = (chart: IChartApi) => {
+      const opts = chart.options();
+      const prevHandleScroll = opts.handleScroll as boolean | Record<string, unknown>;
+      const prevHandleScale = opts.handleScale as boolean | Record<string, unknown>;
+      chart.applyOptions({
+        handleScroll: false,
+        handleScale: false,
+      });
+      return { prevHandleScroll, prevHandleScale };
+    };
+
+    const unlockChartGestures = (
+      prevHandleScroll: boolean | Record<string, unknown>,
+      prevHandleScale: boolean | Record<string, unknown>
+    ) => {
+      const chart = chartApiRef.current;
+      if (!chart) return;
+      try {
+        chart.applyOptions({
+          handleScroll: prevHandleScroll as boolean,
+          handleScale: prevHandleScale as boolean,
+        });
+      } catch {
+        // Ignore detached chart
+      }
+    };
+
+    const updateDragAt = (pt: ScreenPoint) => {
+      if (!drag) return;
       const chart = chartApiRef.current;
       const series = seriesRef.current;
-      if (!chart || !series) return null;
+      if (!chart || !series) return;
 
-      const y = series.priceToCoordinate(anchor.price);
-      if (typeof y !== 'number' || !Number.isFinite(y)) return null;
-
-      const directX = chart.timeScale().timeToCoordinate(anchor.timeSec as UTCTimestamp);
-      let x: number | null =
-        typeof directX === 'number' && Number.isFinite(directX) ? directX : null;
-
-      if (x === null) {
-        const candles = candlesRef.current;
-        const lastBar = candles.length > 0 ? candles[candles.length - 1] : null;
-        const geom = geometryRef.current;
-        if (lastBar && geom.latestBarX !== null && geom.barSpacing > 0) {
-          x = computeFutureTimeCoordinate({
-            targetSec: anchor.timeSec,
-            latestBarSec: lastBar.time,
-            latestBarX: geom.latestBarX,
-            barSpacing: geom.barSpacing,
-            intervalSeconds,
-          });
-        }
+      const dx = pt.x - drag.startScreen.x;
+      const dy = pt.y - drag.startScreen.y;
+      if (!drag.moved && Math.hypot(dx, dy) >= 2.5) {
+        drag.moved = true;
       }
 
-      if (x === null || !Number.isFinite(x)) return null;
-      return { x, y };
-    },
-    [intervalSeconds]
-  );
+      const nextPoints: DrawingAnchor[] = drag.startAnchors.map((a) => ({ ...a }));
+      const idx = drag.workingDrawings.findIndex((d) => d.id === drag!.drawingId);
+      if (idx < 0) return;
+      const targetDrawing = drag.workingDrawings[idx];
+
+      if (drag.mode === 'anchor' && drag.anchorIndex !== undefined) {
+        const updated = screenToAnchor(pt);
+        if (updated) {
+          nextPoints[drag.anchorIndex] = updated;
+        }
+      } else if (targetDrawing.type === 'horizontal_line') {
+        const startPt = drag.startProjectedPts[0];
+        if (startPt) {
+          const newPrice = series.coordinateToPrice(startPt.y + dy);
+          if (newPrice !== null && Number.isFinite(newPrice)) {
+            nextPoints[0].price = Number(newPrice);
+          }
+          const updatedAnchor = screenToAnchor({ x: startPt.x + dx, y: startPt.y + dy });
+          if (updatedAnchor) {
+            nextPoints[0].timeSec = updatedAnchor.timeSec;
+          }
+        }
+      } else if (targetDrawing.type === 'vertical_line') {
+        const startPt = drag.startProjectedPts[0];
+        if (startPt) {
+          const updatedAnchor = screenToAnchor({ x: startPt.x + dx, y: startPt.y + dy });
+          if (updatedAnchor) {
+            nextPoints[0] = updatedAnchor;
+          }
+        }
+      } else {
+        // Move entire multi-point drawing smoothly in 1:1 screen pixel lock
+        let allValid = true;
+        for (let i = 0; i < drag.startProjectedPts.length; i += 1) {
+          const sp = drag.startProjectedPts[i];
+          const shifted = screenToAnchor({ x: sp.x + dx, y: sp.y + dy });
+          if (!shifted) {
+            allValid = false;
+            break;
+          }
+          nextPoints[i] = shifted;
+        }
+        if (!allValid) return;
+      }
+
+      const updatedList = drag.workingDrawings.slice();
+      updatedList[idx] = {
+        ...targetDrawing,
+        points: nextPoints,
+      };
+      drag.workingDrawings = updatedList;
+      drawingsRef.current = updatedList;
+
+      const hoverHit: DrawingHitResult = {
+        drawingId: drag.drawingId,
+        kind: drag.mode,
+        anchorIndex: drag.anchorIndex,
+      };
+      hoverDrawingTargetRef.current = hoverHit;
+
+      // Direct canvas update — zero React re-renders while dragging!
+      drawingsPrimitiveRef.current?.updateProps(
+        {
+          drawings: updatedList,
+          selectedDrawingId: drag.drawingId,
+          hoveredTarget: hoverHit,
+        },
+        true
+      );
+    };
+
+    const finishDrag = (cancelled = false) => {
+      if (!drag) return;
+      const session = drag;
+      drag = null;
+      isDraggingDrawingRef.current = false;
+      unlockChartGestures(session.prevHandleScroll, session.prevHandleScale);
+      setCursorForHit(hoverDrawingTargetRef.current, false);
+
+      if (!cancelled && session.moved) {
+        saveDrawingsForSymbol(selectedSymbolRef.current, session.workingDrawings);
+        setDrawings(session.workingDrawings);
+        setSelectedDrawingId(session.drawingId);
+      } else if (!cancelled && !session.moved) {
+        setSelectedDrawingId(session.drawingId);
+      }
+      drawingsPrimitiveRef.current?.requestUpdate();
+    };
+
+    const startDragIfHit = (
+      clientX: number,
+      clientY: number,
+      isTouch: boolean,
+      pointerId: number | null,
+      event: Event
+    ): boolean => {
+      if (activeDrawingToolRef.current !== null || isLoadingRef.current) return false;
+      const chart = chartApiRef.current;
+      const primitive = drawingsPrimitiveRef.current;
+      if (!chart || !primitive) return false;
+
+      const pt = getLocalPoint(clientX, clientY);
+      const hit = primitive.hitTestDrawing(pt, isTouch);
+      if (!hit) {
+        if (selectedDrawingIdRef.current !== null) {
+          setSelectedDrawingId(null);
+        }
+        return false;
+      }
+
+      const drawing = drawingsRef.current.find((d) => d.id === hit.drawingId);
+      const projectedPts = primitive.getProjectedPoints(hit.drawingId);
+      if (!drawing || !projectedPts || projectedPts.length !== drawing.points.length) {
+        return false;
+      }
+
+      event.stopPropagation();
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+
+      const { prevHandleScroll, prevHandleScale } = lockChartGestures(chart);
+      drag = {
+        pointerId,
+        isTouch,
+        drawingId: hit.drawingId,
+        mode: hit.kind,
+        anchorIndex: hit.anchorIndex,
+        startScreen: pt,
+        startAnchors: drawing.points.map((a) => ({ ...a })),
+        startProjectedPts: projectedPts,
+        moved: false,
+        prevHandleScroll,
+        prevHandleScale,
+        workingDrawings: drawingsRef.current.slice(),
+      };
+      isDraggingDrawingRef.current = true;
+      hoverDrawingTargetRef.current = hit;
+      setSelectedDrawingId(hit.drawingId);
+      setCursorForHit(hit, true);
+
+      primitive.updateProps(
+        {
+          selectedDrawingId: hit.drawingId,
+          hoveredTarget: hit,
+        },
+        true
+      );
+      return true;
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      // Ignore clicks originating from UI buttons/overlays above chart canvas
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('button, input, select, a, [data-testid="chart-drawing-status-bar"]')) {
+        return;
+      }
+      startDragIfHit(
+        event.clientX,
+        event.clientY,
+        event.pointerType === 'touch',
+        event.pointerId,
+        event
+      );
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (drag) {
+        if (drag.pointerId !== null && event.pointerId !== drag.pointerId) return;
+        event.stopPropagation();
+        if (event.cancelable) event.preventDefault();
+        updateDragAt(getLocalPoint(event.clientX, event.clientY));
+        return;
+      }
+      if (event.pointerType === 'touch' || activeDrawingToolRef.current !== null) return;
+      const primitive = drawingsPrimitiveRef.current;
+      if (!primitive) return;
+      const pt = getLocalPoint(event.clientX, event.clientY);
+      const hit = primitive.hitTestDrawing(pt, false);
+      if (!sameHit(hit, hoverDrawingTargetRef.current)) {
+        hoverDrawingTargetRef.current = hit;
+        setCursorForHit(hit, false);
+        primitive.updateProps({ hoveredTarget: hit }, true);
+      }
+    };
+
+    const onPointerUp = (event: PointerEvent) => {
+      if (!drag) return;
+      if (drag.pointerId !== null && event.pointerId !== drag.pointerId) return;
+      finishDrag(false);
+    };
+
+    const onPointerCancel = (event: PointerEvent) => {
+      if (!drag) return;
+      if (drag.pointerId !== null && event.pointerId !== drag.pointerId) return;
+      finishDrag(true);
+    };
+
+    const onPointerLeave = () => {
+      if (drag || !hoverDrawingTargetRef.current) return;
+      hoverDrawingTargetRef.current = null;
+      setCursorForHit(null, false);
+      drawingsPrimitiveRef.current?.updateProps({ hoveredTarget: null }, true);
+    };
+
+    // Guard touchstart/touchmove specifically so Lightweight Charts & mobile browsers
+    // never scroll/pan the chart while the user grabs a drawing dot or line!
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1 || drag) return;
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('button, input, select, a, [data-testid="chart-drawing-status-bar"]')) {
+        return;
+      }
+      const touch = event.touches[0];
+      startDragIfHit(touch.clientX, touch.clientY, true, null, event);
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (!drag || !drag.isTouch || event.touches.length !== 1) return;
+      event.stopPropagation();
+      if (event.cancelable) event.preventDefault();
+      const touch = event.touches[0];
+      updateDragAt(getLocalPoint(touch.clientX, touch.clientY));
+    };
+
+    const onTouchEnd = () => {
+      if (!drag || !drag.isTouch) return;
+      finishDrag(false);
+    };
+
+    container.addEventListener('pointerdown', onPointerDown, { capture: true });
+    container.addEventListener('pointermove', onPointerMove, { capture: true });
+    container.addEventListener('pointerleave', onPointerLeave);
+    container.addEventListener('touchstart', onTouchStart, { capture: true, passive: false });
+    window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
+    window.addEventListener('pointerup', onPointerUp, { capture: true });
+    window.addEventListener('pointercancel', onPointerCancel, { capture: true });
+    window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
+    window.addEventListener('touchend', onTouchEnd, { capture: true });
+    window.addEventListener('touchcancel', onTouchEnd, { capture: true });
+
+    return () => {
+      if (drag) {
+        finishDrag(true);
+      }
+      container.style.cursor = '';
+      container.removeEventListener('pointerdown', onPointerDown, { capture: true });
+      container.removeEventListener('pointermove', onPointerMove, { capture: true });
+      container.removeEventListener('pointerleave', onPointerLeave);
+      container.removeEventListener('touchstart', onTouchStart, { capture: true });
+      window.removeEventListener('pointermove', onPointerMove, { capture: true });
+      window.removeEventListener('pointerup', onPointerUp, { capture: true });
+      window.removeEventListener('pointercancel', onPointerCancel, { capture: true });
+      window.removeEventListener('touchmove', onTouchMove, { capture: true });
+      window.removeEventListener('touchend', onTouchEnd, { capture: true });
+      window.removeEventListener('touchcancel', onTouchEnd, { capture: true });
+    };
+  }, [screenToAnchor, setDrawings]);
 
   const handleSelectDrawingTool = useCallback((tool: DrawingToolType) => {
     setActiveDrawingTool(tool);
     setDraftAnchors([]);
-    setHoverScreenPoint(null);
+    activePreviewPointRef.current = null;
+    hoverDrawingTargetRef.current = null;
+    drawingsPrimitiveRef.current?.updateProps(
+      { activePreview: null, hoveredTarget: null },
+      true
+    );
     setDrawingMenuOpen(false);
     setMobileToolsOpen(false);
     setSelectedDrawingId(null);
@@ -2143,16 +2582,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     setDrawings([]);
     saveDrawingsForSymbol(selectedSymbol, []);
     setDraftAnchors([]);
+    activePreviewPointRef.current = null;
+    drawingsPrimitiveRef.current?.updateProps({ activePreview: null, hoveredTarget: null }, true);
     setSelectedDrawingId(null);
   }, [selectedSymbol, setDrawings]);
 
-  const handleCapturePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    setHoverScreenPoint({
-      x: event.clientX - rect.left,
-      y: event.clientY - rect.top,
-    });
-  }, []);
+  const handleCapturePointerMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      pushActivePreview({
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      });
+    },
+    [pushActivePreview]
+  );
 
   const handleCaptureClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
@@ -2182,530 +2626,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           return next;
         });
         setDraftAnchors([]);
-        setHoverScreenPoint(null);
+        activePreviewPointRef.current = null;
+        drawingsPrimitiveRef.current?.updateProps({ activePreview: null }, true);
         setActiveDrawingTool(null);
         setSelectedDrawingId(newDrawing.id);
       } else {
         setDraftAnchors(nextAnchors);
+        draftAnchorsRef.current = nextAnchors;
+        pushActivePreview(pt);
       }
     },
-    [activeDrawingTool, draftAnchors, screenToAnchor, selectedSymbol, setDrawings]
+    [activeDrawingTool, draftAnchors, pushActivePreview, screenToAnchor, selectedSymbol, setDrawings]
   );
-
-  const renderDrawingShape = (
-    key: string,
-    type: DrawingToolType,
-    pts: ScreenPoint[],
-    anchors: DrawingAnchor[],
-    color: string,
-    options: { isPreview?: boolean; isSelected?: boolean; onSelect?: () => void }
-  ) => {
-    if (pts.length === 0) return null;
-    const p0 = pts[0];
-    const p1 = pts[1];
-    const p2 = pts[2];
-    const strokeWidth = options.isSelected ? 2.2 : 1.65;
-    const dashArray = options.isPreview ? '5 4' : undefined;
-    const pointerClass = options.isPreview
-      ? 'pointer-events-none'
-      : 'pointer-events-auto cursor-pointer';
-
-    const handleGroupClick = (e: React.MouseEvent) => {
-      if (options.isPreview || !options.onSelect) return;
-      e.stopPropagation();
-      options.onSelect();
-    };
-
-    const renderHandles = () =>
-      pts.map((pt, idx) => (
-        <circle
-          key={`${key}-h-${idx}`}
-          cx={pt.x}
-          cy={pt.y}
-          r={options.isSelected ? 4.5 : 3.5}
-          fill="#0f172a"
-          stroke={color}
-          strokeWidth={1.8}
-        />
-      ));
-
-    if (type === 'horizontal_line') {
-      const priceText = anchors[0]
-        ? formatAssetPrice(anchors[0].price, selectedSymbol)
-        : '';
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={0}
-            x2={plotRightLimit}
-            y1={p0.y}
-            y2={p0.y}
-            stroke="transparent"
-            strokeWidth={10}
-          />
-          <line
-            x1={0}
-            x2={plotRightLimit}
-            y1={p0.y}
-            y2={p0.y}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashArray}
-          />
-          {priceText && (
-            <g transform={`translate(${Math.max(48, plotRightLimit - 66)}, ${Math.max(12, p0.y - 10)})`}>
-              <rect
-                width={62}
-                height={18}
-                rx={4}
-                fill={color}
-                fillOpacity={0.92}
-              />
-              <text
-                x={31}
-                y={12.5}
-                textAnchor="middle"
-                fill="#090d12"
-                fontSize={10}
-                fontWeight={700}
-                fontFamily="JetBrains Mono, monospace"
-              >
-                {priceText}
-              </text>
-            </g>
-          )}
-          {options.isSelected && renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'vertical_line') {
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={p0.x}
-            x2={p0.x}
-            y1={0}
-            y2={plotBottomLimit}
-            stroke="transparent"
-            strokeWidth={10}
-          />
-          <line
-            x1={p0.x}
-            x2={p0.x}
-            y1={0}
-            y2={plotBottomLimit}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashArray}
-          />
-          {options.isSelected && renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'trend_line' && p1) {
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={p1.x}
-            y2={p1.y}
-            stroke="transparent"
-            strokeWidth={12}
-          />
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={p1.x}
-            y2={p1.y}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashArray}
-          />
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'ray' && p1) {
-      const end = extendRayToBounds(p0, p1, plotRightLimit, plotBottomLimit);
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={end.x}
-            y2={end.y}
-            stroke="transparent"
-            strokeWidth={12}
-          />
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={end.x}
-            y2={end.y}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashArray}
-          />
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'trend_angle' && p1) {
-      const deg = computeTrendAngleDeg(p0, p1);
-      const refEndX = Math.min(plotRightLimit, p0.x + Math.max(54, Math.abs(p1.x - p0.x) * 0.75));
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={refEndX}
-            y2={p0.y}
-            stroke={color}
-            strokeOpacity={0.45}
-            strokeWidth={1.1}
-            strokeDasharray="3 3"
-          />
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={p1.x}
-            y2={p1.y}
-            stroke="transparent"
-            strokeWidth={12}
-          />
-          <line
-            x1={p0.x}
-            y1={p0.y}
-            x2={p1.x}
-            y2={p1.y}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashArray}
-          />
-          <g transform={`translate(${p0.x + 14}, ${p0.y - 16})`}>
-            <rect width={46} height={17} rx={4} fill="#111827" stroke={color} strokeWidth={1} />
-            <text
-              x={23}
-              y={11.5}
-              textAnchor="middle"
-              fill="#e2e8f0"
-              fontSize={10}
-              fontWeight={700}
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {deg > 0 ? `+${deg}°` : `${deg}°`}
-            </text>
-          </g>
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'rectangle' && p1) {
-      const rx = Math.min(p0.x, p1.x);
-      const ry = Math.min(p0.y, p1.y);
-      const rw = Math.max(2, Math.abs(p1.x - p0.x));
-      const rh = Math.max(2, Math.abs(p1.y - p0.y));
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <rect
-            x={rx}
-            y={ry}
-            width={rw}
-            height={rh}
-            fill={color}
-            fillOpacity={0.14}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            strokeDasharray={dashArray}
-          />
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'price_range' && p1) {
-      const rx = Math.min(p0.x, p1.x);
-      const ry = Math.min(p0.y, p1.y);
-      const rw = Math.max(16, Math.abs(p1.x - p0.x));
-      const rh = Math.max(2, Math.abs(p1.y - p0.y));
-      const diff = anchors[1] && anchors[0] ? anchors[1].price - anchors[0].price : 0;
-      const pct =
-        anchors[0] && Math.abs(anchors[0].price) > 0
-          ? (diff / anchors[0].price) * 100
-          : 0;
-      const label = `${diff >= 0 ? '+' : ''}${formatAssetPrice(diff, selectedSymbol)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
-      const rangeColor = diff >= 0 ? '#10b981' : '#f43f5e';
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <rect
-            x={rx}
-            y={ry}
-            width={rw}
-            height={rh}
-            fill={rangeColor}
-            fillOpacity={0.14}
-            stroke={rangeColor}
-            strokeWidth={1.3}
-            strokeDasharray={dashArray}
-          />
-          <line
-            x1={rx + rw / 2}
-            y1={p0.y}
-            x2={rx + rw / 2}
-            y2={p1.y}
-            stroke={rangeColor}
-            strokeWidth={1.6}
-          />
-          <g transform={`translate(${rx + rw / 2 - 58}, ${ry + rh / 2 - 10})`}>
-            <rect width={116} height={20} rx={4} fill="#0f172a" stroke={rangeColor} strokeWidth={1} />
-            <text
-              x={58}
-              y={13.5}
-              textAnchor="middle"
-              fill="#f8fafc"
-              fontSize={9.5}
-              fontWeight={700}
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {label}
-            </text>
-          </g>
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'parallel_channel' && p1) {
-      if (!p2) {
-        return (
-          <g key={key} className={pointerClass} onClick={handleGroupClick}>
-            <line
-              x1={p0.x}
-              y1={p0.y}
-              x2={p1.x}
-              y2={p1.y}
-              stroke={color}
-              strokeWidth={strokeWidth}
-              strokeDasharray="4 3"
-            />
-            {renderHandles()}
-          </g>
-        );
-      }
-      const ch = computeParallelChannelLines(p0, p1, p2);
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <polygon
-            points={ch.polygonPoints.map((pt) => `${pt.x},${pt.y}`).join(' ')}
-            fill={color}
-            fillOpacity={0.12}
-          />
-          <line
-            x1={ch.baseLine.x1}
-            y1={ch.baseLine.y1}
-            x2={ch.baseLine.x2}
-            y2={ch.baseLine.y2}
-            stroke={color}
-            strokeWidth={strokeWidth}
-          />
-          <line
-            x1={ch.parallelLine.x1}
-            y1={ch.parallelLine.y1}
-            x2={ch.parallelLine.x2}
-            y2={ch.parallelLine.y2}
-            stroke={color}
-            strokeWidth={strokeWidth}
-          />
-          <line
-            x1={ch.midLine.x1}
-            y1={ch.midLine.y1}
-            x2={ch.midLine.x2}
-            y2={ch.midLine.y2}
-            stroke={color}
-            strokeOpacity={0.65}
-            strokeWidth={1.1}
-            strokeDasharray="4 4"
-          />
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'pitchfork' && p1) {
-      if (!p2) {
-        return (
-          <g key={key} className={pointerClass} onClick={handleGroupClick}>
-            <line
-              x1={p0.x}
-              y1={p0.y}
-              x2={p1.x}
-              y2={p1.y}
-              stroke={color}
-              strokeWidth={strokeWidth}
-              strokeDasharray="4 3"
-            />
-            {renderHandles()}
-          </g>
-        );
-      }
-      const pf = computePitchforkGeometry(p0, p1, p2, plotRightLimit, plotBottomLimit);
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={pf.handleBar.x1}
-            y1={pf.handleBar.y1}
-            x2={pf.handleBar.x2}
-            y2={pf.handleBar.y2}
-            stroke={color}
-            strokeOpacity={0.7}
-            strokeWidth={1.2}
-          />
-          <line
-            x1={pf.median.x1}
-            y1={pf.median.y1}
-            x2={pf.median.x2}
-            y2={pf.median.y2}
-            stroke={color}
-            strokeWidth={strokeWidth}
-          />
-          <line
-            x1={pf.upperProng.x1}
-            y1={pf.upperProng.y1}
-            x2={pf.upperProng.x2}
-            y2={pf.upperProng.y2}
-            stroke={color}
-            strokeWidth={1.35}
-          />
-          <line
-            x1={pf.lowerProng.x1}
-            y1={pf.lowerProng.y1}
-            x2={pf.lowerProng.x2}
-            y2={pf.lowerProng.y2}
-            stroke={color}
-            strokeWidth={1.35}
-          />
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'pitchfan' && p1) {
-      if (!p2) {
-        return (
-          <g key={key} className={pointerClass} onClick={handleGroupClick}>
-            <line
-              x1={p0.x}
-              y1={p0.y}
-              x2={p1.x}
-              y2={p1.y}
-              stroke={color}
-              strokeWidth={strokeWidth}
-              strokeDasharray="4 3"
-            />
-            {renderHandles()}
-          </g>
-        );
-      }
-      const fan = computePitchfanGeometry(p0, p1, p2, plotRightLimit, plotBottomLimit);
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <line
-            x1={fan.handleBar.x1}
-            y1={fan.handleBar.y1}
-            x2={fan.handleBar.x2}
-            y2={fan.handleBar.y2}
-            stroke={color}
-            strokeOpacity={0.65}
-            strokeWidth={1.2}
-            strokeDasharray="3 3"
-          />
-          {fan.rays.map((ray, rIdx) => (
-            <line
-              key={`${key}-ray-${rIdx}`}
-              x1={ray.x1}
-              y1={ray.y1}
-              x2={ray.x2}
-              y2={ray.y2}
-              stroke={color}
-              strokeWidth={rIdx === 2 ? strokeWidth : 1.2}
-              strokeOpacity={rIdx === 2 ? 0.95 : 0.72}
-            />
-          ))}
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    if (type === 'triangle' && p1) {
-      if (!p2) {
-        return (
-          <g key={key} className={pointerClass} onClick={handleGroupClick}>
-            <line
-              x1={p0.x}
-              y1={p0.y}
-              x2={p1.x}
-              y2={p1.y}
-              stroke={color}
-              strokeWidth={strokeWidth}
-              strokeDasharray="4 3"
-            />
-            {renderHandles()}
-          </g>
-        );
-      }
-      return (
-        <g key={key} className={pointerClass} onClick={handleGroupClick}>
-          <polygon
-            points={`${p0.x},${p0.y} ${p1.x},${p1.y} ${p2.x},${p2.y}`}
-            fill={color}
-            fillOpacity={0.16}
-            stroke={color}
-            strokeWidth={strokeWidth}
-          />
-          {renderHandles()}
-        </g>
-      );
-    }
-
-    return <g key={key}>{renderHandles()}</g>;
-  };
-
-  const previewDrawingSpec = useMemo(() => {
-    if (!activeDrawingTool || !hoverScreenPoint) return null;
-    const toolDef = DRAWING_TOOL_MAP[activeDrawingTool];
-    if (draftAnchors.length === 0) {
-      // Single-point live crosshair preview for 1-point tools (horizontal/vertical line)
-      if (toolDef.requiredPoints === 1) {
-        const hoverAnchor = screenToAnchor(hoverScreenPoint);
-        return {
-          type: activeDrawingTool,
-          pts: [hoverScreenPoint],
-          anchors: hoverAnchor ? [hoverAnchor] : [],
-          color: toolDef.defaultColor,
-        };
-      }
-      return null;
-    }
-
-    const projectedPts = draftAnchors
-      .map((anchor) => anchorToScreen(anchor))
-      .filter((pt): pt is ScreenPoint => pt !== null);
-    if (projectedPts.length !== draftAnchors.length) return null;
-
-    const hoverAnchor = screenToAnchor(hoverScreenPoint);
-    return {
-      type: activeDrawingTool,
-      pts: [...projectedPts, hoverScreenPoint],
-      anchors: hoverAnchor ? [...draftAnchors, hoverAnchor] : draftAnchors,
-      color: toolDef.defaultColor,
-    };
-  }, [activeDrawingTool, anchorToScreen, draftAnchors, hoverScreenPoint, screenToAnchor]);
 
   const renderChartStyleIcon = (style: ChartStyle, className = 'w-4 h-4') => {
     if (style === 'area') {
@@ -3661,7 +3593,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                   onClick={() => {
                     setActiveDrawingTool(null);
                     setDraftAnchors([]);
-                    setHoverScreenPoint(null);
+                    activePreviewPointRef.current = null;
+                    drawingsPrimitiveRef.current?.updateProps({ activePreview: null }, true);
                   }}
                   aria-label="Cancel drawing tool"
                   className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[11px] font-semibold cursor-pointer"
@@ -3672,7 +3605,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               </>
             ) : selectedDrawingId ? (
               <>
-                <span className="font-semibold text-slate-200">Drawing selected</span>
+                <span className="font-semibold text-slate-200">Drag dot to move</span>
                 <button
                   type="button"
                   data-testid="delete-selected-drawing-btn"
@@ -3695,61 +3628,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           </div>
         )}
 
-        {/* Drawing Capture Overlay (active only when placing a drawing tool) */}
+        {/* Drawing Capture Overlay (active only when placing a new drawing tool) */}
         {!showOfficialTvWidget && activeDrawingTool && (
           <div
             data-testid="chart-drawing-capture"
             onPointerMove={handleCapturePointerMove}
-            onPointerLeave={() => setHoverScreenPoint(null)}
+            onPointerLeave={() => pushActivePreview(null)}
             onClick={handleCaptureClick}
             className="absolute inset-0 z-[12] cursor-crosshair"
           />
         )}
 
-        {/* On-Chart Visual Overlay: Swing Extremes + Candle Countdown + Drawings (Active Entries drawn directly on Canvas Primitive) */}
+        {/* On-Chart Visual Overlay: Swing Extremes + Candle Countdown (Drawings & Active Entries drawn natively on Canvas Primitives) */}
         <div
           aria-hidden="true"
           data-active-entry-count={activeTradesForSymbol.length}
+          data-drawing-count={drawings.length}
           className="pointer-events-none absolute inset-0 z-[3] overflow-hidden"
         >
-          {/* SVG Layer for chart drawings */}
-          <svg
-            ref={overlaySvgRef}
-            data-testid="chart-overlay-svg"
-            className="absolute inset-0 w-full h-full"
-          >
-            {/* Committed user drawings */}
-            {!effectiveLoading && drawings.map((drawing) => {
-              const rawPts = drawing.points.map((anchor) => anchorToScreen(anchor));
-              if (rawPts.some((pt) => pt === null) || rawPts.length === 0) return null;
-              const pts = rawPts as ScreenPoint[];
-              return renderDrawingShape(
-                drawing.id,
-                drawing.type,
-                pts,
-                drawing.points,
-                drawing.color,
-                {
-                  isSelected: selectedDrawingId === drawing.id,
-                  onSelect: () =>
-                    setSelectedDrawingId((prev) =>
-                      prev === drawing.id ? null : drawing.id
-                    ),
-                }
-              );
-            })}
-
-            {/* Live preview of active drawing placement */}
-            {previewDrawingSpec &&
-              renderDrawingShape(
-                'drawing-preview',
-                previewDrawingSpec.type,
-                previewDrawingSpec.pts,
-                previewDrawingSpec.anchors,
-                previewDrawingSpec.color,
-                { isPreview: true }
-              )}
-          </svg>
 
           {/* Subtle Visible Swing Peak High & Trough Low Price Pills */}
           <div

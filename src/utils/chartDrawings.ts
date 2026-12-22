@@ -222,3 +222,379 @@ export function saveDrawingsForSymbol(symbol: string, drawings: readonly ChartDr
     // Ignore storage quota errors
   }
 }
+
+export type DrawingHandleKind = 'move' | 'anchor';
+
+export interface DrawingHandle {
+  kind: DrawingHandleKind;
+  index: number;
+  point: ScreenPoint;
+}
+
+export interface DrawingHitResult {
+  drawingId: string;
+  kind: 'move' | 'anchor' | 'body';
+  anchorIndex?: number;
+}
+
+export interface ProjectedDrawingItem {
+  id: string;
+  type: DrawingToolType;
+  points: ScreenPoint[];
+}
+
+function clampCoord(val: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.max(min, Math.min(max, val));
+}
+
+export function getDrawingMiddleHandle(
+  type: DrawingToolType,
+  pts: readonly ScreenPoint[],
+  paneWidth: number,
+  paneHeight: number
+): ScreenPoint | null {
+  if (pts.length === 0) return null;
+  const p0 = pts[0];
+  const p1 = pts[1];
+  const p2 = pts[2];
+
+  if (type === 'horizontal_line') {
+    const safeMinX = Math.min(44, paneWidth * 0.15);
+    const safeMaxX = Math.max(safeMinX, paneWidth - 88);
+    const x =
+      paneWidth > 0
+        ? p0.x >= safeMinX && p0.x <= safeMaxX
+          ? p0.x
+          : clampCoord(p0.x, safeMinX, safeMaxX)
+        : p0.x;
+    return { x, y: p0.y };
+  }
+
+  if (type === 'vertical_line') {
+    const safeMinY = Math.min(44, paneHeight * 0.15);
+    const safeMaxY = Math.max(safeMinY, paneHeight - 44);
+    const y =
+      paneHeight > 0
+        ? p0.y >= safeMinY && p0.y <= safeMaxY
+          ? p0.y
+          : clampCoord(p0.y, safeMinY, safeMaxY)
+        : p0.y;
+    return { x: p0.x, y };
+  }
+
+  if (
+    (type === 'trend_line' ||
+      type === 'ray' ||
+      type === 'trend_angle' ||
+      type === 'rectangle' ||
+      type === 'price_range') &&
+    p1
+  ) {
+    return {
+      x: (p0.x + p1.x) / 2,
+      y: (p0.y + p1.y) / 2,
+    };
+  }
+
+  if (type === 'parallel_channel' && p1 && p2) {
+    const ch = computeParallelChannelLines(p0, p1, p2);
+    const poly = ch.polygonPoints;
+    const sumX = poly.reduce((acc, pt) => acc + pt.x, 0);
+    const sumY = poly.reduce((acc, pt) => acc + pt.y, 0);
+    return { x: sumX / poly.length, y: sumY / poly.length };
+  }
+
+  if ((type === 'pitchfork' || type === 'pitchfan') && p1 && p2) {
+    const barMidX = (p1.x + p2.x) / 2;
+    const barMidY = (p1.y + p2.y) / 2;
+    return {
+      x: (p0.x + barMidX) / 2,
+      y: (p0.y + barMidY) / 2,
+    };
+  }
+
+  if (type === 'triangle' && p1 && p2) {
+    return {
+      x: (p0.x + p1.x + p2.x) / 3,
+      y: (p0.y + p1.y + p2.y) / 3,
+    };
+  }
+
+  if (p1) {
+    return { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 };
+  }
+  return { x: p0.x, y: p0.y };
+}
+
+export function getDrawingHandles(
+  type: DrawingToolType,
+  pts: readonly ScreenPoint[],
+  paneWidth: number,
+  paneHeight: number
+): DrawingHandle[] {
+  const handles: DrawingHandle[] = [];
+  const middle = getDrawingMiddleHandle(type, pts, paneWidth, paneHeight);
+
+  if (type === 'horizontal_line' || type === 'vertical_line') {
+    if (middle) {
+      handles.push({ kind: 'move', index: 0, point: middle });
+    }
+    return handles;
+  }
+
+  for (let i = 0; i < pts.length; i += 1) {
+    handles.push({ kind: 'anchor', index: i, point: pts[i] });
+  }
+  if (middle && pts.length >= 2) {
+    handles.push({ kind: 'move', index: -1, point: middle });
+  }
+  return handles;
+}
+
+export function distanceToSegment(p: ScreenPoint, a: ScreenPoint, b: ScreenPoint): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-6) {
+    return Math.hypot(p.x - a.x, p.y - a.y);
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  return Math.hypot(p.x - projX, p.y - projY);
+}
+
+export function isPointInPolygon(p: ScreenPoint, polygon: readonly ScreenPoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    const intersect =
+      yi > p.y !== yj > p.y &&
+      p.x < ((xj - xi) * (p.y - yi)) / (yj - yi || 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function isPointOnDrawingBody(
+  point: ScreenPoint,
+  type: DrawingToolType,
+  pts: readonly ScreenPoint[],
+  paneWidth: number,
+  paneHeight: number,
+  lineTolerance: number
+): boolean {
+  if (pts.length === 0) return false;
+  const p0 = pts[0];
+  const p1 = pts[1];
+  const p2 = pts[2];
+
+  if (type === 'horizontal_line') {
+    return Math.abs(point.y - p0.y) <= lineTolerance && point.x >= 0 && point.x <= paneWidth;
+  }
+
+  if (type === 'vertical_line') {
+    return Math.abs(point.x - p0.x) <= lineTolerance && point.y >= 0 && point.y <= paneHeight;
+  }
+
+  if ((type === 'trend_line' || type === 'trend_angle') && p1) {
+    return distanceToSegment(point, p0, p1) <= lineTolerance;
+  }
+
+  if (type === 'ray' && p1) {
+    const end = extendRayToBounds(p0, p1, paneWidth, paneHeight);
+    return distanceToSegment(point, p0, end) <= lineTolerance;
+  }
+
+  if ((type === 'rectangle' || type === 'price_range') && p1) {
+    const left = Math.min(p0.x, p1.x);
+    const right = Math.max(p0.x, p1.x);
+    const top = Math.min(p0.y, p1.y);
+    const bottom = Math.max(p0.y, p1.y);
+    const expandedRight = type === 'price_range' ? Math.max(right, left + 16) : right;
+    return (
+      point.x >= left - lineTolerance &&
+      point.x <= expandedRight + lineTolerance &&
+      point.y >= top - lineTolerance &&
+      point.y <= bottom + lineTolerance
+    );
+  }
+
+  if (type === 'parallel_channel' && p1 && p2) {
+    const ch = computeParallelChannelLines(p0, p1, p2);
+    if (isPointInPolygon(point, ch.polygonPoints)) return true;
+    return (
+      distanceToSegment(
+        point,
+        { x: ch.baseLine.x1, y: ch.baseLine.y1 },
+        { x: ch.baseLine.x2, y: ch.baseLine.y2 }
+      ) <= lineTolerance ||
+      distanceToSegment(
+        point,
+        { x: ch.parallelLine.x1, y: ch.parallelLine.y1 },
+        { x: ch.parallelLine.x2, y: ch.parallelLine.y2 }
+      ) <= lineTolerance ||
+      distanceToSegment(
+        point,
+        { x: ch.midLine.x1, y: ch.midLine.y1 },
+        { x: ch.midLine.x2, y: ch.midLine.y2 }
+      ) <= lineTolerance
+    );
+  }
+
+  if (type === 'pitchfork' && p1 && p2) {
+    const pf = computePitchforkGeometry(p0, p1, p2, paneWidth, paneHeight);
+    return (
+      distanceToSegment(point, { x: pf.handleBar.x1, y: pf.handleBar.y1 }, { x: pf.handleBar.x2, y: pf.handleBar.y2 }) <= lineTolerance ||
+      distanceToSegment(point, { x: pf.median.x1, y: pf.median.y1 }, { x: pf.median.x2, y: pf.median.y2 }) <= lineTolerance ||
+      distanceToSegment(point, { x: pf.upperProng.x1, y: pf.upperProng.y1 }, { x: pf.upperProng.x2, y: pf.upperProng.y2 }) <= lineTolerance ||
+      distanceToSegment(point, { x: pf.lowerProng.x1, y: pf.lowerProng.y1 }, { x: pf.lowerProng.x2, y: pf.lowerProng.y2 }) <= lineTolerance
+    );
+  }
+
+  if (type === 'pitchfan' && p1 && p2) {
+    const fan = computePitchfanGeometry(p0, p1, p2, paneWidth, paneHeight);
+    if (
+      distanceToSegment(point, { x: fan.handleBar.x1, y: fan.handleBar.y1 }, { x: fan.handleBar.x2, y: fan.handleBar.y2 }) <= lineTolerance
+    ) {
+      return true;
+    }
+    return fan.rays.some(
+      (ray) =>
+        distanceToSegment(point, { x: ray.x1, y: ray.y1 }, { x: ray.x2, y: ray.y2 }) <= lineTolerance
+    );
+  }
+
+  if (type === 'triangle' && p1 && p2) {
+    if (isPointInPolygon(point, [p0, p1, p2])) return true;
+    return (
+      distanceToSegment(point, p0, p1) <= lineTolerance ||
+      distanceToSegment(point, p1, p2) <= lineTolerance ||
+      distanceToSegment(point, p2, p0) <= lineTolerance
+    );
+  }
+
+  return false;
+}
+
+export function hitTestDrawings(
+  point: ScreenPoint,
+  projected: readonly ProjectedDrawingItem[],
+  paneWidth: number,
+  paneHeight: number,
+  options?: { selectedDrawingId?: string | null; isTouch?: boolean }
+): DrawingHitResult | null {
+  if (projected.length === 0) return null;
+  const handleRadius = options?.isTouch ? 22 : 14;
+  const bodyTolerance = options?.isTouch ? 16 : 9;
+  const selectedId = options?.selectedDrawingId ?? null;
+
+  // Test selected drawing first, then topmost (last drawn) downward
+  const ordered = [...projected].reverse();
+  if (selectedId) {
+    const selectedIdx = ordered.findIndex((d) => d.id === selectedId);
+    if (selectedIdx > 0) {
+      const [sel] = ordered.splice(selectedIdx, 1);
+      ordered.unshift(sel);
+    }
+  }
+
+  // Pass 1: Middle move dot (highest priority so grabbing center dot always moves the drawing)
+  for (const item of ordered) {
+    const middle = getDrawingMiddleHandle(item.type, item.points, paneWidth, paneHeight);
+    if (middle && Math.hypot(point.x - middle.x, point.y - middle.y) <= handleRadius) {
+      return { drawingId: item.id, kind: 'move' };
+    }
+  }
+
+  // Pass 2: Endpoint / vertex anchor dots (resize / rotate)
+  for (const item of ordered) {
+    if (item.type === 'horizontal_line' || item.type === 'vertical_line') continue;
+    let bestIdx = -1;
+    let bestDist = handleRadius;
+    for (let i = 0; i < item.points.length; i += 1) {
+      const d = Math.hypot(point.x - item.points[i].x, point.y - item.points[i].y);
+      if (d <= bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      return { drawingId: item.id, kind: 'anchor', anchorIndex: bestIdx };
+    }
+  }
+
+  // Pass 3: Line / shape body (moves whole drawing smoothly)
+  for (const item of ordered) {
+    if (
+      isPointOnDrawingBody(point, item.type, item.points, paneWidth, paneHeight, bodyTolerance)
+    ) {
+      return { drawingId: item.id, kind: 'body' };
+    }
+  }
+
+  return null;
+}
+
+export function timeSecToLogical(
+  timeSec: number,
+  candles: readonly { time: number }[],
+  intervalSeconds: number
+): number | null {
+  if (!Number.isFinite(timeSec) || candles.length === 0) return null;
+  const safeInterval = Math.max(1, intervalSeconds);
+  const lastIdx = candles.length - 1;
+  const firstTime = candles[0].time;
+  const lastTime = candles[lastIdx].time;
+
+  if (timeSec <= firstTime) {
+    return (timeSec - firstTime) / safeInterval;
+  }
+  if (timeSec >= lastTime) {
+    return lastIdx + (timeSec - lastTime) / safeInterval;
+  }
+
+  // Binary search for bracketing candle indices
+  let lo = 0;
+  let hi = lastIdx;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].time <= timeSec) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const t0 = candles[lo].time;
+  const t1 = candles[hi].time;
+  const span = t1 - t0;
+  if (span <= 0) return lo;
+  return lo + (timeSec - t0) / span;
+}
+
+export function logicalToTimeSec(
+  logical: number,
+  candles: readonly { time: number }[],
+  intervalSeconds: number
+): number | null {
+  if (!Number.isFinite(logical) || candles.length === 0) return null;
+  const safeInterval = Math.max(1, intervalSeconds);
+  const lastIdx = candles.length - 1;
+
+  if (logical <= 0) {
+    return candles[0].time + logical * safeInterval;
+  }
+  if (logical >= lastIdx) {
+    return candles[lastIdx].time + (logical - lastIdx) * safeInterval;
+  }
+
+  const lo = Math.floor(logical);
+  const hi = Math.min(lastIdx, lo + 1);
+  const frac = logical - lo;
+  return candles[lo].time + (candles[hi].time - candles[lo].time) * frac;
+}
+
