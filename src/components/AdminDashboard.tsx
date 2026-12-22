@@ -141,6 +141,7 @@ import {
   loadAffiliateProgramConfigFromSupabase,
   loadAffiliatesFromSupabase,
   loadBonusCodesFromSupabase,
+  loadKycPhotosFromSupabase,
   loadNotificationsFromSupabase,
   loadPaymentMethodsFromSupabase,
   loadPlatformSettingsFromSupabase,
@@ -598,7 +599,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   } | null>(null);
   const [copiedDomainHost, setCopiedDomainHost] = useState(false);
   const [failedScannerIds, setFailedScannerIds] = useState<Record<string, boolean>>({});
+  const scannerSigRef = useRef<string>('');
   const autoSyncedCloudSessionRef = useRef(false);
+  const loadedOverviewOnceRef = useRef(false);
+  const kycInspectSeqRef = useRef(0);
   const cloudSyncBusyRef = useRef(false);
   const hasCheckedStatusRef = useRef(false);
   const statusLoadingRef = useRef(true);
@@ -695,6 +699,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAdminToken(null);
     adminTokenRef.current = null;
     autoSyncedCloudSessionRef.current = false;
+    loadedOverviewOnceRef.current = false;
     setPasscode('');
     setConfirmPasscode('');
     setInspectingPartnerId(null);
@@ -757,7 +762,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     syncMethodDraftsOnly(paymentMethods);
-    setFailedScannerIds({});
+    const nextSig = paymentMethods
+      .map((m) => `${m.id}:${m.scannerUpdatedAt ?? 0}:${m.hasCustomScanner ? 1 : 0}`)
+      .join('|');
+    if (scannerSigRef.current !== nextSig) {
+      scannerSigRef.current = nextSig;
+      setFailedScannerIds({});
+    }
   }, [paymentMethods, syncMethodDraftsOnly]);
 
   useEffect(() => {
@@ -773,8 +784,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     if (isCloudAdmin) {
       setUnauthorizedDomainInfo(null);
-    } else {
-      autoSyncedCloudSessionRef.current = false;
     }
   }, [isCloudAdmin]);
 
@@ -1469,8 +1478,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         } catch {
           // Ignore storage access errors
         }
-        void onWalletUpdatedRef.current();
         if (!silent) {
+          void onWalletUpdatedRef.current();
           setActionMsg(
             'Supabase sync completed — balances, deposits, withdrawals, affiliates, payment channels, and verified accounts are safely backed up.'
           );
@@ -2243,10 +2252,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const closeKycInspector = useCallback(() => {
+    kycInspectSeqRef.current += 1;
     setZoomedKycImage(null);
     setKycPreviewUrls((prev) => {
-      if (prev.front) URL.revokeObjectURL(prev.front);
-      if (prev.back) URL.revokeObjectURL(prev.back);
+      if (prev.front && prev.front.startsWith('blob:')) URL.revokeObjectURL(prev.front);
+      if (prev.back && prev.back.startsWith('blob:')) URL.revokeObjectURL(prev.back);
       return {};
     });
     setKycPreviewError({});
@@ -2274,12 +2284,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleInspectTrader = async (trader: AdminTraderSummary) => {
     closeKycInspector();
+    const mySeq = kycInspectSeqRef.current;
     setInspectingTrader(trader);
     if (!adminToken || !trader.kycSubmission) return;
     setKycPreviewLoading(true);
     try {
       const emailParam = trader.email ? `?email=${encodeURIComponent(trader.email)}` : '';
-      const loadSlot = async (slot: 'front' | 'back'): Promise<{ url?: string; err?: string }> => {
+      const loadSlot = async (slot: 'front' | 'back'): Promise<{ url?: string; err?: string; reason?: string }> => {
         const res = await adminFetch(
           `/api/admin/traders/${encodeURIComponent(trader.id)}/kyc-file/${slot}${emailParam}`,
           {
@@ -2291,10 +2302,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         );
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {
-            return { err: 'Admin session expired. Please unlock Admin Panel again.' };
+            return { err: 'Admin session expired. Please unlock Admin Panel again.', reason: 'AUTH' };
           }
           if (res.status >= 500) {
-            return { err: `Server error (${res.status}) while loading photo. Please retry.` };
+            return { err: `Server error (${res.status}) while loading photo. Please retry.`, reason: 'SERVER' };
           }
           const payload = (await res.json().catch(() => null)) as {
             reason?: string;
@@ -2306,50 +2317,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           if (payload?.reason === 'NOT_CONFIGURED') {
             return {
               err: 'Cloud photo storage is not connected on this server (NOT_CONFIGURED).',
+              reason: 'NOT_CONFIGURED',
             };
           }
           if (payload?.reason === 'NO_PROFILE_ROW') {
             return {
               err: 'User profile row not found in cloud database (NO_PROFILE_ROW).',
+              reason: 'NO_PROFILE_ROW',
             };
           }
           if (payload?.reason === 'PHOTO_INVALID_FORMAT') {
             return {
               err: 'Saved photo format is invalid (PHOTO_INVALID_FORMAT). Click "Set Unverified" and re-upload.',
+              reason: 'PHOTO_INVALID_FORMAT',
             };
           }
           if (payload?.reason === 'CLOUD_HTTP_ERROR' || payload?.reason === 'CLOUD_FETCH_ERROR') {
             return {
               err: `Cloud read failed (${reasonTag}). Please retry.`,
+              reason: payload.reason,
             };
           }
           return {
             err: reasonTag
               ? `Photo not found in cloud backup (${reasonTag}). Click "Set Unverified" so this user can re-upload.`
               : 'Submitted before cloud photo backup (or image missing). Click "Set Unverified" so this user can re-upload.',
+            reason: payload?.reason || 'MISSING',
           };
         }
         const blob = await res.blob();
         if (!blob || blob.size === 0) {
-          return { err: 'Empty image response. Please ask the user to re-upload.' };
+          return { err: 'Empty image response. Please ask the user to re-upload.', reason: 'EMPTY' };
         }
         return { url: URL.createObjectURL(blob) };
       };
-      const [front, back] = await Promise.all([loadSlot('front'), loadSlot('back')]);
+      let [front, back] = await Promise.all([loadSlot('front'), loadSlot('back')]);
+      // Direct browser Supabase fallback if server proxy missed/timed out on either slot
+      if ((!front.url || !back.url) && front.reason !== 'AUTH' && back.reason !== 'AUTH' && getSupabaseConfig().configured) {
+        const directPhotos = await loadKycPhotosFromSupabase({
+          userId: trader.id,
+          email: trader.email,
+        }).catch(() => null);
+        if (directPhotos) {
+          if (!front.url && directPhotos.frontDataUrl) {
+            front = { url: directPhotos.frontDataUrl };
+          }
+          if (!back.url && directPhotos.backDataUrl) {
+            back = { url: directPhotos.backDataUrl };
+          }
+        }
+      }
+      if (kycInspectSeqRef.current !== mySeq) {
+        if (front.url && front.url.startsWith('blob:')) URL.revokeObjectURL(front.url);
+        if (back.url && back.url.startsWith('blob:')) URL.revokeObjectURL(back.url);
+        return;
+      }
       setKycPreviewUrls({ front: front.url, back: back.url });
       setKycPreviewError({ front: front.err, back: back.err });
     } catch {
+      if (kycInspectSeqRef.current !== mySeq) return;
       setKycPreviewError({
         front: 'Network error while loading photo. Please retry.',
         back: 'Network error while loading photo. Please retry.',
       });
     } finally {
-      setKycPreviewLoading(false);
+      if (kycInspectSeqRef.current === mySeq) {
+        setKycPreviewLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (adminToken) {
+    if (adminToken && !loadedOverviewOnceRef.current) {
+      loadedOverviewOnceRef.current = true;
       void loadOverview(adminToken, { fresh: true });
     }
   }, [adminToken, loadOverview]);
@@ -2396,9 +2436,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ) {
           if (incomingTs > latestSettingsUpdatedAtRef.current) {
             latestSettingsUpdatedAtRef.current = incomingTs;
+            setOtcControls(data.otcControls);
+            onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
           }
-          setOtcControls(data.otcControls);
-          onOtcControlsUpdatedRef.current?.(data.otcControls, data.settingsUpdatedAt);
         }
       } catch {
         // Ignore transient poll errors
@@ -8447,11 +8487,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         />
                       </button>
                     ) : (
-                      <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-400 text-center px-4">
-                        {kycPreviewLoading
-                          ? 'Loading front ID photo...'
-                          : kycPreviewError.front ||
-                            'Submitted before cloud photo backup. Click "Set Unverified" so this user can re-upload their ID card.'}
+                      <div className="w-full h-44 rounded-lg bg-black/40 flex flex-col items-center justify-center gap-2 text-xs text-slate-400 text-center px-4">
+                        <span>
+                          {kycPreviewLoading
+                            ? 'Loading front ID photo...'
+                            : kycPreviewError.front ||
+                              'Submitted before cloud photo backup. Click "Set Unverified" so this user can re-upload their ID card.'}
+                        </span>
+                        {!kycPreviewLoading && inspectingTrader && (
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectTrader(inspectingTrader)}
+                            className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                          >
+                            Retry Load
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -8491,11 +8542,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         />
                       </button>
                     ) : (
-                      <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-400 text-center px-4">
-                        {kycPreviewLoading
-                          ? 'Loading back ID photo...'
-                          : kycPreviewError.back ||
-                            'Submitted before cloud photo backup. Click "Set Unverified" so this user can re-upload their ID card.'}
+                      <div className="w-full h-44 rounded-lg bg-black/40 flex flex-col items-center justify-center gap-2 text-xs text-slate-400 text-center px-4">
+                        <span>
+                          {kycPreviewLoading
+                            ? 'Loading back ID photo...'
+                            : kycPreviewError.back ||
+                              'Submitted before cloud photo backup. Click "Set Unverified" so this user can re-upload their ID card.'}
+                        </span>
+                        {!kycPreviewLoading && inspectingTrader && (
+                          <button
+                            type="button"
+                            onClick={() => void handleInspectTrader(inspectingTrader)}
+                            className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
+                          >
+                            Retry Load
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

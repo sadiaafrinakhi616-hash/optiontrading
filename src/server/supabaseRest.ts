@@ -262,9 +262,35 @@ export function extractPasswordHashFromProfileRow(
   return '';
 }
 
-const MAX_CLOUD_KYC_DATA_URL_LENGTH = 1_150_000;
+const MAX_CLOUD_KYC_DATA_URL_LENGTH = 2_400_000;
 const ALLOWED_KYC_IMAGE_DATA_URL_RE =
-  /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/i;
+  /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+function normalizeKycImageDataUrl(raw: unknown): {
+  dataUrl: string;
+  mime: string;
+  base64: string;
+  reason?: 'EMPTY' | 'TOO_LARGE' | 'INVALID_FORMAT';
+} {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { dataUrl: '', mime: '', base64: '', reason: 'EMPTY' };
+  }
+  const trimmed = raw.trim();
+  const match = trimmed.match(ALLOWED_KYC_IMAGE_DATA_URL_RE);
+  if (!match) {
+    return { dataUrl: '', mime: '', base64: '', reason: 'INVALID_FORMAT' };
+  }
+  const normalizedMime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const compactBase64 = match[2].replace(/\s+/g, '');
+  const normalizedUrl = `data:${normalizedMime};base64,${compactBase64}`;
+  if (!compactBase64) {
+    return { dataUrl: '', mime: '', base64: '', reason: 'INVALID_FORMAT' };
+  }
+  if (normalizedUrl.length > MAX_CLOUD_KYC_DATA_URL_LENGTH) {
+    return { dataUrl: '', mime: '', base64: '', reason: 'TOO_LARGE' };
+  }
+  return { dataUrl: normalizedUrl, mime: normalizedMime, base64: compactBase64 };
+}
 
 export function extractDeviceNameFromProfileRow(
   raw: Record<string, unknown> | null | undefined
@@ -322,17 +348,14 @@ export function extractKycImageFromProfileRow(
   const sub = raw.kyc_submission;
   if (!sub || typeof sub !== 'object') return null;
   const key = slot === 'front' ? '_frontDataUrl' : '_backDataUrl';
-  const dataUrl = (sub as Record<string, unknown>)[key];
-  if (typeof dataUrl !== 'string' || dataUrl.length > MAX_CLOUD_KYC_DATA_URL_LENGTH) {
+  const normalized = normalizeKycImageDataUrl((sub as Record<string, unknown>)[key]);
+  if (!normalized.dataUrl) {
     return null;
   }
-  const match = dataUrl.trim().match(ALLOWED_KYC_IMAGE_DATA_URL_RE);
-  if (!match) return null;
-  const mime = match[1].toLowerCase();
   try {
-    const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length === 0 || buffer.length > 850_000) return null;
-    return { buffer, mime };
+    const buffer = Buffer.from(normalized.base64, 'base64');
+    if (buffer.length === 0 || buffer.length > 1_800_000) return null;
+    return { buffer, mime: normalized.mime };
   } catch {
     return null;
   }
@@ -2193,24 +2216,32 @@ export async function updateTraderKycDetailedInSupabaseRest(params: {
     if (typeof params.ipAddress === 'string' && params.ipAddress.trim()) {
       nextMeta._ipAddress = params.ipAddress.trim().slice(0, 45);
     }
-    const validFront =
-      typeof params.frontDataUrl === 'string' &&
-      params.frontDataUrl.length <= MAX_CLOUD_KYC_DATA_URL_LENGTH &&
-      ALLOWED_KYC_IMAGE_DATA_URL_RE.test(params.frontDataUrl.trim())
-        ? params.frontDataUrl.trim()
-        : '';
-    const validBack =
-      typeof params.backDataUrl === 'string' &&
-      params.backDataUrl.length <= MAX_CLOUD_KYC_DATA_URL_LENGTH &&
-      ALLOWED_KYC_IMAGE_DATA_URL_RE.test(params.backDataUrl.trim())
-        ? params.backDataUrl.trim()
-        : '';
-    if (validFront) nextMeta._frontDataUrl = validFront;
-    if (validBack) nextMeta._backDataUrl = validBack;
+    const frontProvided = typeof params.frontDataUrl === 'string' && params.frontDataUrl.trim().length > 0;
+    const backProvided = typeof params.backDataUrl === 'string' && params.backDataUrl.trim().length > 0;
+    const frontNorm = normalizeKycImageDataUrl(params.frontDataUrl);
+    const backNorm = normalizeKycImageDataUrl(params.backDataUrl);
+    if (frontProvided && !frontNorm.dataUrl) {
+      return {
+        ok: false,
+        reason: frontNorm.reason === 'TOO_LARGE' ? 'PHOTO_TOO_LARGE' : 'PHOTO_INVALID_FORMAT',
+      };
+    }
+    if (backProvided && !backNorm.dataUrl) {
+      return {
+        ok: false,
+        reason: backNorm.reason === 'TOO_LARGE' ? 'PHOTO_TOO_LARGE' : 'PHOTO_INVALID_FORMAT',
+      };
+    }
+    if (frontNorm.dataUrl) nextMeta._frontDataUrl = frontNorm.dataUrl;
+    if (backNorm.dataUrl) nextMeta._backDataUrl = backNorm.dataUrl;
 
     if (params.kycSubmission !== undefined && params.kycSubmission !== null) {
       patchBody.kyc_submission = {
         ...params.kycSubmission,
+        ...nextMeta,
+      };
+    } else if (frontNorm.dataUrl || backNorm.dataUrl) {
+      patchBody.kyc_submission = {
         ...nextMeta,
       };
     }

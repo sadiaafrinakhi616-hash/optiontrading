@@ -94,8 +94,8 @@ async function compressImageToDataUrl(file: File): Promise<{
     throw new Error('Image dimensions could not be determined.');
   }
 
-  const maxDims = [960, 800, 680];
-  const qualities = [0.74, 0.62, 0.5, 0.4];
+  const maxDims = [960, 800, 680, 560];
+  const qualities = [0.74, 0.62, 0.5, 0.4, 0.32];
   let bestDataUrl = rawDataUrl;
   let bestBytes = estimateDataUrlBytes(rawDataUrl);
 
@@ -198,9 +198,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setKycError(`${file.name} exceeds the 12 MB limit.`);
       return;
     }
-    const allowedImages = ['image/jpeg', 'image/png', 'image/webp'];
+    const allowedImages = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
     const allowed = allowPdf ? [...allowedImages, 'application/pdf'] : allowedImages;
-    if (!allowed.includes(file.type)) {
+    const ext = file.name.toLowerCase().split('.').pop() || '';
+    const isImageExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+    const isPdfExt = ext === 'pdf';
+    const isAllowed =
+      allowed.includes(file.type.toLowerCase()) ||
+      (file.type === '' && (isImageExt || (allowPdf && isPdfExt)));
+    if (!isAllowed) {
       setKycError(
         allowPdf
           ? 'Accepted formats: JPG, PNG, WebP, or PDF.'

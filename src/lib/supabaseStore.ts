@@ -3438,11 +3438,20 @@ export async function saveKycRegistryToSupabase(params: {
   const cleanEmail = normalizeEmail(params.email);
   if (!client || (!cleanId && !cleanEmail)) return false;
 
-  const isSafeKycImage = (url?: string): url is string =>
-    typeof url === 'string' &&
-    url.length > 0 &&
-    url.length <= 1_150_000 &&
-    /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(url.trim());
+  const normalizeSafeKycImage = (url?: string): string | null => {
+    if (typeof url !== 'string') return null;
+    const match = url
+      .trim()
+      .match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) return null;
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const compact = match[2].replace(/\s+/g, '');
+    if (!compact) return null;
+    const normalized = `data:${mime};base64,${compact}`;
+    return normalized.length <= 2_400_000 ? normalized : null;
+  };
+  const safeFrontUrl = normalizeSafeKycImage(params.frontDataUrl);
+  const safeBackUrl = normalizeSafeKycImage(params.backDataUrl);
 
   try {
     const resolved = await resolveProfileRows(client, {
@@ -3470,8 +3479,8 @@ export async function saveKycRegistryToSupabase(params: {
         : {}),
       ...(params.frontMime ? { frontMime: params.frontMime } : {}),
       ...(params.backMime ? { backMime: params.backMime } : {}),
-      ...(isSafeKycImage(params.frontDataUrl) ? { _frontDataUrl: params.frontDataUrl.trim() } : {}),
-      ...(isSafeKycImage(params.backDataUrl) ? { _backDataUrl: params.backDataUrl.trim() } : {}),
+      ...(safeFrontUrl ? { _frontDataUrl: safeFrontUrl } : {}),
+      ...(safeBackUrl ? { _backDataUrl: safeBackUrl } : {}),
       submittedAt:
         typeof prevSub.submittedAt === 'number'
           ? prevSub.submittedAt
@@ -3498,6 +3507,53 @@ export async function saveKycRegistryToSupabase(params: {
     return !error;
   } catch {
     return false;
+  }
+}
+
+export async function loadKycPhotosFromSupabase(params: {
+  userId?: string;
+  email?: string;
+}): Promise<{ frontDataUrl?: string; backDataUrl?: string } | null> {
+  const client = getSupabaseClient();
+  const cleanId = typeof params.userId === 'string' ? params.userId.trim() : '';
+  const cleanEmail = normalizeEmail(params.email);
+  if (!client || (!cleanId && !cleanEmail)) return null;
+
+  const normalize = (val: unknown): string | undefined => {
+    if (typeof val !== 'string') return undefined;
+    const match = val
+      .trim()
+      .match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) return undefined;
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const compact = match[2].replace(/\s+/g, '');
+    if (!compact) return undefined;
+    const normalized = `data:${mime};base64,${compact}`;
+    return normalized.length <= 2_400_000 ? normalized : undefined;
+  };
+
+  try {
+    const resolved = await resolveProfileRows(client, {
+      uid: cleanId || undefined,
+      email: cleanEmail || undefined,
+    });
+    const rows = [resolved.primary, ...resolved.allRows].filter(Boolean);
+    let frontDataUrl: string | undefined;
+    let backDataUrl: string | undefined;
+    for (const row of rows) {
+      const sub =
+        row && row.kyc_submission && typeof row.kyc_submission === 'object'
+          ? (row.kyc_submission as Record<string, unknown>)
+          : null;
+      if (!sub) continue;
+      if (!frontDataUrl) frontDataUrl = normalize(sub._frontDataUrl);
+      if (!backDataUrl) backDataUrl = normalize(sub._backDataUrl);
+      if (frontDataUrl && backDataUrl) break;
+    }
+    if (!frontDataUrl && !backDataUrl) return null;
+    return { frontDataUrl, backDataUrl };
+  } catch {
+    return null;
   }
 }
 

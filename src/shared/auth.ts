@@ -159,11 +159,12 @@ export function parseBase64DataUrl(
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) {
     return { valid: false, error: 'Missing or invalid file upload payload.' };
   }
-  const match = /^data:([a-zA-Z0-9/+.-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  const match = /^data:([a-zA-Z0-9/+.-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl.trim());
   if (!match) {
     return { valid: false, error: 'Uploaded file must be base64 encoded.' };
   }
-  const mime = match[1].toLowerCase();
+  const rawMime = match[1].toLowerCase();
+  const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   const allowed = allowPdf ? DOCUMENT_MIME_TYPES : IMAGE_MIME_TYPES;
   if (!allowed.has(mime)) {
     return {
@@ -173,7 +174,7 @@ export function parseBase64DataUrl(
         : 'Photo must be a JPG, PNG, or WebP image.',
     };
   }
-  const buffer = Buffer.from(match[2], 'base64');
+  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
   if (buffer.byteLength === 0 || buffer.byteLength > MAX_UPLOAD_BYTES) {
     return { valid: false, error: 'Each file must be between 1 byte and 5 MB.' };
   }

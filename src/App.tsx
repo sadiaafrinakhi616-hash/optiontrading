@@ -419,6 +419,8 @@ export default function App() {
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
     () => typeof window !== 'undefined' && window.location.pathname === '/admin'
   );
+  const isAdminRouteRef = useRef<boolean>(isAdminRoute);
+  isAdminRouteRef.current = isAdminRoute;
   const [isAffiliateRoute, setIsAffiliateRoute] = useState<boolean>(
     () => typeof window !== 'undefined' && isAffiliatePath(window.location.pathname)
   );
@@ -1048,7 +1050,7 @@ export default function App() {
         typeof next.settingsUpdatedAt === 'number' && Number.isFinite(next.settingsUpdatedAt)
           ? next.settingsUpdatedAt
           : 0;
-      if (settingsUpdatedAtRef.current > 0 && (incomingTs === 0 || settingsUpdatedAtRef.current > incomingTs)) {
+      if (settingsUpdatedAtRef.current > 0 && (incomingTs === 0 || settingsUpdatedAtRef.current >= incomingTs)) {
         return;
       }
       if (incomingTs > settingsUpdatedAtRef.current) {
@@ -3711,6 +3713,7 @@ export default function App() {
     });
     const handleVisibilityOrOnline = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (isAdminRouteRef.current) return;
       if (hasExplicitlyLoggedOutRef.current || readExplicitLogoutFlag() || !currentUserRef.current) {
         return;
       }
@@ -3730,6 +3733,9 @@ export default function App() {
     window.addEventListener('online', handleVisibilityOrOnline);
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
     const syncTickers = async () => {
+      if (isAdminRouteRef.current) {
+        return;
+      }
       if (staticHostDetectedRef.current && !hasExternalApiBase()) {
         return;
       }
