@@ -4458,7 +4458,6 @@ export async function createBrokerApp(
     void (async () => {
       await hydrateAuthenticatedUserFromHeaders(req);
       if (!resolveAdminOwnerSession(req)) {
-        clearAdminSessionCookie(req, res);
         res.status(403).json({
           error: 'Admin panel access is restricted to shifatfx86@gmail.com.',
           code: 'OWNER_ADMIN_REQUIRED',
@@ -4466,7 +4465,6 @@ export async function createBrokerApp(
         return;
       }
       if (!resolveAdminAuth(req, { touch: true })) {
-        clearAdminSessionCookie(req, res);
         res.status(401).json({ error: 'Admin authentication required.' });
         return;
       }
@@ -5495,6 +5493,59 @@ export async function createBrokerApp(
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     res.send(file.buffer);
+  });
+
+  app.get('/api/admin/traders/:id/kyc-files', requireAdmin, async (req, res) => {
+    const emailHint = typeof req.query.email === 'string' ? req.query.email.trim() : '';
+    let targetUser =
+      findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
+    if (!targetUser) {
+      await hydratePlatformFromCloud();
+      targetUser =
+        findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
+    }
+
+    const resolveSlot = async (
+      slot: 'front' | 'back'
+    ): Promise<{ dataUrl?: string; reason: string; detail?: string }> => {
+      const localFile = targetUser ? readKycFileForUser(targetUser, slot) : null;
+      if (localFile && localFile.buffer.length > 0) {
+        return {
+          dataUrl: `data:${localFile.mime};base64,${localFile.buffer.toString('base64')}`,
+          reason: 'OK',
+        };
+      }
+      if (isServerSupabaseConfigured()) {
+        const fetched = await fetchKycFileDetailedFromSupabaseRest(
+          req.params.id,
+          targetUser?.email || emailHint,
+          slot
+        ).catch(() => ({
+          file: null,
+          reason: 'CLOUD_FETCH_ERROR' as const,
+          detail: undefined as string | undefined,
+        }));
+        if (fetched.file && fetched.file.buffer.length > 0) {
+          return {
+            dataUrl: `data:${fetched.file.mime};base64,${fetched.file.buffer.toString('base64')}`,
+            reason: 'OK',
+          };
+        }
+        return { reason: fetched.reason, detail: fetched.detail };
+      }
+      return { reason: 'NOT_CONFIGURED' };
+    };
+
+    const [front, back] = await Promise.all([resolveSlot('front'), resolveSlot('back')]);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({
+      front: front.dataUrl ?? null,
+      back: back.dataUrl ?? null,
+      frontReason: front.reason,
+      backReason: back.reason,
+      ...(front.detail ? { frontDetail: front.detail } : {}),
+      ...(back.detail ? { backDetail: back.detail } : {}),
+    });
   });
 
   app.post('/api/admin/deposits/:id/approve', requireAdmin, async (req, res) => {

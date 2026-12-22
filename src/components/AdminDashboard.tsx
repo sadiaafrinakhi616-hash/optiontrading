@@ -2282,78 +2282,137 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }, 1800);
   }, []);
 
-  const handleInspectTrader = async (trader: AdminTraderSummary) => {
-    closeKycInspector();
+  const handleInspectTrader = async (
+    trader: AdminTraderSummary,
+    options: { preserveExisting?: boolean } = {}
+  ) => {
+    const keepFront = options.preserveExisting && inspectingTrader?.id === trader.id ? kycPreviewUrls.front : undefined;
+    const keepBack = options.preserveExisting && inspectingTrader?.id === trader.id ? kycPreviewUrls.back : undefined;
+    if (!options.preserveExisting || inspectingTrader?.id !== trader.id) {
+      closeKycInspector();
+    } else {
+      kycInspectSeqRef.current += 1;
+      setKycPreviewError({});
+    }
     const mySeq = kycInspectSeqRef.current;
     setInspectingTrader(trader);
     if (!adminToken || !trader.kycSubmission) return;
     setKycPreviewLoading(true);
+
+    const formatReasonErr = (reason?: string, detail?: string): string => {
+      const reasonTag = detail ? `${reason || 'MISSING'} · ${detail}` : reason || '';
+      if (reason === 'NOT_CONFIGURED') {
+        return 'Cloud photo storage is not connected on this server (NOT_CONFIGURED).';
+      }
+      if (reason === 'NO_PROFILE_ROW') {
+        return 'User profile row not found in cloud database (NO_PROFILE_ROW).';
+      }
+      if (reason === 'PHOTO_INVALID_FORMAT') {
+        return 'Saved photo format is invalid (PHOTO_INVALID_FORMAT). Click "Set Unverified" and re-upload.';
+      }
+      if (reason === 'CLOUD_HTTP_ERROR' || reason === 'CLOUD_FETCH_ERROR') {
+        return `Cloud read failed (${reasonTag}). Please retry.`;
+      }
+      return reasonTag
+        ? `Photo not found in cloud backup (${reasonTag}). Click "Set Unverified" so this user can re-upload.`
+        : 'Submitted before cloud photo backup (or image missing). Click "Set Unverified" so this user can re-upload.';
+    };
+
     try {
       const emailParam = trader.email ? `?email=${encodeURIComponent(trader.email)}` : '';
-      const loadSlot = async (slot: 'front' | 'back'): Promise<{ url?: string; err?: string; reason?: string }> => {
-        const res = await adminFetch(
-          `/api/admin/traders/${encodeURIComponent(trader.id)}/kyc-file/${slot}${emailParam}`,
-          {
-            headers: {
-              Authorization: `Bearer ${adminToken}`,
-              'X-Requested-With': 'XMLHttpRequest',
-            },
-          }
-        );
-        if (!res.ok) {
-          if (res.status === 401 || res.status === 403) {
-            return { err: 'Admin session expired. Please unlock Admin Panel again.', reason: 'AUTH' };
-          }
-          if (res.status >= 500) {
-            return { err: `Server error (${res.status}) while loading photo. Please retry.`, reason: 'SERVER' };
-          }
-          const payload = (await res.json().catch(() => null)) as {
-            reason?: string;
-            detail?: string;
-          } | null;
-          const reasonTag = payload?.detail
-            ? `${payload.reason || 'MISSING'} · ${payload.detail}`
-            : payload?.reason || '';
-          if (payload?.reason === 'NOT_CONFIGURED') {
-            return {
-              err: 'Cloud photo storage is not connected on this server (NOT_CONFIGURED).',
-              reason: 'NOT_CONFIGURED',
-            };
-          }
-          if (payload?.reason === 'NO_PROFILE_ROW') {
-            return {
-              err: 'User profile row not found in cloud database (NO_PROFILE_ROW).',
-              reason: 'NO_PROFILE_ROW',
-            };
-          }
-          if (payload?.reason === 'PHOTO_INVALID_FORMAT') {
-            return {
-              err: 'Saved photo format is invalid (PHOTO_INVALID_FORMAT). Click "Set Unverified" and re-upload.',
-              reason: 'PHOTO_INVALID_FORMAT',
-            };
-          }
-          if (payload?.reason === 'CLOUD_HTTP_ERROR' || payload?.reason === 'CLOUD_FETCH_ERROR') {
-            return {
-              err: `Cloud read failed (${reasonTag}). Please retry.`,
-              reason: payload.reason,
-            };
-          }
-          return {
-            err: reasonTag
-              ? `Photo not found in cloud backup (${reasonTag}). Click "Set Unverified" so this user can re-upload.`
-              : 'Submitted before cloud photo backup (or image missing). Click "Set Unverified" so this user can re-upload.',
-            reason: payload?.reason || 'MISSING',
-          };
-        }
-        const blob = await res.blob();
-        if (!blob || blob.size === 0) {
-          return { err: 'Empty image response. Please ask the user to re-upload.', reason: 'EMPTY' };
-        }
-        return { url: URL.createObjectURL(blob) };
+      let front: { url?: string; err?: string; reason?: string } = keepFront ? { url: keepFront } : {};
+      let back: { url?: string; err?: string; reason?: string } = keepBack ? { url: keepBack } : {};
+
+      // Primary path: single authenticated request returning BOTH front & back together
+      const authHeaders = {
+        Authorization: `Bearer ${adminToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
       };
-      let [front, back] = await Promise.all([loadSlot('front'), loadSlot('back')]);
-      // Direct browser Supabase fallback if server proxy missed/timed out on either slot
-      if ((!front.url || !back.url) && front.reason !== 'AUTH' && back.reason !== 'AUTH' && getSupabaseConfig().configured) {
+      if (!front.url || !back.url) {
+        const tryCombined = async () =>
+          adminFetch(`/api/admin/traders/${encodeURIComponent(trader.id)}/kyc-files${emailParam}`, {
+            headers: authHeaders,
+          });
+        let combinedRes = await tryCombined().catch(() => null);
+        if (combinedRes && (combinedRes.status === 401 || combinedRes.status === 403 || combinedRes.status >= 500)) {
+          await new Promise<void>((r) => window.setTimeout(r, 350));
+          combinedRes = await tryCombined().catch(() => null);
+        }
+        if (combinedRes && combinedRes.ok) {
+          const data = (await combinedRes.json().catch(() => null)) as {
+            front?: string | null;
+            back?: string | null;
+            frontReason?: string;
+            backReason?: string;
+            frontDetail?: string;
+            backDetail?: string;
+          } | null;
+          if (data) {
+            if (!front.url) {
+              front = data.front
+                ? { url: data.front }
+                : { err: formatReasonErr(data.frontReason, data.frontDetail), reason: data.frontReason || 'MISSING' };
+            }
+            if (!back.url) {
+              back = data.back
+                ? { url: data.back }
+                : { err: formatReasonErr(data.backReason, data.backDetail), reason: data.backReason || 'MISSING' };
+            }
+          }
+        }
+      }
+
+      // Secondary fallback: load any missing slot sequentially with 1 retry (avoids parallel race)
+      const loadSlotWithRetry = async (slot: 'front' | 'back'): Promise<{ url?: string; err?: string; reason?: string }> => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (attempt > 0) {
+            await new Promise<void>((r) => window.setTimeout(r, 350));
+          }
+          const res = await adminFetch(
+            `/api/admin/traders/${encodeURIComponent(trader.id)}/kyc-file/${slot}${emailParam}`,
+            { headers: authHeaders }
+          ).catch(() => null);
+          if (!res) {
+            if (attempt === 1) return { err: 'Network error while loading photo. Please retry.', reason: 'NETWORK' };
+            continue;
+          }
+          if (!res.ok) {
+            if ((res.status === 401 || res.status === 403 || res.status >= 500) && attempt === 0) {
+              continue;
+            }
+            if (res.status === 401 || res.status === 403) {
+              return { err: 'Admin session expired. Please unlock Admin Panel again.', reason: 'AUTH' };
+            }
+            if (res.status >= 500) {
+              return { err: `Server error (${res.status}) while loading photo. Please retry.`, reason: 'SERVER' };
+            }
+            const payload = (await res.json().catch(() => null)) as {
+              reason?: string;
+              detail?: string;
+            } | null;
+            return {
+              err: formatReasonErr(payload?.reason, payload?.detail),
+              reason: payload?.reason || 'MISSING',
+            };
+          }
+          const blob = await res.blob();
+          if (!blob || blob.size === 0) {
+            return { err: 'Empty image response. Please ask the user to re-upload.', reason: 'EMPTY' };
+          }
+          return { url: URL.createObjectURL(blob) };
+        }
+        return { err: 'Unable to load photo. Please retry.', reason: 'MISSING' };
+      };
+
+      if (!front.url) {
+        front = await loadSlotWithRetry('front');
+      }
+      if (!back.url) {
+        back = await loadSlotWithRetry('back');
+      }
+
+      // Direct browser Supabase fallback whenever either photo is still missing
+      if ((!front.url || !back.url) && getSupabaseConfig().configured) {
         const directPhotos = await loadKycPhotosFromSupabase({
           userId: trader.id,
           email: trader.email,
@@ -2367,9 +2426,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           }
         }
       }
+
       if (kycInspectSeqRef.current !== mySeq) {
-        if (front.url && front.url.startsWith('blob:')) URL.revokeObjectURL(front.url);
-        if (back.url && back.url.startsWith('blob:')) URL.revokeObjectURL(back.url);
+        if (front.url && front.url !== keepFront && front.url.startsWith('blob:')) URL.revokeObjectURL(front.url);
+        if (back.url && back.url !== keepBack && back.url.startsWith('blob:')) URL.revokeObjectURL(back.url);
         return;
       }
       setKycPreviewUrls({ front: front.url, back: back.url });
@@ -2377,8 +2437,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } catch {
       if (kycInspectSeqRef.current !== mySeq) return;
       setKycPreviewError({
-        front: 'Network error while loading photo. Please retry.',
-        back: 'Network error while loading photo. Please retry.',
+        front: keepFront ? undefined : 'Network error while loading photo. Please retry.',
+        back: keepBack ? undefined : 'Network error while loading photo. Please retry.',
       });
     } finally {
       if (kycInspectSeqRef.current === mySeq) {
@@ -8497,7 +8557,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {!kycPreviewLoading && inspectingTrader && (
                           <button
                             type="button"
-                            onClick={() => void handleInspectTrader(inspectingTrader)}
+                            onClick={() =>
+                              void handleInspectTrader(inspectingTrader, { preserveExisting: true })
+                            }
                             className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
                           >
                             Retry Load
@@ -8552,7 +8614,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {!kycPreviewLoading && inspectingTrader && (
                           <button
                             type="button"
-                            onClick={() => void handleInspectTrader(inspectingTrader)}
+                            onClick={() =>
+                              void handleInspectTrader(inspectingTrader, { preserveExisting: true })
+                            }
                             className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 text-[11px] font-semibold cursor-pointer transition-colors"
                           >
                             Retry Load

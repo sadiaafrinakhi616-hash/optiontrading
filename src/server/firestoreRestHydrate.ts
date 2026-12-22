@@ -699,6 +699,7 @@ const verifiedIdTokenCache = new Map<
   string,
   { expiresAt: number; user: VerifiedFirebaseTokenUser | null }
 >();
+const verifiedIdTokenInFlight = new Map<string, Promise<VerifiedFirebaseTokenUser | null>>();
 
 export async function verifyFirebaseIdTokenRest(
   idToken: string
@@ -715,42 +716,54 @@ export async function verifyFirebaseIdTokenRest(
     return cached.user;
   }
 
-  const res = await postJsonWithTimeout(
-    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
-    { idToken: cleanToken }
-  );
-  if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
-    return null;
+  const existingInFlight = verifiedIdTokenInFlight.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  const payload = res.json as {
-    users?: Array<{
-      localId?: unknown;
-      email?: unknown;
-      emailVerified?: unknown;
-      displayName?: unknown;
-    }>;
-  };
-  const first = Array.isArray(payload.users) ? payload.users[0] : undefined;
-  const uid = typeof first?.localId === 'string' ? first.localId.trim() : '';
-  const email = typeof first?.email === 'string' ? first.email.trim() : '';
-  const verified = first?.emailVerified === true;
-  if (!uid || !email || !verified) {
-    verifiedIdTokenCache.set(cacheKey, { expiresAt: now + 10_000, user: null });
-    return null;
-  }
+  const lookupPromise = (async (): Promise<VerifiedFirebaseTokenUser | null> => {
+    const res = await postJsonWithTimeout(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+      { idToken: cleanToken }
+    );
+    if (!res || res.status !== 200 || !res.json || typeof res.json !== 'object') {
+      return null;
+    }
 
-  const user: VerifiedFirebaseTokenUser = {
-    uid,
-    email,
-    displayName: typeof first?.displayName === 'string' ? first.displayName : undefined,
-  };
-  verifiedIdTokenCache.set(cacheKey, { expiresAt: now + 45_000, user });
-  if (verifiedIdTokenCache.size > 400) {
-    const oldestKey = verifiedIdTokenCache.keys().next().value;
-    if (oldestKey) verifiedIdTokenCache.delete(oldestKey);
-  }
-  return user;
+    const payload = res.json as {
+      users?: Array<{
+        localId?: unknown;
+        email?: unknown;
+        emailVerified?: unknown;
+        displayName?: unknown;
+      }>;
+    };
+    const first = Array.isArray(payload.users) ? payload.users[0] : undefined;
+    const uid = typeof first?.localId === 'string' ? first.localId.trim() : '';
+    const email = typeof first?.email === 'string' ? first.email.trim() : '';
+    const verified = first?.emailVerified === true;
+    if (!uid || !email || !verified) {
+      verifiedIdTokenCache.set(cacheKey, { expiresAt: Date.now() + 10_000, user: null });
+      return null;
+    }
+
+    const user: VerifiedFirebaseTokenUser = {
+      uid,
+      email,
+      displayName: typeof first?.displayName === 'string' ? first.displayName : undefined,
+    };
+    verifiedIdTokenCache.set(cacheKey, { expiresAt: Date.now() + 90_000, user });
+    if (verifiedIdTokenCache.size > 400) {
+      const oldestKey = verifiedIdTokenCache.keys().next().value;
+      if (oldestKey) verifiedIdTokenCache.delete(oldestKey);
+    }
+    return user;
+  })().finally(() => {
+    verifiedIdTokenInFlight.delete(cacheKey);
+  });
+
+  verifiedIdTokenInFlight.set(cacheKey, lookupPromise);
+  return lookupPromise;
 }
 
 export interface CloudRestoredUserSubcollections {
