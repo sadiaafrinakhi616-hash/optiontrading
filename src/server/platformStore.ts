@@ -1691,6 +1691,8 @@ function toAdminTraderSummary(user: StoredUser): AdminTraderSummary {
     country: user.country,
     phone: user.phone,
     dateOfBirth: user.dateOfBirth,
+    deviceName: user.deviceName || '',
+    ipAddress: user.ipAddress || '',
     createdAt: user.createdAt,
     activeMode: user.account.activeMode,
     demoBalance: round2(user.account.demo.balance),

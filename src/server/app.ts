@@ -46,8 +46,10 @@ import {
 import { type Candle } from '../utils/candles.ts';
 import {
   canonicalizeEmail,
+  extractClientIp,
   isOwnerAdminEmail,
   isValidEmail,
+  parseDeviceNameFromUserAgent,
   validateKycPayload,
   validateLoginInput,
   validateSignupInput,
@@ -201,12 +203,15 @@ import {
   deletePaymentMethodFromSupabaseRest,
   ensureUserProfileInSupabaseRest,
   extractCleanKycSubmissionFromProfileRow,
+  extractDeviceNameFromProfileRow,
+  extractIpAddressFromProfileRow,
   extractPasswordHashFromProfileRow,
   extractValidSupabaseHeaderConfig,
   fetchActivePendingTradesFromSupabaseRest,
   fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchAdminSecurityFromSupabaseRest,
   fetchDailyLeaderboardFromSupabaseRest,
+  fetchKycFileFromSupabaseRest,
   fetchPaymentMethodsFromSupabaseRest,
   fetchPlatformSettingsFromSupabaseRest,
   fetchSingleProfileFromSupabaseRest,
@@ -219,6 +224,7 @@ import {
   saveLeaderboardSettingsToSupabaseRest,
   savePaymentMethodToSupabaseRest,
   savePlatformSettingsToSupabaseRest,
+  saveUserClientMetaToSupabaseRest,
   saveUserPasswordHashToSupabaseRest,
   settleTradeAtomicInSupabaseRest,
   syncAllPaymentMethodsToSupabaseRest,
@@ -1652,6 +1658,22 @@ export async function createBrokerApp(
     }
   }
 
+  function resolveRequestClientMeta(req: express.Request): {
+    deviceName: string;
+    ipAddress: string;
+  } {
+    const deviceName = parseDeviceNameFromUserAgent(
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+      typeof req.headers['sec-ch-ua-model'] === 'string' ? req.headers['sec-ch-ua-model'] : '',
+      typeof req.headers['sec-ch-ua-platform'] === 'string' ? req.headers['sec-ch-ua-platform'] : ''
+    );
+    const ipAddress = extractClientIp(
+      req.headers as Record<string, string | string[] | undefined>,
+      req.ip || req.socket?.remoteAddress || ''
+    );
+    return { deviceName, ipAddress };
+  }
+
   async function hydrateAuthenticatedUserFromHeaders(
     req: express.Request,
     force = false
@@ -1684,11 +1706,39 @@ export async function createBrokerApp(
       }
     }
 
+    const clientMeta = resolveRequestClientMeta(req);
+    const applyLocalClientMeta = (target: StoredUser): boolean => {
+      let changed = false;
+      if (
+        clientMeta.deviceName &&
+        clientMeta.deviceName !== 'Unknown Device' &&
+        target.deviceName !== clientMeta.deviceName
+      ) {
+        target.deviceName = clientMeta.deviceName;
+        changed = true;
+      }
+      if (clientMeta.ipAddress && target.ipAddress !== clientMeta.ipAddress) {
+        target.ipAddress = clientMeta.ipAddress;
+        changed = true;
+      }
+      if (changed) saveUsersToDisk();
+      return changed;
+    };
+
     if (!user) return null;
+    const localMetaChanged = applyLocalClientMeta(user);
     const cacheKey = supabaseUid || user.id;
     const now = Date.now();
     const lastHydratedAt = userCloudHydrationCache.get(cacheKey) ?? 0;
     const isFreshUserRecord = user.account.ledgerUpdatedAt === undefined;
+    if (localMetaChanged && isServerSupabaseConfigured()) {
+      void saveUserClientMetaToSupabaseRest({
+        uid: cacheKey,
+        email: user.email,
+        deviceName: user.deviceName || undefined,
+        ipAddress: user.ipAddress || undefined,
+      }).catch(() => false);
+    }
     if (!isServerless && !force && !isFreshUserRecord && now - lastHydratedAt < 4_000) {
       return user;
     }
@@ -1711,12 +1761,37 @@ export async function createBrokerApp(
 
         if (sbSnapshot) {
           applySupabaseSnapshotToUser(activeUser, sbSnapshot);
+          if (
+            isServerSupabaseConfigured() &&
+            ((activeUser.deviceName && activeUser.deviceName !== 'Unknown Device') ||
+              activeUser.ipAddress)
+          ) {
+            const lastMetaSyncKey = `meta:${cacheKey}:${activeUser.deviceName || ''}:${activeUser.ipAddress || ''}`;
+            const lastMetaSyncAt = userCloudHydrationCache.get(lastMetaSyncKey) ?? 0;
+            if (Date.now() - lastMetaSyncAt > 5 * 60_000) {
+              userCloudHydrationCache.set(lastMetaSyncKey, Date.now());
+              void saveUserClientMetaToSupabaseRest({
+                uid: sbSnapshot.account.uid || supabaseUid || activeUser.id,
+                email: activeUser.email,
+                deviceName:
+                  activeUser.deviceName && activeUser.deviceName !== 'Unknown Device'
+                    ? activeUser.deviceName
+                    : undefined,
+                ipAddress: activeUser.ipAddress || undefined,
+              }).catch(() => false);
+            }
+          }
         } else if (isServerSupabaseConfigured()) {
           await ensureUserProfileInSupabaseRest({
             uid: supabaseUid || activeUser.id,
             email: activeUser.email,
             fullName: activeUser.fullName,
             country: activeUser.country,
+            deviceName:
+              activeUser.deviceName && activeUser.deviceName !== 'Unknown Device'
+                ? activeUser.deviceName
+                : undefined,
+            ipAddress: activeUser.ipAddress || undefined,
             demoBalance: activeUser.account.demo.balance,
             liveBalance: activeUser.account.live.balance,
           }).catch(() => null);
@@ -1843,6 +1918,8 @@ export async function createBrokerApp(
                   country: typeof row.country === 'string' ? row.country : 'BD',
                   phone: typeof row.phone === 'string' ? row.phone : '',
                   dateOfBirth: typeof row.date_of_birth === 'string' ? row.date_of_birth : '',
+                  deviceName: extractDeviceNameFromProfileRow(row as Record<string, unknown>),
+                  ipAddress: extractIpAddressFromProfileRow(row as Record<string, unknown>),
                   kycStatus:
                     row.kyc_status === 'VERIFIED' || row.kyc_status === 'PENDING_REVIEW'
                       ? row.kyc_status
@@ -1944,6 +2021,11 @@ export async function createBrokerApp(
       extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>),
       next
     );
+  });
+
+  app.use((_req, res, next) => {
+    res.setHeader('Accept-CH', 'Sec-CH-UA-Model, Sec-CH-UA-Platform');
+    next();
   });
 
   if (isServerless) {
@@ -2098,6 +2180,8 @@ export async function createBrokerApp(
           country: typeof sbRow.country === 'string' ? sbRow.country : 'BD',
           phone: typeof sbRow.phone === 'string' ? sbRow.phone : '',
           dateOfBirth: typeof sbRow.date_of_birth === 'string' ? sbRow.date_of_birth : '',
+          deviceName: extractDeviceNameFromProfileRow(sbRow),
+          ipAddress: extractIpAddressFromProfileRow(sbRow),
           kycStatus:
             sbRow.kyc_status === 'VERIFIED' || sbRow.kyc_status === 'PENDING_REVIEW'
               ? sbRow.kyc_status
@@ -2201,11 +2285,14 @@ export async function createBrokerApp(
       return;
     }
 
+    const signupMeta = resolveRequestClientMeta(req);
     const user = createUser({
       fullName,
       email: cleanEmail,
       password,
       country: typeof country === 'string' ? country : undefined,
+      deviceName: signupMeta.deviceName !== 'Unknown Device' ? signupMeta.deviceName : undefined,
+      ipAddress: signupMeta.ipAddress || undefined,
     });
     const cookies = parseCookies(req.headers.cookie);
     const effectiveRef =
@@ -2241,6 +2328,8 @@ export async function createBrokerApp(
               passwordHash: user.passwordHash,
               fullName: user.fullName,
               country: user.country,
+              deviceName: user.deviceName,
+              ipAddress: user.ipAddress,
               role: 'user',
               demoBalance: 10000,
               liveBalance: 0,
@@ -2382,6 +2471,23 @@ export async function createBrokerApp(
     }
     const loggedInUser = user;
 
+    const loginMeta = resolveRequestClientMeta(req);
+    let loginMetaChanged = false;
+    if (
+      loginMeta.deviceName &&
+      loginMeta.deviceName !== 'Unknown Device' &&
+      loggedInUser.deviceName !== loginMeta.deviceName
+    ) {
+      loggedInUser.deviceName = loginMeta.deviceName;
+      loginMetaChanged = true;
+    }
+    if (loginMeta.ipAddress && loggedInUser.ipAddress !== loginMeta.ipAddress) {
+      loggedInUser.ipAddress = loginMeta.ipAddress;
+      loginMetaChanged = true;
+    }
+    if (loginMetaChanged) {
+      saveUsersToDisk();
+    }
     if (!getOtpSecuritySettings().loginOtpEnabled) {
       await Promise.all([
         settleExpiredTradesForAccount(
@@ -2414,6 +2520,17 @@ export async function createBrokerApp(
                     });
                   }
                 }
+                if ((loginMeta.deviceName && loginMeta.deviceName !== 'Unknown Device') || loginMeta.ipAddress) {
+                  await saveUserClientMetaToSupabaseRest({
+                    uid: sbSnap.account.uid || loggedInUser.id,
+                    email: loggedInUser.email,
+                    deviceName:
+                      loginMeta.deviceName && loginMeta.deviceName !== 'Unknown Device'
+                        ? loginMeta.deviceName
+                        : undefined,
+                    ipAddress: loginMeta.ipAddress || undefined,
+                  }).catch(() => false);
+                }
               } else {
                 const ensured = await ensureUserProfileInSupabaseRest({
                   uid: loggedInUser.id,
@@ -2421,6 +2538,8 @@ export async function createBrokerApp(
                   passwordHash: loggedInUser.passwordHash,
                   fullName: loggedInUser.fullName,
                   country: loggedInUser.country,
+                  deviceName: loggedInUser.deviceName,
+                  ipAddress: loggedInUser.ipAddress,
                   demoBalance: loggedInUser.account.demo.balance,
                   liveBalance: loggedInUser.account.live.balance,
                 }).catch(() => null);
@@ -2542,6 +2661,8 @@ export async function createBrokerApp(
                 passwordHash: user.passwordHash,
                 fullName: user.fullName,
                 country: user.country,
+                deviceName: user.deviceName,
+                ipAddress: user.ipAddress,
                 demoBalance: user.account.demo.balance,
                 liveBalance: user.account.live.balance,
               }).catch(() => null);
@@ -2716,10 +2837,13 @@ export async function createBrokerApp(
         return;
       }
 
+      const googleMeta = resolveRequestClientMeta(req);
       await hydratePlatformFromCloud();
       const user = findOrCreateGoogleUser({
         email: verifiedUser.email,
         fullName: verifiedUser.displayName,
+        deviceName: googleMeta.deviceName !== 'Unknown Device' ? googleMeta.deviceName : undefined,
+        ipAddress: googleMeta.ipAddress || undefined,
       });
       if (Date.now() - user.createdAt < 60_000) {
         const cookies = parseCookies(req.headers.cookie);
@@ -2752,12 +2876,25 @@ export async function createBrokerApp(
         ).catch(() => null);
         if (sbSnapshot) {
           applySupabaseSnapshotToUser(user, sbSnapshot);
+          if ((googleMeta.deviceName && googleMeta.deviceName !== 'Unknown Device') || googleMeta.ipAddress) {
+            await saveUserClientMetaToSupabaseRest({
+              uid: verifiedUser.localId,
+              email: user.email,
+              deviceName:
+                googleMeta.deviceName && googleMeta.deviceName !== 'Unknown Device'
+                  ? googleMeta.deviceName
+                  : undefined,
+              ipAddress: googleMeta.ipAddress || undefined,
+            }).catch(() => false);
+          }
         } else if (isServerSupabaseConfigured()) {
           await ensureUserProfileInSupabaseRest({
             uid: verifiedUser.localId,
             email: user.email,
             fullName: user.fullName,
             country: user.country,
+            deviceName: user.deviceName,
+            ipAddress: user.ipAddress,
             demoBalance: user.account.demo.balance,
             liveBalance: user.account.live.balance,
           }).catch(() => null);
@@ -2874,15 +3011,38 @@ export async function createBrokerApp(
         front: parsed.front,
         back: parsed.back,
       });
+      let kycCloudSaved = !isServerSupabaseConfigured();
       if (isServerSupabaseConfigured()) {
-        await updateTraderKycInSupabaseRest({
+        const verifyMeta = resolveRequestClientMeta(req);
+        const effectiveDevice =
+          (verifyMeta.deviceName && verifyMeta.deviceName !== 'Unknown Device'
+            ? verifyMeta.deviceName
+            : '') || user.deviceName || '';
+        const effectiveIp = verifyMeta.ipAddress || user.ipAddress || '';
+        let metaChanged = false;
+        if (effectiveDevice && user.deviceName !== effectiveDevice) {
+          user.deviceName = effectiveDevice;
+          metaChanged = true;
+        }
+        if (effectiveIp && user.ipAddress !== effectiveIp) {
+          user.ipAddress = effectiveIp;
+          metaChanged = true;
+        }
+        if (metaChanged) saveUsersToDisk();
+        const frontDataUrl = `data:${parsed.front.mime};base64,${parsed.front.buffer.toString('base64')}`;
+        const backDataUrl = `data:${parsed.back.mime};base64,${parsed.back.buffer.toString('base64')}`;
+        kycCloudSaved = await updateTraderKycInSupabaseRest({
           userId: user.id,
           email: user.email,
           kycStatus: 'PENDING_REVIEW',
           kycSubmission: updatedUser.kycSubmission ?? null,
+          frontDataUrl,
+          backDataUrl,
+          deviceName: effectiveDevice || undefined,
+          ipAddress: effectiveIp || undefined,
         }).catch(() => false);
       }
-      res.status(201).json({ user: updatedUser });
+      res.status(201).json({ user: updatedUser, kycCloudSaved });
     } catch {
       res.status(500).json({ error: 'Unable to save verification documents.' });
     }
@@ -2900,7 +3060,10 @@ export async function createBrokerApp(
       res.status(400).json({ error: 'Invalid document slot.' });
       return;
     }
-    const file = readKycFileForUser(user, slot);
+    let file = readKycFileForUser(user, slot);
+    if (!file && (slot === 'front' || slot === 'back') && isServerSupabaseConfigured()) {
+      file = await fetchKycFileFromSupabaseRest(user.id, user.email, slot).catch(() => null);
+    }
     if (!file) {
       res.status(404).json({ error: 'Document not found.' });
       return;
@@ -5142,6 +5305,8 @@ export async function createBrokerApp(
                 country: typeof sbRow.country === 'string' ? sbRow.country : 'BD',
                 phone: typeof sbRow.phone === 'string' ? sbRow.phone : '',
                 dateOfBirth: typeof sbRow.date_of_birth === 'string' ? sbRow.date_of_birth : '',
+                deviceName: extractDeviceNameFromProfileRow(sbRow),
+                ipAddress: extractIpAddressFromProfileRow(sbRow),
                 kycStatus:
                   sbRow.kyc_status === 'VERIFIED' || sbRow.kyc_status === 'PENDING_REVIEW'
                     ? sbRow.kyc_status
@@ -5179,6 +5344,11 @@ export async function createBrokerApp(
   });
 
   app.get('/api/admin/traders/:id/kyc-file/:slot', requireAdmin, async (req, res) => {
+    const slot = req.params.slot;
+    if (slot !== 'front' && slot !== 'back' && slot !== 'document') {
+      res.status(400).json({ error: 'Invalid document slot.' });
+      return;
+    }
     const emailHint = typeof req.query.email === 'string' ? req.query.email.trim() : '';
     let targetUser =
       findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
@@ -5187,18 +5357,16 @@ export async function createBrokerApp(
       targetUser =
         findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
     }
-    if (!targetUser) {
-      res.status(404).json({ error: 'Trader not found.' });
-      return;
+    let file = targetUser ? readKycFileForUser(targetUser, slot) : null;
+    if (!file && (slot === 'front' || slot === 'back') && isServerSupabaseConfigured()) {
+      file = await fetchKycFileFromSupabaseRest(
+        req.params.id,
+        targetUser?.email || emailHint,
+        slot
+      ).catch(() => null);
     }
-    const slot = req.params.slot;
-    if (slot !== 'front' && slot !== 'back' && slot !== 'document') {
-      res.status(400).json({ error: 'Invalid document slot.' });
-      return;
-    }
-    const file = readKycFileForUser(targetUser, slot);
     if (!file) {
-      res.status(404).json({ error: 'KYC document not found.' });
+      res.status(404).json({ error: targetUser ? 'KYC document not found.' : 'Trader not found.' });
       return;
     }
     res.setHeader('Content-Type', file.mime);

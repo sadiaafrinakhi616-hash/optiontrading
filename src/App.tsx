@@ -2785,6 +2785,8 @@ export default function App() {
             country: u.country,
             phone: u.phone,
             dateOfBirth: u.dateOfBirth,
+            deviceName: u.deviceName || '',
+            ipAddress: u.ipAddress || '',
             createdAt: u.createdAt,
             kycStatus: u.kycStatus,
             kycSubmission: u.kycSubmission,
@@ -5108,16 +5110,17 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    const parsed = await parseApiResponse<{ error?: string; user?: UserProfile }>(
-      res,
-      'Failed to submit ID verification.'
-    );
+    const parsed = await parseApiResponse<{
+      error?: string;
+      user?: UserProfile;
+      kycCloudSaved?: boolean;
+    }>(res, 'Failed to submit ID verification.');
     if (!parsed.ok || !parsed.data?.user) {
       throw new Error(parsed.error ?? 'Failed to submit ID verification.');
     }
     const updatedUser = parsed.data.user;
     setUser(updatedUser);
-    if (getSupabaseConfig().configured) {
+    if (getSupabaseConfig().configured && parsed.data.kycCloudSaved === false) {
       await saveKycRegistryToSupabase({
         userId: updatedUser.id,
         email: updatedUser.email,

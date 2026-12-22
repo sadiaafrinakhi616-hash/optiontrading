@@ -40,6 +40,8 @@ import {
   Send,
   ShieldCheck,
   Sliders,
+  Globe,
+  Smartphone,
   Tag,
   Trash2,
   Trophy,
@@ -312,6 +314,15 @@ function adminFetch(path: string, init: RequestInit = {}): Promise<Response> {
   if (activeAdminFirebaseUid && !headers.has('X-Firebase-Uid')) {
     headers.set('X-Firebase-Uid', activeAdminFirebaseUid);
   }
+  const sbCfg = getSupabaseConfig();
+  if (sbCfg.configured) {
+    if (!headers.has('X-Supabase-Url')) {
+      headers.set('X-Supabase-Url', sbCfg.url);
+    }
+    if (!headers.has('X-Supabase-Key')) {
+      headers.set('X-Supabase-Key', sbCfg.anonKey);
+    }
+  }
   return fetch(resolveApiUrl(path), {
     ...init,
     headers,
@@ -469,6 +480,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     front?: string;
     back?: string;
   }>({});
+  const [zoomedKycImage, setZoomedKycImage] = useState<{ label: string; url: string } | null>(null);
+  const [copiedTraderEmail, setCopiedTraderEmail] = useState<string | null>(null);
+  const [copiedTraderIp, setCopiedTraderIp] = useState<string | null>(null);
+  const [kycPreviewError, setKycPreviewError] = useState<{ front?: string; back?: string }>({});
   const [kycPreviewLoading, setKycPreviewLoading] = useState(false);
 
   // Payment methods draft state
@@ -2200,13 +2215,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const closeKycInspector = useCallback(() => {
+    setZoomedKycImage(null);
     setKycPreviewUrls((prev) => {
       if (prev.front) URL.revokeObjectURL(prev.front);
       if (prev.back) URL.revokeObjectURL(prev.back);
       return {};
     });
+    setKycPreviewError({});
     setKycPreviewLoading(false);
     setInspectingTrader(null);
+  }, []);
+
+  const handleCopyTraderEmail = useCallback((email: string) => {
+    if (!email) return;
+    navigator.clipboard?.writeText(email).catch(() => {});
+    setCopiedTraderEmail(email);
+    window.setTimeout(() => {
+      setCopiedTraderEmail((prev) => (prev === email ? null : prev));
+    }, 1800);
+  }, []);
+
+  const handleCopyTraderIp = useCallback((ip: string) => {
+    if (!ip) return;
+    navigator.clipboard?.writeText(ip).catch(() => {});
+    setCopiedTraderIp(ip);
+    window.setTimeout(() => {
+      setCopiedTraderIp((prev) => (prev === ip ? null : prev));
+    }, 1800);
   }, []);
 
   const handleInspectTrader = async (trader: AdminTraderSummary) => {
@@ -2216,7 +2251,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setKycPreviewLoading(true);
     try {
       const emailParam = trader.email ? `?email=${encodeURIComponent(trader.email)}` : '';
-      const loadSlot = async (slot: 'front' | 'back') => {
+      const loadSlot = async (slot: 'front' | 'back'): Promise<{ url?: string; err?: string }> => {
         const res = await adminFetch(
           `/api/admin/traders/${encodeURIComponent(trader.id)}/kyc-file/${slot}${emailParam}`,
           {
@@ -2226,14 +2261,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             },
           }
         );
-        if (!res.ok) return undefined;
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            return { err: 'Admin session expired. Please unlock Admin Panel again.' };
+          }
+          if (res.status >= 500) {
+            return { err: 'Server error while loading photo. Please retry.' };
+          }
+          return {
+            err: 'Submitted before cloud photo backup (or image missing). Click "Set Unverified" so this user can re-upload.',
+          };
+        }
         const blob = await res.blob();
-        return URL.createObjectURL(blob);
+        if (!blob || blob.size === 0) {
+          return { err: 'Empty image response. Please ask the user to re-upload.' };
+        }
+        return { url: URL.createObjectURL(blob) };
       };
       const [front, back] = await Promise.all([loadSlot('front'), loadSlot('back')]);
-      setKycPreviewUrls({ front, back });
+      setKycPreviewUrls({ front: front.url, back: back.url });
+      setKycPreviewError({ front: front.err, back: back.err });
     } catch {
-      // Preview load failure shows fallback notice
+      setKycPreviewError({
+        front: 'Network error while loading photo. Please retry.',
+        back: 'Network error while loading photo. Please retry.',
+      });
     } finally {
       setKycPreviewLoading(false);
     }
@@ -6443,10 +6495,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <thead className="border-b border-white/[0.07] text-xs font-medium text-slate-400">
                         <tr>
                           <th className="py-3 px-3">Trader</th>
-                          <th className="py-3 px-3">Email &amp; Contact</th>
+                          <th className="py-3 px-3">Gmail &amp; Contact</th>
+                          <th className="py-3 px-3">Device &amp; IP</th>
                           <th className="py-3 px-3 text-right">Balances</th>
                           <th className="py-3 px-3">Activity</th>
-                          <th className="py-3 px-3">KYC Status</th>
+                          <th className="py-3 px-3">ID Card / KYC</th>
                           <th className="py-3 px-3 text-right">Actions</th>
                         </tr>
                       </thead>
@@ -6471,15 +6524,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   </span>
                                 </div>
                               </td>
-                              <td className="py-3 px-3 max-w-[220px]">
-                                <div
-                                  title={trader.email}
-                                  className="font-mono text-slate-200 truncate"
-                                >
-                                  {trader.email}
+                              <td className="py-3 px-3 max-w-[230px]">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    title={trader.email}
+                                    className="font-mono text-slate-200 truncate"
+                                  >
+                                    {trader.email}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyTraderEmail(trader.email)}
+                                    aria-label={`Copy email ${trader.email}`}
+                                    title="Copy Gmail"
+                                    className="p-0.5 rounded text-slate-500 hover:text-white shrink-0 cursor-pointer"
+                                  >
+                                    {copiedTraderEmail === trader.email ? (
+                                      <Check className="w-3 h-3 text-[#00c853]" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                  </button>
                                 </div>
                                 <div className="text-[11px] text-slate-400 font-mono truncate">
                                   {trader.phone || 'No phone'}
+                                </div>
+                              </td>
+                              <td className="py-3 px-3 max-w-[210px]">
+                                <div
+                                  title={trader.deviceName || 'Not captured yet'}
+                                  className="inline-flex items-center gap-1.5 text-slate-200 max-w-full"
+                                >
+                                  <Smartphone className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                                  <span className="truncate font-medium">
+                                    {trader.deviceName || 'Not recorded'}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-1 text-[11px] font-mono text-slate-400 min-w-0">
+                                  <Globe className="w-3 h-3 text-emerald-400 shrink-0" />
+                                  <span
+                                    title={trader.ipAddress || 'IP not captured yet'}
+                                    className="truncate"
+                                  >
+                                    {trader.ipAddress || 'No IP yet'}
+                                  </span>
+                                  {trader.ipAddress && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyTraderIp(trader.ipAddress!)}
+                                      aria-label={`Copy IP ${trader.ipAddress}`}
+                                      title="Copy IP"
+                                      className="p-0.5 rounded text-slate-500 hover:text-white shrink-0 cursor-pointer"
+                                    >
+                                      {copiedTraderIp === trader.ipAddress ? (
+                                        <Check className="w-3 h-3 text-[#00c853]" />
+                                      ) : (
+                                        <Copy className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                               <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
@@ -6526,17 +6629,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </td>
                               <td className="py-3 px-3 text-right whitespace-nowrap">
                                 <div className="inline-flex items-center gap-1.5">
-                                  {trader.kycSubmission && (
-                                    <button
-                                      type="button"
-                                      data-testid={`inspect-trader-${trader.id}`}
-                                      onClick={() => void handleInspectTrader(trader)}
-                                      className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <Eye className="w-3 h-3" />
-                                      <span>ID Docs</span>
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    data-testid={`inspect-trader-${trader.id}`}
+                                    onClick={() => void handleInspectTrader(trader)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>{trader.kycSubmission ? 'View ID' : 'View'}</span>
+                                  </button>
                                   {trader.kycStatus === 'PENDING_REVIEW' && (
                                     <>
                                       <button
@@ -8088,40 +8189,195 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
 
-            {inspectingTrader.kycSubmission && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-col gap-2">
-                  <div className="text-xs font-semibold text-slate-300">ID Front Photo</div>
-                  {kycPreviewUrls.front ? (
-                    <img
-                      src={kycPreviewUrls.front}
-                      alt="ID Front"
-                      className="w-full h-44 object-contain rounded-lg bg-black/40"
-                    />
-                  ) : (
-                    <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-500 text-center px-3">
-                      {kycPreviewLoading
-                        ? 'Loading front ID photo...'
-                        : 'Front ID image unavailable on local disk (submitted from cloud session).'}
-                    </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  Gmail / Email
+                </div>
+                <div className="mt-1 flex items-center gap-2 min-w-0">
+                  <Mail className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span className="font-mono text-white truncate">{inspectingTrader.email}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyTraderEmail(inspectingTrader.email)}
+                    className="ml-auto p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                    title="Copy Gmail"
+                  >
+                    {copiedTraderEmail === inspectingTrader.email ? (
+                      <Check className="w-3.5 h-3.5 text-[#00c853]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+              <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  Device Name &amp; IP
+                </div>
+                <div className="mt-1 flex items-center gap-2 min-w-0">
+                  <Smartphone className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span className="text-white font-medium truncate">
+                    {inspectingTrader.deviceName || 'Not recorded yet'}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center gap-1.5 min-w-0 text-[11px] font-mono text-slate-300">
+                  <Globe className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <span className="truncate">
+                    {inspectingTrader.ipAddress || 'IP not recorded yet'}
+                  </span>
+                  {inspectingTrader.ipAddress && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyTraderIp(inspectingTrader.ipAddress!)}
+                      className="ml-auto p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                      title="Copy IP Address"
+                    >
+                      {copiedTraderIp === inspectingTrader.ipAddress ? (
+                        <Check className="w-3 h-3 text-[#00c853]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                    </button>
                   )}
                 </div>
-                <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-col gap-2">
-                  <div className="text-xs font-semibold text-slate-300">ID Back Photo</div>
-                  {kycPreviewUrls.back ? (
-                    <img
-                      src={kycPreviewUrls.back}
-                      alt="ID Back"
-                      className="w-full h-44 object-contain rounded-lg bg-black/40"
-                    />
-                  ) : (
-                    <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-500 text-center px-3">
-                      {kycPreviewLoading
-                        ? 'Loading back ID photo...'
-                        : 'Back ID image unavailable on local disk (submitted from cloud session).'}
-                    </div>
-                  )}
+              </div>
+              <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  Account Info
                 </div>
+                <div className="mt-1 text-slate-200 font-mono">
+                  {inspectingTrader.country} · {inspectingTrader.phone || 'No phone'}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Joined {new Date(inspectingTrader.createdAt).toLocaleString()}
+                  {inspectingTrader.dateOfBirth ? ` · DOB ${inspectingTrader.dateOfBirth}` : ''}
+                </div>
+              </div>
+              <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  Wallet &amp; Trades
+                </div>
+                <div className="mt-1 font-mono text-[#00c853] font-bold">
+                  Live: {formatCurrency(inspectingTrader.liveBalance)}
+                  <span className="text-slate-400 font-normal ml-2">
+                    Demo: {formatCurrency(inspectingTrader.demoBalance)}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {inspectingTrader.totalTradesCount} total trades · {inspectingTrader.activeMode} mode
+                </div>
+              </div>
+            </div>
+
+            {inspectingTrader.kycSubmission ? (
+              <div className="flex flex-col gap-3">
+                <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="text-slate-200 font-semibold">
+                    {DOCUMENT_TYPE_LABELS[inspectingTrader.kycSubmission.documentType]} ·{' '}
+                    <span className="font-mono text-sky-300">
+                      {inspectingTrader.kycSubmission.maskedDocumentNumber}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {inspectingTrader.kycSubmission.issuingCountry} · Submitted{' '}
+                    {new Date(inspectingTrader.kycSubmission.submittedAt).toLocaleDateString()}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
+                      <span>ID Front Photo</span>
+                      {kycPreviewUrls.front && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomedKycImage({
+                              label: `${inspectingTrader.fullName} — ID Front`,
+                              url: kycPreviewUrls.front!,
+                            })
+                          }
+                          className="text-[11px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                        >
+                          Zoom
+                        </button>
+                      )}
+                    </div>
+                    {kycPreviewUrls.front ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setZoomedKycImage({
+                            label: `${inspectingTrader.fullName} — ID Front`,
+                            url: kycPreviewUrls.front!,
+                          })
+                        }
+                        className="w-full h-44 rounded-lg bg-black/40 overflow-hidden cursor-zoom-in"
+                      >
+                        <img
+                          src={kycPreviewUrls.front}
+                          alt="ID Front"
+                          className="w-full h-full object-contain"
+                        />
+                      </button>
+                    ) : (
+                      <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-400 text-center px-4">
+                        {kycPreviewLoading
+                          ? 'Loading front ID photo...'
+                          : kycPreviewError.front ||
+                            'Submitted before cloud photo backup. Click "Set Unverified" so this user can re-upload their ID card.'}
+                      </div>
+                    )}
+                  </div>
+                  <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
+                      <span>ID Back Photo</span>
+                      {kycPreviewUrls.back && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomedKycImage({
+                              label: `${inspectingTrader.fullName} — ID Back`,
+                              url: kycPreviewUrls.back!,
+                            })
+                          }
+                          className="text-[11px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                        >
+                          Zoom
+                        </button>
+                      )}
+                    </div>
+                    {kycPreviewUrls.back ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setZoomedKycImage({
+                            label: `${inspectingTrader.fullName} — ID Back`,
+                            url: kycPreviewUrls.back!,
+                          })
+                        }
+                        className="w-full h-44 rounded-lg bg-black/40 overflow-hidden cursor-zoom-in"
+                      >
+                        <img
+                          src={kycPreviewUrls.back}
+                          alt="ID Back"
+                          className="w-full h-full object-contain"
+                        />
+                      </button>
+                    ) : (
+                      <div className="w-full h-44 rounded-lg bg-black/40 flex items-center justify-center text-xs text-slate-400 text-center px-4">
+                        {kycPreviewLoading
+                          ? 'Loading back ID photo...'
+                          : kycPreviewError.back ||
+                            'Submitted before cloud photo backup. Click "Set Unverified" so this user can re-upload their ID card.'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="bg-[#0b0e11] border border-dashed border-white/[0.12] rounded-xl p-6 text-center text-xs text-slate-400">
+                This user has not uploaded an ID card yet. When they submit verification in Profile, the front and back ID card photos will appear here automatically.
               </div>
             )}
 
@@ -8156,6 +8412,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Size ID Card Lightbox Preview */}
+      {zoomedKycImage && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/90 backdrop-blur-xs"
+          onClick={() => setZoomedKycImage(null)}
+        >
+          <div
+            className="relative max-w-4xl w-full flex flex-col items-center gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-full flex items-center justify-between text-sm text-white">
+              <span className="font-semibold">{zoomedKycImage.label}</span>
+              <button
+                type="button"
+                onClick={() => setZoomedKycImage(null)}
+                aria-label="Close zoomed ID image"
+                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={zoomedKycImage.url}
+              alt={zoomedKycImage.label}
+              className="max-h-[80vh] w-auto object-contain rounded-xl border border-white/15 bg-black"
+            />
           </div>
         </div>
       )}

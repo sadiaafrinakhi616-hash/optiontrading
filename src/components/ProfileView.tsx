@@ -49,7 +49,7 @@ function formatBytes(bytes: number): string {
 }
 
 const MAX_RAW_PHOTO_BYTES = 12 * 1024 * 1024; // 12MB raw camera photo before compression
-const TARGET_COMPRESSED_BYTES = 650 * 1024; // 650KB binary max per compressed ID photo
+const TARGET_COMPRESSED_BYTES = 180 * 1024; // 180KB binary max per compressed ID photo (crisp text + fast cloud sync)
 const MAX_COMBINED_PAYLOAD_BYTES = 3.5 * 1024 * 1024; // Stay safely under Vercel's 4.5MB limit
 
 function estimateDataUrlBytes(dataUrl: string): number {
@@ -94,8 +94,8 @@ async function compressImageToDataUrl(file: File): Promise<{
     throw new Error('Image dimensions could not be determined.');
   }
 
-  const maxDims = [1280, 1024, 860];
-  const qualities = [0.8, 0.68, 0.56, 0.45];
+  const maxDims = [960, 800, 680];
+  const qualities = [0.74, 0.62, 0.5, 0.4];
   let bestDataUrl = rawDataUrl;
   let bestBytes = estimateDataUrlBytes(rawDataUrl);
 

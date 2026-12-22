@@ -33,6 +33,8 @@ export interface AdminTraderSummary {
   country: string;
   phone: string;
   dateOfBirth: string;
+  deviceName?: string;
+  ipAddress?: string;
   createdAt: number;
   activeMode: 'DEMO' | 'LIVE';
   demoBalance: number;
@@ -224,6 +226,133 @@ export function validateKycPayload(input: {
   };
 }
 
+function sanitizeDeviceToken(raw: string | null | undefined, maxLen = 40): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/["'<>\\;`]/g, '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function parseDeviceNameFromUserAgent(
+  userAgent?: string | null,
+  modelHint?: string | null,
+  platformHint?: string | null
+): string {
+  const ua = typeof userAgent === 'string' ? userAgent : '';
+  const model = sanitizeDeviceToken(modelHint, 32);
+  const platform = sanitizeDeviceToken(platformHint, 24);
+  if (!ua && !model && !platform) return 'Unknown Device';
+
+  let browser = '';
+  if (/EdgA?\/|Edge\//i.test(ua)) browser = 'Edge';
+  else if (/OPR\/|Opera/i.test(ua)) browser = 'Opera';
+  else if (/SamsungBrowser\//i.test(ua)) browser = 'Samsung Browser';
+  else if (/CriOS\/|Chrome\//i.test(ua)) browser = 'Chrome';
+  else if (/FxiOS\/|Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua) && !/Chrome|Chromium/i.test(ua)) browser = 'Safari';
+
+  const withBrowser = (label: string) =>
+    sanitizeDeviceToken(browser ? `${label} · ${browser}` : label, 80) || 'Unknown Device';
+
+  if (/iPhone/i.test(ua)) {
+    const iosMatch = ua.match(/OS (\d+)[._](\d+)/i);
+    const osLabel = iosMatch ? `iPhone (iOS ${iosMatch[1]})` : 'iPhone';
+    return withBrowser(osLabel);
+  }
+  if (/iPad/i.test(ua)) {
+    const iosMatch = ua.match(/OS (\d+)[._](\d+)/i);
+    const osLabel = iosMatch ? `iPad (iPadOS ${iosMatch[1]})` : 'iPad';
+    return withBrowser(osLabel);
+  }
+  if (/Android/i.test(ua)) {
+    const androidVer = ua.match(/Android\s+(\d+(?:\.\d+)?)/i)?.[1];
+    let deviceLabel = model;
+    if (!deviceLabel) {
+      const parenMatch = ua.match(/Android[^;)]*;\s*([^;)]+?)(?:\s+Build\/|[;)])/i);
+      const candidate = sanitizeDeviceToken(parenMatch?.[1], 34);
+      if (candidate && candidate.toUpperCase() !== 'K' && !/^(Linux|U|Mobile|en-US)$/i.test(candidate)) {
+        deviceLabel = candidate;
+      }
+    }
+    const base = deviceLabel
+      ? `${deviceLabel} (Android${androidVer ? ` ${androidVer.split('.')[0]}` : ''})`
+      : `Android Phone${androidVer ? ` ${androidVer.split('.')[0]}` : ''}`;
+    return withBrowser(base);
+  }
+  if (/Windows NT/i.test(ua) || /Windows/i.test(platform)) {
+    const winLabel = /Windows NT 10\.0/i.test(ua)
+      ? 'Windows PC'
+      : /Windows NT 6\.3/i.test(ua)
+        ? 'Windows 8.1 PC'
+        : /Windows NT 6\.1/i.test(ua)
+          ? 'Windows 7 PC'
+          : 'Windows PC';
+    return withBrowser(winLabel);
+  }
+  if (/Macintosh|Mac OS X/i.test(ua) || /macOS/i.test(platform)) {
+    return withBrowser('Mac');
+  }
+  if (/CrOS/i.test(ua)) {
+    return withBrowser('Chromebook');
+  }
+  if (/Linux/i.test(ua) || /Linux/i.test(platform)) {
+    return withBrowser('Linux PC');
+  }
+  if (model) {
+    return withBrowser(model);
+  }
+  return withBrowser(platform || 'Web Browser');
+}
+
+export function sanitizeIpAddress(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  let candidate = raw.trim();
+  if (!candidate) return '';
+  // Strip IPv6-mapped IPv4 prefix (e.g. ::ffff:203.0.113.10)
+  if (candidate.toLowerCase().startsWith('::ffff:')) {
+    candidate = candidate.slice(7);
+  }
+  // Remove port suffix on IPv4 like 203.0.113.10:54321
+  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(candidate)) {
+    candidate = candidate.split(':')[0] ?? '';
+  }
+  candidate = candidate.slice(0, 45);
+  if (!/^[0-9a-fA-F:.]+$/.test(candidate)) return '';
+  // Reject obvious empty/wildcard strings
+  if (candidate === '.' || candidate === ':' || candidate === '::') return '';
+  if (candidate === '::1') return '127.0.0.1';
+  return candidate;
+}
+
+export function extractClientIp(
+  headers?: Record<string, string | string[] | undefined>,
+  fallbackIp?: string | null
+): string {
+  const readHeader = (name: string): string => {
+    if (!headers) return '';
+    const val = headers[name] ?? headers[name.toLowerCase()];
+    if (Array.isArray(val)) return typeof val[0] === 'string' ? val[0] : '';
+    return typeof val === 'string' ? val : '';
+  };
+  const candidates = [
+    readHeader('cf-connecting-ip'),
+    readHeader('x-vercel-forwarded-for'),
+    readHeader('x-real-ip'),
+    readHeader('x-forwarded-for'),
+    typeof fallbackIp === 'string' ? fallbackIp : '',
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const firstHop = raw.split(',')[0]?.trim() ?? '';
+    const clean = sanitizeIpAddress(firstHop);
+    if (clean) return clean;
+  }
+  return '';
+}
+
 export function filterAdminTraders(
   traders: AdminTraderSummary[],
   searchQuery: string
@@ -236,6 +365,8 @@ export function filterAdminTraders(
       t.email.toLowerCase().includes(q) ||
       t.country.toLowerCase().includes(q) ||
       t.phone.toLowerCase().includes(q) ||
+      (t.deviceName ?? '').toLowerCase().includes(q) ||
+      (t.ipAddress ?? '').toLowerCase().includes(q) ||
       t.kycStatus.toLowerCase().includes(q) ||
       t.id.toLowerCase().includes(q)
   );

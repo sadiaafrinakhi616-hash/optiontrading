@@ -35,6 +35,7 @@ import {
 } from '../shared/leaderboard.ts';
 
 const REST_TIMEOUT_MS = 4500;
+const REST_KYC_TIMEOUT_MS = 15000;
 export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
 
 export interface RuntimeSupabaseHeaderConfig {
@@ -121,13 +122,14 @@ export function isServerSupabaseConfigured(): boolean {
 
 async function supabaseRestFetch(
   pathAndQuery: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  timeoutMs: number = REST_TIMEOUT_MS
 ): Promise<Response | null> {
   const cfg = getServerSupabaseConfig();
   if (!cfg.configured) return null;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers = new Headers(init.headers);
     headers.set('apikey', cfg.anonKey);
@@ -258,6 +260,231 @@ export function extractPasswordHashFromProfileRow(
     }
   }
   return '';
+}
+
+const MAX_CLOUD_KYC_DATA_URL_LENGTH = 1_150_000;
+const ALLOWED_KYC_IMAGE_DATA_URL_RE =
+  /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/i;
+
+export function extractDeviceNameFromProfileRow(
+  raw: Record<string, unknown> | null | undefined
+): string {
+  if (!raw || typeof raw !== 'object') return '';
+  if (typeof raw.device_name === 'string' && raw.device_name.trim()) {
+    return raw.device_name.trim().slice(0, 80);
+  }
+  const sub = raw.kyc_submission;
+  if (sub && typeof sub === 'object') {
+    const dev = (sub as Record<string, unknown>)._deviceName;
+    if (typeof dev === 'string' && dev.trim()) {
+      return dev.trim().slice(0, 80);
+    }
+  }
+  return '';
+}
+
+export function extractIpAddressFromProfileRow(
+  raw: Record<string, unknown> | null | undefined
+): string {
+  if (!raw || typeof raw !== 'object') return '';
+  if (typeof raw.ip_address === 'string' && raw.ip_address.trim()) {
+    return raw.ip_address.trim().slice(0, 45);
+  }
+  const sub = raw.kyc_submission;
+  if (sub && typeof sub === 'object') {
+    const ip = (sub as Record<string, unknown>)._ipAddress;
+    if (typeof ip === 'string' && ip.trim()) {
+      return ip.trim().slice(0, 45);
+    }
+  }
+  return '';
+}
+
+function preserveInternalKycKeys(
+  prevSub: Record<string, unknown> | null | undefined
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!prevSub || typeof prevSub !== 'object') return out;
+  for (const key of ['_authPasswordHash', '_deviceName', '_ipAddress', '_frontDataUrl', '_backDataUrl']) {
+    const val = prevSub[key];
+    if (typeof val === 'string' && val.length > 0) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function extractKycImageFromProfileRow(
+  raw: Record<string, unknown> | null | undefined,
+  slot: 'front' | 'back'
+): { buffer: Buffer; mime: string } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const sub = raw.kyc_submission;
+  if (!sub || typeof sub !== 'object') return null;
+  const key = slot === 'front' ? '_frontDataUrl' : '_backDataUrl';
+  const dataUrl = (sub as Record<string, unknown>)[key];
+  if (typeof dataUrl !== 'string' || dataUrl.length > MAX_CLOUD_KYC_DATA_URL_LENGTH) {
+    return null;
+  }
+  const match = dataUrl.trim().match(ALLOWED_KYC_IMAGE_DATA_URL_RE);
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  try {
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length === 0 || buffer.length > 850_000) return null;
+    return { buffer, mime };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchKycFileFromSupabaseRest(
+  userId?: string | null,
+  email?: string | null,
+  slot: 'front' | 'back' = 'front'
+): Promise<{ buffer: Buffer; mime: string } | null> {
+  if (!isServerSupabaseConfigured()) return null;
+  const cleanId = typeof userId === 'string' ? userId.trim() : '';
+  const cleanEmail = normalizeEmail(email);
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+  if (!cleanId && !cleanEmail) return null;
+  try {
+    const matchedIds = new Set<string>();
+    const checkedRows: Record<string, unknown>[] = [];
+    const queries: Promise<Response | null>[] = [];
+    if (cleanId) {
+      matchedIds.add(cleanId);
+      queries.push(
+        supabaseRestFetch(
+          `profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email,kyc_submission&limit=5`,
+          {},
+          REST_KYC_TIMEOUT_MS
+        )
+      );
+    }
+    if (cleanEmail) {
+      const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+      queries.push(
+        supabaseRestFetch(
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=id,email,kyc_submission&limit=10`,
+          {},
+          REST_KYC_TIMEOUT_MS
+        )
+      );
+    }
+    const responses = await Promise.all(queries);
+    for (const res of responses) {
+      if (!res || !res.ok) continue;
+      const rows = (await res.json().catch(() => null)) as Record<string, unknown>[] | null;
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const id = typeof row.id === 'string' ? row.id.trim() : '';
+        if (id) matchedIds.add(id);
+        checkedRows.push(row);
+        const found = extractKycImageFromProfileRow(row, slot);
+        if (found) return found;
+      }
+    }
+
+    // Fallback: lightweight Gmail canonical scan (select only id,email to avoid multi-MB downloads)
+    if (canonEmail && canonEmail.endsWith('@gmail.com')) {
+      const gmailRes = await supabaseRestFetch(
+        'profiles?email=ilike.*%40gmail.com&select=id,email&limit=500',
+        {},
+        REST_KYC_TIMEOUT_MS
+      );
+      if (gmailRes && gmailRes.ok) {
+        const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(rows)) {
+          const extraIds: string[] = [];
+          for (const row of rows) {
+            const rowEmail = normalizeEmail(row.email as string | undefined);
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            if (id && !checkedRows.some((r) => r.id === id) && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+              extraIds.push(id);
+            }
+          }
+          if (extraIds.length > 0) {
+            const extraRes = await supabaseRestFetch(
+              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=id,email,kyc_submission&limit=10`,
+              {},
+              REST_KYC_TIMEOUT_MS
+            );
+            if (extraRes && extraRes.ok) {
+              const extraRows = (await extraRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+              if (Array.isArray(extraRows)) {
+                for (const row of extraRows) {
+                  const found = extractKycImageFromProfileRow(row, slot);
+                  if (found) return found;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveUserClientMetaToSupabaseRest(params: {
+  uid?: string | null;
+  email?: string | null;
+  deviceName?: string | null;
+  ipAddress?: string | null;
+}): Promise<boolean> {
+  if (!isServerSupabaseConfigured()) return false;
+  const cleanId = typeof params.uid === 'string' ? params.uid.trim() : '';
+  const cleanEmail = normalizeEmail(params.email);
+  const cleanDevice =
+    typeof params.deviceName === 'string' ? params.deviceName.trim().slice(0, 80) : '';
+  const cleanIp =
+    typeof params.ipAddress === 'string' ? params.ipAddress.trim().slice(0, 45) : '';
+  if ((!cleanDevice && !cleanIp) || (!cleanId && !cleanEmail)) return false;
+  try {
+    const existing = await fetchSingleProfileFromSupabaseRest(cleanId, cleanEmail);
+    if (!existing || typeof existing.id !== 'string' || !existing.id.trim()) return false;
+    const prevSub =
+      existing.kyc_submission && typeof existing.kyc_submission === 'object'
+        ? (existing.kyc_submission as Record<string, unknown>)
+        : {};
+    const deviceChanged = Boolean(cleanDevice && prevSub._deviceName !== cleanDevice);
+    const ipChanged = Boolean(cleanIp && prevSub._ipAddress !== cleanIp);
+    if (!deviceChanged && !ipChanged) return true;
+    const nextSub: Record<string, unknown> = {
+      ...prevSub,
+      ...(deviceChanged ? { _deviceName: cleanDevice } : {}),
+      ...(ipChanged ? { _ipAddress: cleanIp } : {}),
+    };
+    const patchRes = await supabaseRestFetch(
+      `profiles?id=eq.${encodeURIComponent(existing.id.trim())}`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          kyc_submission: nextSub,
+          updated_at: new Date().toISOString(),
+        }),
+      }
+    );
+    return Boolean(patchRes && patchRes.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function saveUserDeviceNameToSupabaseRest(params: {
+  uid?: string | null;
+  email?: string | null;
+  deviceName: string;
+}): Promise<boolean> {
+  return saveUserClientMetaToSupabaseRest({
+    uid: params.uid,
+    email: params.email,
+    deviceName: params.deviceName,
+  });
 }
 
 export function extractCleanKycSubmissionFromProfileRow(
@@ -1144,6 +1371,8 @@ export async function ensureUserProfileInSupabaseRest(params: {
   passwordHash?: string;
   fullName?: string;
   country?: string;
+  deviceName?: string;
+  ipAddress?: string;
   role?: string;
   demoBalance?: number;
   liveBalance?: number;
@@ -1156,6 +1385,14 @@ export async function ensureUserProfileInSupabaseRest(params: {
   const validHash = isValidScryptPasswordHash(params.passwordHash)
     ? params.passwordHash.trim()
     : '';
+  const cleanDevice =
+    typeof params.deviceName === 'string' && params.deviceName.trim()
+      ? params.deviceName.trim().slice(0, 80)
+      : '';
+  const cleanIp =
+    typeof params.ipAddress === 'string' && params.ipAddress.trim()
+      ? params.ipAddress.trim().slice(0, 45)
+      : '';
 
   const nowMs = Date.now();
   try {
@@ -1169,14 +1406,36 @@ export async function ensureUserProfileInSupabaseRest(params: {
             passwordHash: validHash,
           }).catch(() => false);
           if (saved) {
+            if (
+              (cleanDevice && !extractDeviceNameFromProfileRow(existing)) ||
+              (cleanIp && !extractIpAddressFromProfileRow(existing))
+            ) {
+              await saveUserClientMetaToSupabaseRest({
+                uid: typeof existing.id === 'string' ? existing.id : cleanId,
+                email: cleanEmail,
+                deviceName: cleanDevice || undefined,
+                ipAddress: cleanIp || undefined,
+              }).catch(() => false);
+            }
             return { ...existing, password_hash: validHash };
           }
+        }
+        if (
+          (cleanDevice && !extractDeviceNameFromProfileRow(existing)) ||
+          (cleanIp && !extractIpAddressFromProfileRow(existing))
+        ) {
+          await saveUserClientMetaToSupabaseRest({
+            uid: typeof existing.id === 'string' ? existing.id : cleanId,
+            email: cleanEmail,
+            deviceName: cleanDevice || undefined,
+            ipAddress: cleanIp || undefined,
+          }).catch(() => false);
         }
         return existing;
       }
     }
 
-    const basePayload = {
+    const basePayload: Record<string, unknown> = {
       id: cleanId,
       email: cleanEmail,
       display_name: (params.fullName || cleanEmail.split('@')[0] || 'Trader').trim().slice(0, 80),
@@ -1190,9 +1449,14 @@ export async function ensureUserProfileInSupabaseRest(params: {
       last_seen_at: nowMs,
       updated_at: new Date().toISOString(),
     };
-    const payload = validHash
-      ? { ...basePayload, password_hash: validHash }
-      : basePayload;
+    const initialMeta: Record<string, unknown> = {};
+    if (cleanDevice) initialMeta._deviceName = cleanDevice;
+    if (cleanIp) initialMeta._ipAddress = cleanIp;
+    const payload: Record<string, unknown> = {
+      ...basePayload,
+      ...(validHash ? { password_hash: validHash } : {}),
+      ...(Object.keys(initialMeta).length > 0 ? { kyc_submission: initialMeta } : {}),
+    };
     const insertRes = await supabaseRestFetch('profiles?on_conflict=id', {
       method: 'POST',
       headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
@@ -1207,13 +1471,15 @@ export async function ensureUserProfileInSupabaseRest(params: {
       }
     }
 
-    if (validHash && (!insertRes || !insertRes.ok)) {
+    if ((validHash || cleanDevice || cleanIp) && (!insertRes || !insertRes.ok)) {
+      const fallbackMeta: Record<string, unknown> = { ...initialMeta };
+      if (validHash) fallbackMeta._authPasswordHash = validHash;
       const fallbackInsertRes = await supabaseRestFetch('profiles?on_conflict=id', {
         method: 'POST',
         headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
         body: JSON.stringify({
           ...basePayload,
-          kyc_submission: { _authPasswordHash: validHash },
+          kyc_submission: fallbackMeta,
         }),
       });
       if (fallbackInsertRes && fallbackInsertRes.ok) {
@@ -1240,7 +1506,7 @@ export async function ensureUserProfileInSupabaseRest(params: {
             live_balance: basePayload.live_balance,
             is_public_leaderboard: true,
             ledger_updated_at: nowMs,
-            kyc_submission: { _authPasswordHash: validHash },
+            kyc_submission: fallbackMeta,
             updated_at: basePayload.updated_at,
           }),
         });
@@ -1692,16 +1958,31 @@ export async function fetchSingleProfileFromSupabaseRest(
     }
     if (canonEmail && canonEmail.endsWith('@gmail.com') && byId.size <= (cleanId ? 1 : 0)) {
       const gmailRes = await supabaseRestFetch(
-        'profiles?email=ilike.*%40gmail.com&select=*&limit=500'
+        'profiles?email=ilike.*%40gmail.com&select=id,email&limit=500'
       );
       if (gmailRes && gmailRes.ok) {
         const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
         if (Array.isArray(rows)) {
+          const extraIds: string[] = [];
           for (const row of rows) {
             const rowEmail = normalizeEmail(row.email as string | undefined);
             const id = typeof row.id === 'string' ? row.id.trim() : '';
-            if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
-              byId.set(id, row);
+            if (id && !byId.has(id) && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
+              extraIds.push(id);
+            }
+          }
+          if (extraIds.length > 0) {
+            const extraRes = await supabaseRestFetch(
+              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=*&limit=10`
+            );
+            if (extraRes && extraRes.ok) {
+              const extraRows = (await extraRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+              if (Array.isArray(extraRows)) {
+                for (const er of extraRows) {
+                  const id = typeof er.id === 'string' ? er.id.trim() : '';
+                  if (id) byId.set(id, er);
+                }
+              }
             }
           }
         }
@@ -1733,6 +2014,10 @@ export async function updateTraderKycInSupabaseRest(params: {
   email?: string | null;
   kycStatus: KycStatus;
   kycSubmission?: KycSubmissionSummary | null;
+  frontDataUrl?: string | null;
+  backDataUrl?: string | null;
+  deviceName?: string | null;
+  ipAddress?: string | null;
 }): Promise<boolean> {
   if (!isServerSupabaseConfigured()) return false;
   const cleanId = typeof params.userId === 'string' ? params.userId.trim() : '';
@@ -1742,19 +2027,31 @@ export async function updateTraderKycInSupabaseRest(params: {
 
   try {
     const rowIds = new Set<string>();
-    let preservedAuthHash = '';
+    let preservedMeta: Record<string, unknown> = {};
+    const mergePrevMeta = (rawSub: unknown) => {
+      if (!rawSub || typeof rawSub !== 'object') return;
+      const kept = preserveInternalKycKeys(rawSub as Record<string, unknown>);
+      for (const [k, v] of Object.entries(kept)) {
+        if (!preservedMeta[k]) preservedMeta[k] = v;
+      }
+    };
     const queries: Promise<Response | null>[] = [];
     if (cleanId) {
-      rowIds.add(cleanId);
       queries.push(
-        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email,kyc_submission&limit=5`)
+        supabaseRestFetch(
+          `profiles?id=eq.${encodeURIComponent(cleanId)}&select=id,email,kyc_submission&limit=5`,
+          {},
+          REST_KYC_TIMEOUT_MS
+        )
       );
     }
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
         supabaseRestFetch(
-          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=id,email,kyc_submission&limit=10`
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=id,email,kyc_submission&limit=10`,
+          {},
+          REST_KYC_TIMEOUT_MS
         )
       );
     }
@@ -1766,32 +2063,46 @@ export async function updateTraderKycInSupabaseRest(params: {
       for (const row of rows) {
         const id = typeof row.id === 'string' ? row.id.trim() : '';
         if (id) rowIds.add(id);
-        if (!preservedAuthHash && row.kyc_submission && typeof row.kyc_submission === 'object') {
-          const h = (row.kyc_submission as Record<string, unknown>)._authPasswordHash;
-          if (isValidScryptPasswordHash(h)) preservedAuthHash = h.trim();
-        }
+        mergePrevMeta(row.kyc_submission);
       }
     }
-    if (canonEmail && canonEmail.endsWith('@gmail.com')) {
+    // Lightweight Gmail canonical scan: only fetch id,email (never bulk kyc_submission!)
+    if (rowIds.size === 0 && canonEmail && canonEmail.endsWith('@gmail.com')) {
       const gmailRes = await supabaseRestFetch(
-        'profiles?email=ilike.*@gmail.com&select=id,email,kyc_submission&limit=250'
+        'profiles?email=ilike.*%40gmail.com&select=id,email&limit=500',
+        {},
+        REST_KYC_TIMEOUT_MS
       );
       if (gmailRes && gmailRes.ok) {
         const rows = (await gmailRes.json().catch(() => null)) as Record<string, unknown>[] | null;
         if (Array.isArray(rows)) {
+          const matchedExtraIds: string[] = [];
           for (const row of rows) {
             const rowEmail = normalizeEmail(row.email as string | undefined);
             const id = typeof row.id === 'string' ? row.id.trim() : '';
             if (id && rowEmail && canonicalizeEmail(rowEmail) === canonEmail) {
               rowIds.add(id);
-              if (!preservedAuthHash && row.kyc_submission && typeof row.kyc_submission === 'object') {
-                const h = (row.kyc_submission as Record<string, unknown>)._authPasswordHash;
-                if (isValidScryptPasswordHash(h)) preservedAuthHash = h.trim();
+              matchedExtraIds.push(id);
+            }
+          }
+          if (matchedExtraIds.length > 0) {
+            const extraRes = await supabaseRestFetch(
+              `profiles?id=in.(${encodeURIComponent(encodeInFilter(matchedExtraIds))})&select=id,email,kyc_submission&limit=10`,
+              {},
+              REST_KYC_TIMEOUT_MS
+            );
+            if (extraRes && extraRes.ok) {
+              const extraRows = (await extraRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+              if (Array.isArray(extraRows)) {
+                for (const er of extraRows) mergePrevMeta(er.kyc_submission);
               }
             }
           }
         }
       }
+    }
+    if (cleanId && rowIds.size === 0) {
+      rowIds.add(cleanId);
     }
 
     const idsToUpdate = Array.from(rowIds);
@@ -1801,21 +2112,95 @@ export async function updateTraderKycInSupabaseRest(params: {
       kyc_status: params.kycStatus,
       updated_at: new Date().toISOString(),
     };
+    const nextMeta: Record<string, unknown> = { ...preservedMeta };
+    if (typeof params.deviceName === 'string' && params.deviceName.trim()) {
+      nextMeta._deviceName = params.deviceName.trim().slice(0, 80);
+    }
+    if (typeof params.ipAddress === 'string' && params.ipAddress.trim()) {
+      nextMeta._ipAddress = params.ipAddress.trim().slice(0, 45);
+    }
+    const validFront =
+      typeof params.frontDataUrl === 'string' &&
+      params.frontDataUrl.length <= MAX_CLOUD_KYC_DATA_URL_LENGTH &&
+      ALLOWED_KYC_IMAGE_DATA_URL_RE.test(params.frontDataUrl.trim())
+        ? params.frontDataUrl.trim()
+        : '';
+    const validBack =
+      typeof params.backDataUrl === 'string' &&
+      params.backDataUrl.length <= MAX_CLOUD_KYC_DATA_URL_LENGTH &&
+      ALLOWED_KYC_IMAGE_DATA_URL_RE.test(params.backDataUrl.trim())
+        ? params.backDataUrl.trim()
+        : '';
+    if (validFront) nextMeta._frontDataUrl = validFront;
+    if (validBack) nextMeta._backDataUrl = validBack;
+
     if (params.kycSubmission !== undefined && params.kycSubmission !== null) {
-      patchBody.kyc_submission = preservedAuthHash
-        ? { ...params.kycSubmission, _authPasswordHash: preservedAuthHash }
-        : params.kycSubmission;
+      patchBody.kyc_submission = {
+        ...params.kycSubmission,
+        ...nextMeta,
+      };
     }
 
+    const patchUrl = `profiles?id=in.(${encodeURIComponent(encodeInFilter(idsToUpdate))})&select=id`;
     const patchRes = await supabaseRestFetch(
-      `profiles?id=in.(${encodeInFilter(idsToUpdate)})`,
+      patchUrl,
       {
         method: 'PATCH',
-        headers: { Prefer: 'return=minimal' },
+        headers: { Prefer: 'return=representation' },
         body: JSON.stringify(patchBody),
-      }
+      },
+      REST_KYC_TIMEOUT_MS
     );
-    return Boolean(patchRes && patchRes.ok);
+    if (patchRes && patchRes.ok) {
+      const updated = (await patchRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+      if (Array.isArray(updated) && updated.length > 0) return true;
+    }
+
+    // Fallback: retry per-row if multi-row IN patch timed out or returned 0 rows
+    let anyRowSaved = false;
+    for (const id of idsToUpdate) {
+      const singleRes = await supabaseRestFetch(
+        `profiles?id=eq.${encodeURIComponent(id)}&select=id`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: JSON.stringify(patchBody),
+        },
+        REST_KYC_TIMEOUT_MS
+      );
+      if (singleRes && singleRes.ok) {
+        const updated = (await singleRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (Array.isArray(updated) && updated.length > 0) anyRowSaved = true;
+      }
+    }
+    if (anyRowSaved) return true;
+
+    // Last resort: profile row didn't exist in Supabase yet — create it and patch KYC once
+    if (cleanId && cleanEmail) {
+      const created = await ensureUserProfileInSupabaseRest({
+        uid: cleanId,
+        email: cleanEmail,
+        deviceName: params.deviceName || undefined,
+        ipAddress: params.ipAddress || undefined,
+        skipInitialSelect: true,
+      }).catch(() => null);
+      if (created && typeof created.id === 'string' && created.id.trim()) {
+        const retryRes = await supabaseRestFetch(
+          `profiles?id=eq.${encodeURIComponent(created.id.trim())}&select=id`,
+          {
+            method: 'PATCH',
+            headers: { Prefer: 'return=representation' },
+            body: JSON.stringify(patchBody),
+          },
+          REST_KYC_TIMEOUT_MS
+        );
+        if (retryRes && retryRes.ok) {
+          const updated = (await retryRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+          if (Array.isArray(updated) && updated.length > 0) return true;
+        }
+      }
+    }
+    return false;
   } catch {
     return false;
   }

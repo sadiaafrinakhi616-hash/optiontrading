@@ -61,6 +61,8 @@ export interface StoredUser {
   country: string;
   phone: string;
   dateOfBirth: string;
+  deviceName?: string;
+  ipAddress?: string;
   createdAt: number;
   kycStatus: KycStatus;
   kycSubmission: KycSubmissionSummary | null;
@@ -470,6 +472,8 @@ export function createUser(params: {
   email: string;
   password: string;
   country?: string;
+  deviceName?: string;
+  ipAddress?: string;
 }): StoredUser {
   const user: StoredUser = {
     id: `usr-${crypto.randomUUID()}`,
@@ -480,6 +484,8 @@ export function createUser(params: {
     country: params.country?.trim().slice(0, 60) || 'United States',
     phone: '',
     dateOfBirth: '',
+    deviceName: params.deviceName?.trim().slice(0, 80) || '',
+    ipAddress: params.ipAddress?.trim().slice(0, 45) || '',
     createdAt: Date.now(),
     kycStatus: 'UNVERIFIED',
     kycSubmission: null,
@@ -509,9 +515,29 @@ export function setUserPassword(user: StoredUser, newPassword: string): StoredUs
 export function findOrCreateGoogleUser(params: {
   fullName?: string;
   email: string;
+  deviceName?: string;
+  ipAddress?: string;
 }): StoredUser {
   const existing = findUserByEmail(params.email);
   if (existing) {
+    let changed = false;
+    if (
+      params.deviceName &&
+      params.deviceName.trim() &&
+      existing.deviceName !== params.deviceName.trim().slice(0, 80)
+    ) {
+      existing.deviceName = params.deviceName.trim().slice(0, 80);
+      changed = true;
+    }
+    if (
+      params.ipAddress &&
+      params.ipAddress.trim() &&
+      existing.ipAddress !== params.ipAddress.trim().slice(0, 45)
+    ) {
+      existing.ipAddress = params.ipAddress.trim().slice(0, 45);
+      changed = true;
+    }
+    if (changed) saveUsersToDisk();
     return existing;
   }
   const fallbackName = params.email.split('@')[0] || 'Trader';
@@ -520,6 +546,8 @@ export function findOrCreateGoogleUser(params: {
     fullName: resolvedName.slice(0, 80),
     email: params.email,
     password: crypto.randomBytes(24).toString('hex'),
+    deviceName: params.deviceName,
+    ipAddress: params.ipAddress,
   });
 }
 
@@ -614,33 +642,66 @@ export function readKycFileForUser(
   user: StoredUser,
   slot: 'front' | 'back' | 'document'
 ): { buffer: Buffer; mime: string } | null {
-  if (!user.kycFiles || !user.kycSubmission) return null;
   const kycDir = getKycDir();
   const safeUserFolder = user.id.replace(/[^a-zA-Z0-9_-]/g, '');
   const userKycDir = path.resolve(kycDir, safeUserFolder);
   if (!userKycDir.startsWith(kycDir + path.sep)) return null;
 
-  const fileName =
-    slot === 'front'
+  const fileName = user.kycFiles
+    ? slot === 'front'
       ? user.kycFiles.frontFile
       : slot === 'back'
         ? user.kycFiles.backFile
-        : user.kycFiles.documentFile;
+        : user.kycFiles.documentFile
+    : undefined;
 
-  const mime =
-    slot === 'front'
+  const mime = user.kycSubmission
+    ? slot === 'front'
       ? user.kycSubmission.frontMime
       : slot === 'back'
         ? user.kycSubmission.backMime
-        : user.kycSubmission.documentMime;
+        : user.kycSubmission.documentMime
+    : undefined;
 
-  if (!fileName || !mime) return null;
-
-  const resolved = path.resolve(userKycDir, path.basename(fileName));
-  if (!resolved.startsWith(userKycDir + path.sep) || !fs.existsSync(resolved)) {
-    return null;
+  if (fileName && mime) {
+    const resolved = path.resolve(userKycDir, path.basename(fileName));
+    if (resolved.startsWith(userKycDir + path.sep) && fs.existsSync(resolved)) {
+      return { buffer: fs.readFileSync(resolved), mime };
+    }
   }
-  return { buffer: fs.readFileSync(resolved), mime };
+
+  // Fallback: scan user folder if file exists on disk without kycFiles pointer
+  if (fs.existsSync(userKycDir)) {
+    const prefix = slot === 'front' ? 'front-' : slot === 'back' ? 'back-' : 'doc-';
+    const matches = fs
+      .readdirSync(userKycDir)
+      .filter((name) => name.startsWith(prefix))
+      .map((name) => {
+        const full = path.resolve(userKycDir, name);
+        try {
+          return { name, full, mtime: fs.statSync(full).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { name: string; full: string; mtime: number } => Boolean(x))
+      .sort((a, b) => b.mtime - a.mtime);
+    const hit = matches[0];
+    if (hit && hit.full.startsWith(userKycDir + path.sep)) {
+      const ext = path.extname(hit.name).toLowerCase();
+      const inferredMime =
+        mime ||
+        (ext === '.png'
+          ? 'image/png'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.pdf'
+              ? 'application/pdf'
+              : 'image/jpeg');
+      return { buffer: fs.readFileSync(hit.full), mime: inferredMime };
+    }
+  }
+  return null;
 }
 
 export function applyKycRegistryToUser(
@@ -687,6 +748,8 @@ export interface CloudTraderImportItem {
   country?: string;
   phone?: string;
   dateOfBirth?: string;
+  deviceName?: string;
+  ipAddress?: string;
   createdAt?: number;
   kycStatus?: KycStatus;
   kycSubmission?: {
@@ -817,6 +880,8 @@ export function restoreOrMergeCloudTraders(
         country: (cu.country || 'United States').trim().slice(0, 60),
         phone: (cu.phone || '').trim().slice(0, 40),
         dateOfBirth: (cu.dateOfBirth || '').trim().slice(0, 20),
+        deviceName: (cu.deviceName || '').trim().slice(0, 80),
+        ipAddress: (cu.ipAddress || '').trim().slice(0, 45),
         createdAt:
           typeof cu.createdAt === 'number' && Number.isFinite(cu.createdAt)
             ? cu.createdAt
@@ -871,6 +936,14 @@ export function restoreOrMergeCloudTraders(
     }
     if (!existing.dateOfBirth && typeof cu.dateOfBirth === 'string' && cu.dateOfBirth.trim()) {
       existing.dateOfBirth = cu.dateOfBirth.trim().slice(0, 20);
+      userModified = true;
+    }
+    if (!existing.deviceName && typeof cu.deviceName === 'string' && cu.deviceName.trim()) {
+      existing.deviceName = cu.deviceName.trim().slice(0, 80);
+      userModified = true;
+    }
+    if (!existing.ipAddress && typeof cu.ipAddress === 'string' && cu.ipAddress.trim()) {
+      existing.ipAddress = cu.ipAddress.trim().slice(0, 45);
       userModified = true;
     }
 

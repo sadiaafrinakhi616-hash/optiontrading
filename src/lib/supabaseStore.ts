@@ -73,6 +73,8 @@ export interface CloudRestoredUser {
   country: string;
   phone: string;
   dateOfBirth: string;
+  deviceName?: string;
+  ipAddress?: string;
   createdAt: number;
   kycStatus: KycStatus;
   kycSubmission: KycSubmissionSummary | null;
@@ -380,6 +382,18 @@ export function profileRowToCloudRestoredUser(
       typeof raw.country === 'string' && raw.country.trim() ? raw.country.trim().slice(0, 60) : 'BD',
     phone: typeof raw.phone === 'string' ? raw.phone : '',
     dateOfBirth: typeof raw.date_of_birth === 'string' ? raw.date_of_birth : '',
+    deviceName:
+      raw.kyc_submission &&
+      typeof raw.kyc_submission === 'object' &&
+      typeof (raw.kyc_submission as Record<string, unknown>)._deviceName === 'string'
+        ? String((raw.kyc_submission as Record<string, unknown>)._deviceName).trim().slice(0, 80)
+        : '',
+    ipAddress:
+      raw.kyc_submission &&
+      typeof raw.kyc_submission === 'object' &&
+      typeof (raw.kyc_submission as Record<string, unknown>)._ipAddress === 'string'
+        ? String((raw.kyc_submission as Record<string, unknown>)._ipAddress).trim().slice(0, 45)
+        : '',
     createdAt: parseTimestampMs(raw.created_at) ?? Date.now(),
     kycStatus,
     kycSubmission,
@@ -3273,16 +3287,22 @@ export async function syncAdminUsersToSupabase(
         ? Array.from(new Set([...(prev?.depositedMethodIds ?? []), ...trader.depositedMethodIds])).slice(0, 20)
         : prev?.depositedMethodIds ?? [];
 
-      const prevAuthHash =
-        prevRow?.kyc_submission && typeof prevRow.kyc_submission === 'object'
-          ? (prevRow.kyc_submission as Record<string, unknown>)._authPasswordHash
-          : undefined;
+      const preservedMeta: Record<string, unknown> = {};
+      if (prevRow?.kyc_submission && typeof prevRow.kyc_submission === 'object') {
+        const prevSub = prevRow.kyc_submission as Record<string, unknown>;
+        for (const k of ['_authPasswordHash', '_deviceName', '_ipAddress', '_frontDataUrl', '_backDataUrl']) {
+          if (typeof prevSub[k] === 'string' && prevSub[k]) {
+            preservedMeta[k] = prevSub[k];
+          }
+        }
+      }
+      const hasMeta = Object.keys(preservedMeta).length > 0;
       const mergedKycSubmission = trader.kycSubmission
-        ? typeof prevAuthHash === 'string' && prevAuthHash
-          ? { ...trader.kycSubmission, _authPasswordHash: prevAuthHash }
+        ? hasMeta
+          ? { ...trader.kycSubmission, ...preservedMeta }
           : trader.kycSubmission
-        : typeof prevAuthHash === 'string' && prevAuthHash
-          ? { _authPasswordHash: prevAuthHash }
+        : hasMeta
+          ? preservedMeta
           : null;
 
       const { error } = await client.from('profiles').upsert(

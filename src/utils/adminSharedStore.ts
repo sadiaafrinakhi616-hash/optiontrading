@@ -187,6 +187,8 @@ export function mergeTraderFromCloudEmail(
     country?: string;
     phone?: string;
     dateOfBirth?: string;
+    deviceName?: string;
+    ipAddress?: string;
     createdAt?: number;
     kycStatus?: AdminTraderSummary['kycStatus'];
     kycSubmission?: AdminTraderSummary['kycSubmission'];
@@ -222,6 +224,8 @@ export function mergeTraderFromCloudEmail(
             ? 'VERIFIED'
             : base.kycStatus,
         kycSubmission: base.kycSubmission ?? other.kycSubmission ?? null,
+        deviceName: base.deviceName || other.deviceName || '',
+        ipAddress: base.ipAddress || other.ipAddress || '',
         liveTradesCount: Math.max(base.liveTradesCount, other.liveTradesCount),
         totalTradesCount: Math.max(base.totalTradesCount, other.totalTradesCount),
       });
@@ -245,6 +249,8 @@ export function mergeTraderFromCloudEmail(
         country: u.country || 'BD',
         phone: u.phone ?? '',
         dateOfBirth: u.dateOfBirth ?? '',
+        deviceName: u.deviceName ?? '',
+        ipAddress: u.ipAddress ?? '',
         createdAt: u.createdAt ?? Date.now(),
         activeMode: u.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
         demoBalance: typeof u.demoBalance === 'number' ? u.demoBalance : 10000,
@@ -292,6 +298,8 @@ export function mergeTraderFromCloudEmail(
       country: u.country || prev.country,
       phone: u.phone || prev.phone,
       dateOfBirth: u.dateOfBirth || prev.dateOfBirth,
+      deviceName: u.deviceName || prev.deviceName || '',
+      ipAddress: u.ipAddress || prev.ipAddress || '',
       activeMode: incomingIsBehindOnTrades ? prev.activeMode : (u.activeMode ?? prev.activeMode),
       demoBalance: nextDemo,
       liveBalance: nextLive,
