@@ -2266,10 +2266,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             return { err: 'Admin session expired. Please unlock Admin Panel again.' };
           }
           if (res.status >= 500) {
-            return { err: 'Server error while loading photo. Please retry.' };
+            return { err: `Server error (${res.status}) while loading photo. Please retry.` };
+          }
+          const payload = (await res.json().catch(() => null)) as {
+            reason?: string;
+            detail?: string;
+          } | null;
+          const reasonTag = payload?.detail
+            ? `${payload.reason || 'MISSING'} · ${payload.detail}`
+            : payload?.reason || '';
+          if (payload?.reason === 'NOT_CONFIGURED') {
+            return {
+              err: 'Cloud photo storage is not connected on this server (NOT_CONFIGURED).',
+            };
+          }
+          if (payload?.reason === 'NO_PROFILE_ROW') {
+            return {
+              err: 'User profile row not found in cloud database (NO_PROFILE_ROW).',
+            };
+          }
+          if (payload?.reason === 'PHOTO_INVALID_FORMAT') {
+            return {
+              err: 'Saved photo format is invalid (PHOTO_INVALID_FORMAT). Click "Set Unverified" and re-upload.',
+            };
+          }
+          if (payload?.reason === 'CLOUD_HTTP_ERROR' || payload?.reason === 'CLOUD_FETCH_ERROR') {
+            return {
+              err: `Cloud read failed (${reasonTag}). Please retry.`,
+            };
           }
           return {
-            err: 'Submitted before cloud photo backup (or image missing). Click "Set Unverified" so this user can re-upload.',
+            err: reasonTag
+              ? `Photo not found in cloud backup (${reasonTag}). Click "Set Unverified" so this user can re-upload.`
+              : 'Submitted before cloud photo backup (or image missing). Click "Set Unverified" so this user can re-upload.',
           };
         }
         const blob = await res.blob();

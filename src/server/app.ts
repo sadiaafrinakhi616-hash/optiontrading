@@ -211,6 +211,7 @@ import {
   fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchAdminSecurityFromSupabaseRest,
   fetchDailyLeaderboardFromSupabaseRest,
+  fetchKycFileDetailedFromSupabaseRest,
   fetchKycFileFromSupabaseRest,
   fetchPaymentMethodsFromSupabaseRest,
   fetchPlatformSettingsFromSupabaseRest,
@@ -230,6 +231,7 @@ import {
   syncAllPaymentMethodsToSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
+  updateTraderKycDetailedInSupabaseRest,
   updateTraderKycInSupabaseRest,
 } from './supabaseRest.ts';
 import {
@@ -3012,6 +3014,7 @@ export async function createBrokerApp(
         back: parsed.back,
       });
       let kycCloudSaved = !isServerSupabaseConfigured();
+      let kycCloudReason = isServerSupabaseConfigured() ? 'UNKNOWN' : 'NOT_CONFIGURED';
       if (isServerSupabaseConfigured()) {
         const verifyMeta = resolveRequestClientMeta(req);
         const effectiveDevice =
@@ -3031,7 +3034,7 @@ export async function createBrokerApp(
         if (metaChanged) saveUsersToDisk();
         const frontDataUrl = `data:${parsed.front.mime};base64,${parsed.front.buffer.toString('base64')}`;
         const backDataUrl = `data:${parsed.back.mime};base64,${parsed.back.buffer.toString('base64')}`;
-        kycCloudSaved = await updateTraderKycInSupabaseRest({
+        const cloudResult = await updateTraderKycDetailedInSupabaseRest({
           userId: user.id,
           email: user.email,
           kycStatus: 'PENDING_REVIEW',
@@ -3040,9 +3043,17 @@ export async function createBrokerApp(
           backDataUrl,
           deviceName: effectiveDevice || undefined,
           ipAddress: effectiveIp || undefined,
-        }).catch(() => false);
+        }).catch(() => ({ ok: false, reason: 'EXCEPTION' }));
+        kycCloudSaved = cloudResult.ok;
+        kycCloudReason = cloudResult.reason;
+        if (!cloudResult.ok) {
+          console.error('[kyc-upload] Cloud backup failed:', {
+            userId: user.id,
+            reason: cloudResult.reason,
+          });
+        }
       }
-      res.status(201).json({ user: updatedUser, kycCloudSaved });
+      res.status(201).json({ user: updatedUser, kycCloudSaved, kycCloudReason });
     } catch {
       res.status(500).json({ error: 'Unable to save verification documents.' });
     }
@@ -5358,15 +5369,32 @@ export async function createBrokerApp(
         findUserById(req.params.id) ?? (emailHint ? findUserByEmail(emailHint) : undefined);
     }
     let file = targetUser ? readKycFileForUser(targetUser, slot) : null;
-    if (!file && (slot === 'front' || slot === 'back') && isServerSupabaseConfigured()) {
-      file = await fetchKycFileFromSupabaseRest(
-        req.params.id,
-        targetUser?.email || emailHint,
-        slot
-      ).catch(() => null);
+    let cloudReason: string | undefined;
+    let cloudDetail: string | undefined;
+    if (!file && (slot === 'front' || slot === 'back')) {
+      if (isServerSupabaseConfigured()) {
+        const fetched = await fetchKycFileDetailedFromSupabaseRest(
+          req.params.id,
+          targetUser?.email || emailHint,
+          slot
+        ).catch(() => ({
+          file: null,
+          reason: 'CLOUD_FETCH_ERROR' as const,
+          detail: undefined as string | undefined,
+        }));
+        file = fetched.file;
+        cloudReason = fetched.reason;
+        cloudDetail = fetched.detail;
+      } else {
+        cloudReason = 'NOT_CONFIGURED';
+      }
     }
     if (!file) {
-      res.status(404).json({ error: targetUser ? 'KYC document not found.' : 'Trader not found.' });
+      res.status(404).json({
+        error: targetUser ? 'KYC document not found.' : 'Trader not found.',
+        reason: cloudReason ?? 'LOCAL_MISSING',
+        ...(cloudDetail ? { detail: cloudDetail } : {}),
+      });
       return;
     }
     res.setHeader('Content-Type', file.mime);

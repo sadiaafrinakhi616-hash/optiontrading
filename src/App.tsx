@@ -5114,6 +5114,7 @@ export default function App() {
       error?: string;
       user?: UserProfile;
       kycCloudSaved?: boolean;
+      kycCloudReason?: string;
     }>(res, 'Failed to submit ID verification.');
     if (!parsed.ok || !parsed.data?.user) {
       throw new Error(parsed.error ?? 'Failed to submit ID verification.');
@@ -5121,7 +5122,7 @@ export default function App() {
     const updatedUser = parsed.data.user;
     setUser(updatedUser);
     if (getSupabaseConfig().configured && parsed.data.kycCloudSaved === false) {
-      await saveKycRegistryToSupabase({
+      const fallbackSaved = await saveKycRegistryToSupabase({
         userId: updatedUser.id,
         email: updatedUser.email,
         kycStatus: updatedUser.kycStatus,
@@ -5134,7 +5135,12 @@ export default function App() {
         hasDocumentFile: updatedUser.kycSubmission?.hasDocumentFile,
         frontMime: updatedUser.kycSubmission?.frontMime,
         backMime: updatedUser.kycSubmission?.backMime,
+        frontDataUrl: params.frontPhotoDataUrl,
+        backDataUrl: params.backPhotoDataUrl,
       }).catch(() => false);
+      if (!fallbackSaved) {
+        console.warn('[kyc-upload] Both server and browser cloud photo backups failed:', parsed.data.kycCloudReason);
+      }
     }
     setAdminTraders((prev) =>
       mergeTraderFromCloudEmail(prev, [

@@ -3346,11 +3346,19 @@ export async function saveKycRegistryToSupabase(params: {
   hasDocumentFile?: boolean;
   frontMime?: string;
   backMime?: string;
+  frontDataUrl?: string;
+  backDataUrl?: string;
 }): Promise<boolean> {
   const client = getSupabaseClient();
   const cleanId = typeof params.userId === 'string' ? params.userId.trim() : '';
   const cleanEmail = normalizeEmail(params.email);
   if (!client || (!cleanId && !cleanEmail)) return false;
+
+  const isSafeKycImage = (url?: string): url is string =>
+    typeof url === 'string' &&
+    url.length > 0 &&
+    url.length <= 1_150_000 &&
+    /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(url.trim());
 
   try {
     const resolved = await resolveProfileRows(client, {
@@ -3378,6 +3386,8 @@ export async function saveKycRegistryToSupabase(params: {
         : {}),
       ...(params.frontMime ? { frontMime: params.frontMime } : {}),
       ...(params.backMime ? { backMime: params.backMime } : {}),
+      ...(isSafeKycImage(params.frontDataUrl) ? { _frontDataUrl: params.frontDataUrl.trim() } : {}),
+      ...(isSafeKycImage(params.backDataUrl) ? { _backDataUrl: params.backDataUrl.trim() } : {}),
       submittedAt:
         typeof prevSub.submittedAt === 'number'
           ? prevSub.submittedAt
