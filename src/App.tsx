@@ -1497,9 +1497,9 @@ export default function App() {
     }
   }, [applySettingsWithTimestamp]);
 
-  const refreshWalletRequests = useCallback(async () => {
+  const refreshWalletRequests = useCallback(async (fresh = false) => {
     try {
-      const res = await apiFetch('/api/wallet/requests');
+      const res = await apiFetch(fresh ? '/api/wallet/requests?fresh=1' : '/api/wallet/requests');
       const parsed = await parseApiResponse<{
         deposits?: CryptoDepositRequest[];
         withdrawals?: CryptoWithdrawalRequest[];
@@ -2621,7 +2621,9 @@ export default function App() {
                     const shouldShowHydrationLoader =
                       !hasHydratedUserAccountRef.current && !currentUserRef.current;
                     currentUserRef.current = googleParsed.data.user;
-                    applyInitialAccountHint(googleParsed.data.user, googleParsed.data.state);
+                    if (!getSupabaseConfig().configured) {
+                      applyInitialAccountHint(googleParsed.data.user, googleParsed.data.state);
+                    }
                     if (shouldShowHydrationLoader) {
                       setIsHydratingAccount(true);
                     }
@@ -4889,14 +4891,30 @@ export default function App() {
         setWithdrawModalOpen(false);
         setDepositModalOpen(true);
         void refreshPaymentMethods();
-        void refreshWalletRequests();
+        void refreshWalletRequests(true);
+        if (getSupabaseConfig().configured && currentUserRef.current) {
+          void refreshLiveStateFromSupabase();
+        }
         return;
       }
       if (tab === 'withdraw') {
         setDepositModalOpen(false);
         setWithdrawModalOpen(true);
         void refreshPaymentMethods();
-        void refreshWalletRequests();
+        void refreshWalletRequests(true);
+        if (getSupabaseConfig().configured && currentUserRef.current) {
+          void refreshLiveStateFromSupabase();
+        }
+        return;
+      }
+      if (tab === 'transactions') {
+        setAuthNotice(null);
+        setSettingsOpen(false);
+        setActiveTab(tab);
+        void refreshWalletRequests(true);
+        if (getSupabaseConfig().configured && currentUserRef.current) {
+          void refreshLiveStateFromSupabase();
+        }
         return;
       }
       if (tab === 'leaderboard') {
@@ -4925,7 +4943,15 @@ export default function App() {
       setSettingsOpen(false);
       setActiveTab(tab);
     },
-    [activeTab, handleNavigateProfile, leaderboardOpen, refreshAccountState, refreshWalletRequests]
+    [
+      activeTab,
+      handleNavigateProfile,
+      leaderboardOpen,
+      refreshAccountState,
+      refreshLiveStateFromSupabase,
+      refreshPaymentMethods,
+      refreshWalletRequests,
+    ]
   );
 
   const saveAccountIfRemembered = useCallback(
@@ -6311,6 +6337,7 @@ export default function App() {
     const parsed = await parseApiResponse<{
       error?: string;
       request?: CryptoDepositRequest;
+      transaction?: WalletTransaction;
       state?: AccountState;
     }>(res, 'Deposit submission failed.');
     if (!parsed.ok || !parsed.data?.request) {
@@ -6324,6 +6351,25 @@ export default function App() {
       } else {
         applyAccountState(parsed.data.state);
       }
+    }
+    if (parsed.data.transaction) {
+      const submittedTx = parsed.data.transaction;
+      liveLedgerRef.current = {
+        ...liveLedgerRef.current,
+        transactions: mergeWalletTransactionsById(
+          [submittedTx],
+          liveLedgerRef.current.transactions,
+          250,
+          120
+        ),
+      };
+      setAccount((prev) => {
+        if (prev.accountMode !== 'LIVE') return prev;
+        const nextTxs = mergeWalletTransactionsById([submittedTx], prev.transactions, 250, 120);
+        const updated = { ...prev, transactions: nextTxs };
+        accountRef.current = updated;
+        return updated;
+      });
     }
     setRecentDeposits((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
     showToast('success', 'Deposit request submitted for review.');
@@ -7127,16 +7173,12 @@ export default function App() {
 
           {activeTab === 'transactions' && (
             <TransactionsView
-              transactions={
-                account.accountMode === 'LIVE'
-                  ? reconcileTransactionsWithWalletRequests(
-                      account.transactions,
-                      recentDeposits,
-                      recentWithdrawals,
-                      account.liveBalance
-                    )
-                  : account.transactions
-              }
+              transactions={reconcileTransactionsWithWalletRequests(
+                account.transactions,
+                recentDeposits,
+                recentWithdrawals,
+                account.liveBalance
+              )}
               dailyBalances={account.accountMode === 'LIVE' ? effectiveDailyBalances : []}
             />
           )}

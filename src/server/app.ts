@@ -1846,8 +1846,15 @@ export async function createBrokerApp(
   let lastCloudAdminHydrationAt = 0;
   const kycRegistryCheckTimestamps = new Map<string, number>();
 
-  async function hydratePlatformFromCloud(force = false): Promise<void> {
+  async function hydratePlatformFromCloud(
+    force = false,
+    options?: { adminMaxAgeMs?: number }
+  ): Promise<void> {
     const now = Date.now();
+    const adminMaxAge =
+      typeof options?.adminMaxAgeMs === 'number' && options.adminMaxAgeMs >= 0
+        ? options.adminMaxAgeMs
+        : 600_000;
     const publicFresh =
       !force &&
       (cloudHydratedOnce
@@ -1856,8 +1863,8 @@ export async function createBrokerApp(
     const adminFresh =
       !force &&
       (cloudAdminHydratedOnce
-        ? now - lastCloudAdminHydrationAt < 600_000
-        : lastCloudAdminHydrationAt > 0 && now - lastCloudAdminHydrationAt < 600_000);
+        ? now - lastCloudAdminHydrationAt < adminMaxAge
+        : lastCloudAdminHydrationAt > 0 && now - lastCloudAdminHydrationAt < adminMaxAge);
     if (publicFresh && adminFresh) {
       return;
     }
@@ -4056,8 +4063,9 @@ export async function createBrokerApp(
   });
 
   app.get('/api/wallet/requests', async (req, res) => {
+    const forceFresh = req.query.fresh === '1';
     await Promise.all([
-      hydratePlatformFromCloud(),
+      hydratePlatformFromCloud(forceFresh, { adminMaxAgeMs: 15_000 }),
       hydrateAuthenticatedUserFromHeaders(req),
     ]);
     const ctx = getActiveAccountContext(req);
@@ -4185,6 +4193,7 @@ export async function createBrokerApp(
     touchUserLedger(ctx.account);
     ctx.persist();
 
+    let supabaseSynced = false;
     if (ctx.user && isServerSupabaseConfigured()) {
       const targetUid =
         verifiedFirebaseRequestAuth.get(req)?.uid ||
@@ -4195,8 +4204,8 @@ export async function createBrokerApp(
         getRequestsForUser(ctx.user.id, ctx.user.email).deposits,
         ctx.account.live.transactions
       );
-      const walletSyncPromise = Promise.all([
-        syncWalletRequestToSupabaseRest(depositReq, 'DEPOSIT'),
+      const [walletOk] = await Promise.all([
+        syncWalletRequestToSupabaseRest(depositReq, 'DEPOSIT', { insertOnly: true }).catch(() => false),
         syncUserSessionStateInSupabaseRest({
           uid: targetUid,
           email: ctx.user.email,
@@ -4207,19 +4216,16 @@ export async function createBrokerApp(
           depositedMethodIds,
           ledgerUpdatedAt: ctx.account.ledgerUpdatedAt ?? Date.now(),
           lastSeenAt: Date.now(),
-        }),
+        }).catch(() => false),
       ]);
-      if (isServerless) {
-        await walletSyncPromise.catch(() => false);
-      } else {
-        void walletSyncPromise.catch(() => false);
-      }
+      supabaseSynced = Boolean(walletOk);
     }
 
     res.status(201).json({
       request: depositReq,
       transaction: tx,
       state: toAccountState(ctx.account, ctx.label),
+      supabaseSynced,
     });
   });
 
@@ -4446,7 +4452,7 @@ export async function createBrokerApp(
         liveBalance: ctx.account.live.balance,
       }),
       isServerSupabaseConfigured()
-        ? syncWalletRequestToSupabaseRest(withdrawalReq, 'WITHDRAWAL').catch(() => false)
+        ? syncWalletRequestToSupabaseRest(withdrawalReq, 'WITHDRAWAL', { insertOnly: true }).catch(() => false)
         : Promise.resolve(false),
     ]);
 
@@ -5586,8 +5592,12 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/deposits/:id/approve', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
-    const pendingDep = getAllAdminRequests().deposits.find((d) => d.id === req.params.id);
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    let pendingDep = getAllAdminRequests().deposits.find((d) => d.id === req.params.id);
+    if (!pendingDep && isServerSupabaseConfigured()) {
+      await hydratePlatformFromCloud(true);
+      pendingDep = getAllAdminRequests().deposits.find((d) => d.id === req.params.id);
+    }
     if (pendingDep && pendingDep.userId !== 'guest' && isServerSupabaseConfigured()) {
       const targetBefore =
         findUserById(pendingDep.userId) ?? findUserByEmail(pendingDep.userEmail);
@@ -5654,12 +5664,13 @@ export async function createBrokerApp(
       withdrawals: [],
     })[0];
     let supabaseCreditOk = false;
+    let supabaseWalletSyncOk = false;
     let supabaseBalance: number | undefined;
     if (isServerSupabaseConfigured()) {
       const targetUid = targetUser
         ? userFirebaseUidByEmail.get(canonicalizeEmail(targetUser.email)) || targetUser.id
         : result.request.userId;
-      const [, deltaRes] = await Promise.all([
+      const [walletOk, deltaRes] = await Promise.all([
         syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT').catch(() => false),
         targetUid && targetUid !== 'guest'
           ? applyWalletDeltaInSupabaseRest({
@@ -5672,6 +5683,7 @@ export async function createBrokerApp(
             }).catch(() => ({ ok: false as const }))
           : Promise.resolve({ ok: false as const }),
       ]);
+      supabaseWalletSyncOk = Boolean(walletOk);
       if (deltaRes && deltaRes.ok) {
         supabaseCreditOk = true;
         if (typeof deltaRes.newBalance === 'number' && Number.isFinite(deltaRes.newBalance)) {
@@ -5695,12 +5707,16 @@ export async function createBrokerApp(
       emailNotification,
       emailOutbox: getAdminEmailOutbox(),
       supabaseCreditOk,
+      supabaseWalletSyncOk,
       ...(supabaseBalance !== undefined ? { supabaseBalance } : {}),
     });
   });
 
   app.post('/api/admin/deposits/:id/reject', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    if (!getAllAdminRequests().deposits.some((d) => d.id === req.params.id) && isServerSupabaseConfigured()) {
+      await hydratePlatformFromCloud(true);
+    }
     const result = reviewDepositRequest({
       requestId: req.params.id,
       decision: 'REJECTED',
@@ -5723,13 +5739,11 @@ export async function createBrokerApp(
       deposits: [result.request],
       withdrawals: [],
     })[0];
+    let supabaseWalletSyncOk = false;
     if (isServerSupabaseConfigured()) {
-      const reviewSyncPromise = syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT');
-      if (isServerless) {
-        await reviewSyncPromise.catch(() => false);
-      } else {
-        void reviewSyncPromise.catch(() => false);
-      }
+      supabaseWalletSyncOk = Boolean(
+        await syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT').catch(() => false)
+      );
     }
     res.json({
       request: result.request,
@@ -5737,11 +5751,15 @@ export async function createBrokerApp(
       deposits: getAllAdminRequests().deposits,
       exportTrader,
       exportWalletRequest,
+      supabaseWalletSyncOk,
     });
   });
 
   app.post('/api/admin/withdrawals/:id/approve', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    if (!getAllAdminRequests().withdrawals.some((w) => w.id === req.params.id) && isServerSupabaseConfigured()) {
+      await hydratePlatformFromCloud(true);
+    }
     const result = reviewWithdrawalRequest({
       requestId: req.params.id,
       decision: 'APPROVED',
@@ -5774,13 +5792,11 @@ export async function createBrokerApp(
       deposits: [],
       withdrawals: [result.request],
     })[0];
+    let supabaseWalletSyncOk = false;
     if (isServerSupabaseConfigured()) {
-      const reviewSyncPromise = syncWalletRequestToSupabaseRest(result.request, 'WITHDRAWAL');
-      if (isServerless) {
-        await reviewSyncPromise.catch(() => false);
-      } else {
-        void reviewSyncPromise.catch(() => false);
-      }
+      supabaseWalletSyncOk = Boolean(
+        await syncWalletRequestToSupabaseRest(result.request, 'WITHDRAWAL').catch(() => false)
+      );
     }
     res.json({
       request: result.request,
@@ -5791,12 +5807,17 @@ export async function createBrokerApp(
       exportWalletRequest,
       emailNotification,
       emailOutbox: getAdminEmailOutbox(),
+      supabaseWalletSyncOk,
     });
   });
 
   app.post('/api/admin/withdrawals/:id/reject', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud();
-    const pendingWd = getAllAdminRequests().withdrawals.find((w) => w.id === req.params.id);
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    let pendingWd = getAllAdminRequests().withdrawals.find((w) => w.id === req.params.id);
+    if (!pendingWd && isServerSupabaseConfigured()) {
+      await hydratePlatformFromCloud(true);
+      pendingWd = getAllAdminRequests().withdrawals.find((w) => w.id === req.params.id);
+    }
     if (pendingWd && pendingWd.userId !== 'guest' && isServerSupabaseConfigured()) {
       const targetBefore =
         findUserById(pendingWd.userId) ?? findUserByEmail(pendingWd.userEmail);
@@ -5842,13 +5863,16 @@ export async function createBrokerApp(
       deposits: [],
       withdrawals: [result.request],
     })[0];
+    let supabaseWalletSyncOk = false;
+    let supabaseRefundOk = false;
+    let supabaseBalance: number | undefined;
     if (isServerSupabaseConfigured()) {
       const targetUid = targetRejectWdUser
         ? userFirebaseUidByEmail.get(canonicalizeEmail(targetRejectWdUser.email)) ||
           targetRejectWdUser.id
         : result.request.userId;
-      const reviewSyncPromise = Promise.all([
-        syncWalletRequestToSupabaseRest(result.request, 'WITHDRAWAL'),
+      const [walletOk, deltaRes] = await Promise.all([
+        syncWalletRequestToSupabaseRest(result.request, 'WITHDRAWAL').catch(() => false),
         targetUid && targetUid !== 'guest'
           ? applyWalletDeltaInSupabaseRest({
               uid: targetUid,
@@ -5857,10 +5881,21 @@ export async function createBrokerApp(
               displayName: result.request.userName,
               country: targetRejectWdUser?.country ?? 'BD',
               idempotencyKey: `withdraw_reject_refund:${result.request.id}`,
-            })
-          : Promise.resolve({ ok: false }),
+            }).catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
       ]);
-      await reviewSyncPromise.catch(() => false);
+      supabaseWalletSyncOk = Boolean(walletOk);
+      if (deltaRes && deltaRes.ok) {
+        supabaseRefundOk = true;
+        if (typeof deltaRes.newBalance === 'number' && Number.isFinite(deltaRes.newBalance)) {
+          supabaseBalance = Math.max(0, Math.round(deltaRes.newBalance * 100) / 100);
+          if (targetRejectWdUser) {
+            targetRejectWdUser.account.live.balance = supabaseBalance;
+            touchUserLedger(targetRejectWdUser.account);
+            saveUsersToDisk();
+          }
+        }
+      }
     }
     res.json({
       request: result.request,
@@ -5869,6 +5904,9 @@ export async function createBrokerApp(
       traders: getAdminRegisteredTraders(),
       exportTrader,
       exportWalletRequest,
+      supabaseWalletSyncOk,
+      supabaseRefundOk,
+      ...(supabaseBalance !== undefined ? { supabaseBalance } : {}),
     });
   });
 

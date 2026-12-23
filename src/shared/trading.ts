@@ -1822,25 +1822,40 @@ function getTxStatusRank(status: TransactionStatus): number {
   return status === 'COMPLETED' || status === 'REJECTED' ? 2 : 1;
 }
 
+function getWalletTxDedupeKey(tx: WalletTransaction): string {
+  if (tx.requestId && (tx.type === 'DEPOSIT' || tx.type === 'WITHDRAWAL')) {
+    const noteLower = (tx.note || '').toLowerCase();
+    const assetLower = (tx.methodOrAsset || '').toLowerCase();
+    const isRefundTx =
+      tx.type === 'DEPOSIT' &&
+      (noteLower.includes('refund') || assetLower.includes('refund'));
+    if (!isRefundTx) {
+      return `req:${tx.type}:${tx.requestId}`;
+    }
+  }
+  return `id:${tx.id}`;
+}
+
 export function mergeWalletTransactionsById(
   primary: readonly WalletTransaction[],
   secondary: readonly WalletTransaction[],
   maxTradeEntries = 250,
   maxFinancialEntries = 120
 ): WalletTransaction[] {
-  const byId = new Map<string, WalletTransaction>();
+  const byKey = new Map<string, WalletTransaction>();
   const ingest = (tx: WalletTransaction, preferIncoming: boolean) => {
     if (!tx || !tx.id) return;
-    const existing = byId.get(tx.id);
+    const dedupeKey = getWalletTxDedupeKey(tx);
+    const existing = byKey.get(dedupeKey);
     if (!existing) {
-      byId.set(tx.id, tx);
+      byKey.set(dedupeKey, tx);
       return;
     }
     if (isFinancialWalletTransaction(tx) || isFinancialWalletTransaction(existing)) {
       const existingRank = getTxStatusRank(existing.status);
       const incomingRank = getTxStatusRank(tx.status);
       if (incomingRank > existingRank) {
-        byId.set(tx.id, {
+        byKey.set(dedupeKey, {
           ...existing,
           ...tx,
           balanceAfter:
@@ -1855,7 +1870,7 @@ export function mergeWalletTransactionsById(
         return;
       }
       if (incomingRank < existingRank) {
-        byId.set(tx.id, {
+        byKey.set(dedupeKey, {
           ...tx,
           ...existing,
           balanceAfter:
@@ -1871,7 +1886,7 @@ export function mergeWalletTransactionsById(
       }
       const winner = preferIncoming ? tx : existing;
       const loser = preferIncoming ? existing : tx;
-      byId.set(tx.id, {
+      byKey.set(dedupeKey, {
         ...loser,
         ...winner,
         balanceAfter:
@@ -1887,7 +1902,7 @@ export function mergeWalletTransactionsById(
     }
 
     if (preferIncoming) {
-      byId.set(tx.id, tx);
+      byKey.set(dedupeKey, tx);
     }
   };
 
@@ -1895,7 +1910,7 @@ export function mergeWalletTransactionsById(
   for (const tx of primary) ingest(tx, true);
 
   return capTransactionsPreservingWalletHistory(
-    Array.from(byId.values()),
+    Array.from(byKey.values()),
     maxTradeEntries,
     maxFinancialEntries
   );

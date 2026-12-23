@@ -3079,6 +3079,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         emailNotification?: { deliveryMode?: string } | null;
         emailOutbox?: EmailOutboxEntry[];
         supabaseCreditOk?: boolean;
+        supabaseWalletSyncOk?: boolean;
         supabaseBalance?: number;
       }>(res, `Failed to ${action} deposit.`);
       if (data.volumeStats) setStats(data.volumeStats);
@@ -3087,10 +3088,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (data.affiliates) applyAffiliateOverview(data.affiliates);
       if (Array.isArray(data.emailOutbox)) setEmailOutbox(data.emailOutbox);
       let cloudCreditVerified = Boolean(data.supabaseCreditOk);
+      let cloudWalletVerified = Boolean(data.supabaseWalletSyncOk);
+      let confirmedNewBalance: number | undefined =
+        typeof data.supabaseBalance === 'number' && Number.isFinite(data.supabaseBalance)
+          ? data.supabaseBalance
+          : undefined;
       if (isCloudAdmin) {
         const cloudTasks: Promise<unknown>[] = [];
-        if (data.exportWalletRequest) {
-          cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
+        const walletBackup: AdminWalletRequestBackupInput | null =
+          data.exportWalletRequest ??
+          (data.request
+            ? {
+                id: data.request.id,
+                requestKind: 'DEPOSIT',
+                userId: data.request.userId,
+                userName: data.request.userName,
+                userEmail: data.request.userEmail,
+                methodId: data.request.methodId,
+                network: data.request.network,
+                addressOrWallet: data.request.walletAddress,
+                amount: data.request.amount,
+                txHash: data.request.txHash,
+                promoCode: data.request.promoCode,
+                bonusPercent: data.request.bonusPercent,
+                bonusAmount: data.request.bonusAmount,
+                status: data.request.status,
+                reviewNote: data.request.reviewNote,
+                createdAt: data.request.createdAt,
+                reviewedAt: data.request.reviewedAt,
+              }
+            : null);
+        if (walletBackup && !data.supabaseWalletSyncOk) {
+          cloudTasks.push(
+            syncWalletRequestsToSupabase([walletBackup]).then((syncRes) => {
+              if (syncRes.ok) cloudWalletVerified = true;
+              return syncRes;
+            })
+          );
         }
         if (action === 'approve' && data.request && !data.supabaseCreditOk) {
           const totalCredited =
@@ -3109,6 +3143,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }).then((newBal) => {
                 if (typeof newBal === 'number' && Number.isFinite(newBal)) {
                   cloudCreditVerified = true;
+                  confirmedNewBalance = Math.max(0, Math.round(newBal * 100) / 100);
                 }
                 return newBal;
               })
@@ -3122,13 +3157,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudTasks.push(
             syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
-              liveBalance:
-                typeof data.supabaseBalance === 'number'
-                  ? data.supabaseBalance
-                  : data.exportTrader.liveBalance,
+              liveBalance: confirmedNewBalance ?? data.exportTrader.liveBalance,
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
               depositedMethodIds: data.exportTrader.depositedMethodIds,
-              depositRequest: data.request,
               skipLiveBalanceOverwrite: true,
             })
           );
@@ -3141,6 +3172,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           await Promise.all(cloudTasks);
           setCloudLastSyncedAt(Date.now());
         }
+        if (confirmedNewBalance !== undefined && data.request) {
+          const targetEmailLower = (data.exportTrader?.email || data.request.userEmail || '').toLowerCase();
+          const targetId = data.exportTrader?.id || data.request.userId;
+          setTraders((prev) =>
+            prev.map((t) =>
+              t.id === targetId || (targetEmailLower && t.email.toLowerCase() === targetEmailLower)
+                ? { ...t, liveBalance: confirmedNewBalance! }
+                : t
+            )
+          );
+        }
       }
       await onWalletUpdated();
       if (action === 'approve') {
@@ -3152,19 +3194,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setActionErr(
             `Deposit ${amtText} marked approved on server, but Supabase balance update failed. Please check user balance and Supabase SQL permissions.`
           );
+        } else if (isCloudAdmin && !cloudWalletVerified) {
+          setActionErr(
+            `Deposit ${amtText} credited, but Supabase deposit status update failed. Click Sync Cloud or retry to keep history in sync.`
+          );
         } else {
           const emailSuffix =
             data.emailNotification?.deliveryMode === 'SENT'
               ? `"${amtText} deposit complete" email sent to user Gmail.`
               : `"${amtText} deposit complete" email logged in Email & OTP Alerts.`;
           const balSuffix =
-            typeof data.supabaseBalance === 'number'
-              ? ` New Live Balance: ${formatEmailDollarAmount(data.supabaseBalance)}.`
+            confirmedNewBalance !== undefined
+              ? ` New Live Balance: ${formatEmailDollarAmount(confirmedNewBalance)}.`
               : '';
           setActionMsg(`Deposit approved & credited to Live Balance.${balSuffix} ${emailSuffix}`);
         }
       } else {
-        setActionMsg('Deposit request rejected.');
+        if (isCloudAdmin && !cloudWalletVerified) {
+          setActionErr('Deposit rejected on server, but Supabase status sync failed.');
+        } else {
+          setActionMsg('Deposit request rejected.');
+        }
       }
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Deposit action failed.');
@@ -3198,39 +3248,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         exportWalletRequest?: AdminWalletRequestBackupInput | null;
         emailNotification?: { deliveryMode?: string } | null;
         emailOutbox?: EmailOutboxEntry[];
+        supabaseWalletSyncOk?: boolean;
+        supabaseRefundOk?: boolean;
+        supabaseBalance?: number;
       }>(res, `Failed to ${action} withdrawal.`);
       if (data.volumeStats) setStats(data.volumeStats);
       if (data.withdrawals) setWithdrawals(data.withdrawals);
       if (data.traders) setTraders(data.traders);
       if (Array.isArray(data.emailOutbox)) setEmailOutbox(data.emailOutbox);
+      let cloudWalletVerified = Boolean(data.supabaseWalletSyncOk);
+      let cloudRefundVerified = Boolean(data.supabaseRefundOk);
+      let confirmedNewBalance: number | undefined =
+        typeof data.supabaseBalance === 'number' && Number.isFinite(data.supabaseBalance)
+          ? data.supabaseBalance
+          : undefined;
       if (isCloudAdmin) {
         const cloudTasks: Promise<unknown>[] = [];
-        if (data.exportWalletRequest) {
-          cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
+        const walletBackup: AdminWalletRequestBackupInput | null =
+          data.exportWalletRequest ??
+          (data.request
+            ? {
+                id: data.request.id,
+                requestKind: 'WITHDRAWAL',
+                userId: data.request.userId,
+                userName: data.request.userName,
+                userEmail: data.request.userEmail,
+                methodId: data.request.methodId,
+                network: data.request.network,
+                addressOrWallet: data.request.destinationAddress,
+                amount: data.request.amount,
+                status: data.request.status,
+                reviewNote: data.request.reviewNote,
+                createdAt: data.request.createdAt,
+                reviewedAt: data.request.reviewedAt,
+              }
+            : null);
+        if (walletBackup && !data.supabaseWalletSyncOk) {
+          cloudTasks.push(
+            syncWalletRequestsToSupabase([walletBackup]).then((syncRes) => {
+              if (syncRes.ok) cloudWalletVerified = true;
+              return syncRes;
+            })
+          );
         }
-        if (data.exportTrader) {
-          if (action === 'reject' && data.request) {
+        if (action === 'reject' && data.request && !data.supabaseRefundOk) {
+          const refundUid = data.exportTrader?.id || data.request.userId;
+          const refundEmail = data.exportTrader?.email || data.request.userEmail;
+          if (refundUid && refundUid !== 'guest') {
             cloudTasks.push(
               applyWalletDeltaToSupabaseUser({
-                uid: data.exportTrader.id,
-                email: data.exportTrader.email,
+                uid: refundUid,
+                email: refundEmail,
                 deltaUsd: data.request.amount,
-                displayName: data.exportTrader.fullName,
-                country: data.exportTrader.country,
+                displayName: data.exportTrader?.fullName || data.request.userName,
+                country: data.exportTrader?.country || 'BD',
                 idempotencyKey: `withdraw_reject_refund:${data.request.id}`,
+              }).then((newBal) => {
+                if (typeof newBal === 'number' && Number.isFinite(newBal)) {
+                  cloudRefundVerified = true;
+                  confirmedNewBalance = Math.max(0, Math.round(newBal * 100) / 100);
+                }
+                return newBal;
               })
             );
           }
+        }
+        if (data.exportTrader) {
           cloudTasks.push(
             syncAdminUsersToSupabase([data.exportTrader], { skipLiveBalanceOverwrite: true })
           );
           cloudTasks.push(
             syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
-              liveBalance: data.exportTrader.liveBalance,
+              liveBalance: confirmedNewBalance ?? data.exportTrader.liveBalance,
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
               depositedMethodIds: data.exportTrader.depositedMethodIds,
-              withdrawalRequest: data.request,
               skipLiveBalanceOverwrite: true,
             })
           );
@@ -3239,16 +3331,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           await Promise.all(cloudTasks);
           setCloudLastSyncedAt(Date.now());
         }
+        if (confirmedNewBalance !== undefined && data.request) {
+          const targetEmailLower = (data.exportTrader?.email || data.request.userEmail || '').toLowerCase();
+          const targetId = data.exportTrader?.id || data.request.userId;
+          setTraders((prev) =>
+            prev.map((t) =>
+              t.id === targetId || (targetEmailLower && t.email.toLowerCase() === targetEmailLower)
+                ? { ...t, liveBalance: confirmedNewBalance! }
+                : t
+            )
+          );
+        }
       }
       await onWalletUpdated();
       if (action === 'approve') {
-        const emailSuffix =
-          data.emailNotification?.deliveryMode === 'SENT'
-            ? '"Complete Withdraw" email sent to user Gmail.'
-            : '"Complete Withdraw" email logged in Email & OTP Alerts.';
-        setActionMsg(`Withdrawal approved for payout. ${emailSuffix}`);
+        if (isCloudAdmin && !cloudWalletVerified) {
+          setActionErr('Withdrawal approved on server, but Supabase status sync failed.');
+        } else {
+          const emailSuffix =
+            data.emailNotification?.deliveryMode === 'SENT'
+              ? '"Complete Withdraw" email sent to user Gmail.'
+              : '"Complete Withdraw" email logged in Email & OTP Alerts.';
+          setActionMsg(`Withdrawal approved for payout. ${emailSuffix}`);
+        }
       } else {
-        setActionMsg('Withdrawal rejected and funds refunded to user Live Balance.');
+        if (isCloudAdmin && !cloudRefundVerified && data.request?.userId !== 'guest') {
+          setActionErr('Withdrawal rejected on server, but Supabase refund failed.');
+        } else {
+          const balSuffix =
+            confirmedNewBalance !== undefined
+              ? ` New Live Balance: ${formatEmailDollarAmount(confirmedNewBalance)}.`
+              : '';
+          setActionMsg(`Withdrawal rejected and funds refunded to user Live Balance.${balSuffix}`);
+        }
       }
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : 'Withdrawal action failed.');
@@ -4437,7 +4552,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 role="tab"
                 aria-selected={activeTab === 'deposits'}
                 data-testid="admin-tab-deposits"
-                onClick={() => setActiveTab('deposits')}
+                onClick={() => {
+                  setActiveTab('deposits');
+                  if (adminToken) void loadOverview(adminToken, { fresh: true });
+                }}
                 className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 cursor-pointer ${
                   activeTab === 'deposits'
                     ? 'bg-white/[0.12] text-white'
@@ -4453,7 +4571,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 role="tab"
                 aria-selected={activeTab === 'withdrawals'}
                 data-testid="admin-tab-withdrawals"
-                onClick={() => setActiveTab('withdrawals')}
+                onClick={() => {
+                  setActiveTab('withdrawals');
+                  if (adminToken) void loadOverview(adminToken, { fresh: true });
+                }}
                 className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 cursor-pointer ${
                   activeTab === 'withdrawals'
                     ? 'bg-white/[0.12] text-white'

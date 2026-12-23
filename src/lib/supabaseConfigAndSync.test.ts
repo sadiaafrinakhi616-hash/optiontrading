@@ -12,6 +12,7 @@ import {
 } from './supabase.ts';
 import {
   extractAdminHashFromSettingsRow,
+  filterMonotonicWalletRowsForUpsert,
   profileRowToCloudRestoredUser,
   profileRowToUserAccount,
 } from './supabaseStore.ts';
@@ -438,6 +439,22 @@ test('extractPasswordHashFromProfileRow, extractCleanKycSubmissionFromProfileRow
   assert.equal(extractPasswordHashFromProfileRow(picked), siblingHash);
 });
 
-
-
-
+test('filterMonotonicWalletRowsForUpsert blocks stale PENDING downgrades and allows PENDING transitions', () => {
+  const existing = new Map<string, string>([
+    ['dep-approved', 'APPROVED'],
+    ['dep-rejected', 'REJECTED'],
+    ['dep-pending', 'PENDING'],
+  ]);
+  const incoming = [
+    { id: 'dep-approved', status: 'PENDING' },
+    { id: 'dep-approved', status: 'REJECTED' },
+    { id: 'dep-rejected', status: 'PENDING' },
+    { id: 'dep-pending', status: 'APPROVED' },
+    { id: 'dep-new', status: 'PENDING' },
+  ];
+  const filtered = filterMonotonicWalletRowsForUpsert(incoming, existing);
+  assert.deepEqual(filtered, [
+    { id: 'dep-pending', status: 'APPROVED' },
+    { id: 'dep-new', status: 'PENDING' },
+  ]);
+});

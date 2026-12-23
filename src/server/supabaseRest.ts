@@ -1892,7 +1892,8 @@ export async function syncUserSessionStateInSupabaseRest(params: {
 
 export async function syncWalletRequestToSupabaseRest(
   req: CryptoDepositRequest | CryptoWithdrawalRequest,
-  kind: 'DEPOSIT' | 'WITHDRAWAL'
+  kind: 'DEPOSIT' | 'WITHDRAWAL',
+  options?: { insertOnly?: boolean }
 ): Promise<boolean> {
   if (!isServerSupabaseConfigured()) return false;
   try {
@@ -1921,7 +1922,11 @@ export async function syncWalletRequestToSupabaseRest(
     };
     const res = await supabaseRestFetch('wallet_requests?on_conflict=id', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      headers: {
+        Prefer: options?.insertOnly
+          ? 'resolution=ignore-duplicates,return=minimal'
+          : 'resolution=merge-duplicates,return=minimal',
+      },
       body: JSON.stringify(payload),
     });
     return Boolean(res && res.ok);

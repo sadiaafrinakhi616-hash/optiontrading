@@ -2031,7 +2031,10 @@ export async function syncUserDepositsBatchToSupabase(
   }));
 
   try {
-    const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+    // Insert-only from user tabs so stale PENDING state can never overwrite admin APPROVED/REJECTED decisions.
+    const { error } = await client
+      .from('wallet_requests')
+      .upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
     return { syncedCount: error ? 0 : rows.length };
   } catch {
     return { syncedCount: 0 };
@@ -2067,7 +2070,10 @@ export async function syncUserWithdrawalsBatchToSupabase(
   }));
 
   try {
-    const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
+    // Insert-only from user tabs so stale PENDING state can never overwrite admin APPROVED/REJECTED decisions.
+    const { error } = await client
+      .from('wallet_requests')
+      .upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
     return { syncedCount: error ? 0 : rows.length };
   } catch {
     return { syncedCount: 0 };
@@ -3756,11 +3762,25 @@ export async function loadWalletRequestsFromSupabase(): Promise<CloudRestoredWal
   }
 }
 
+export function filterMonotonicWalletRowsForUpsert<
+  T extends { id: string; status: string },
+>(rows: readonly T[], existingStatusById: ReadonlyMap<string, string>): T[] {
+  return rows.filter((row) => {
+    const existingStatus = existingStatusById.get(row.id);
+    if (!existingStatus) return true;
+    const isExistingFinal = existingStatus === 'APPROVED' || existingStatus === 'REJECTED';
+    if (!isExistingFinal) return true;
+    // Never let a stale PENDING snapshot downgrade a finalized APPROVED/REJECTED request,
+    // and never flip between APPROVED and REJECTED on sync.
+    return false;
+  });
+}
+
 export async function syncWalletRequestsToSupabase(
   requests: AdminWalletRequestBackupInput[]
-): Promise<{ syncedCount: number }> {
+): Promise<{ syncedCount: number; ok: boolean }> {
   const client = getSupabaseClient();
-  if (!client || requests.length === 0) return { syncedCount: 0 };
+  if (!client || requests.length === 0) return { syncedCount: 0, ok: requests.length === 0 };
 
   const rows = requests.slice(0, 200).map((item) => ({
     id: item.id,
@@ -3784,10 +3804,28 @@ export async function syncWalletRequestsToSupabase(
   }));
 
   try {
-    const { error } = await client.from('wallet_requests').upsert(rows, { onConflict: 'id' });
-    return { syncedCount: error ? 0 : rows.length };
+    const existingStatusById = new Map<string, string>();
+    const ids = rows.map((r) => r.id);
+    const { data: existingRows, error: lookupErr } = await client
+      .from('wallet_requests')
+      .select('id,status')
+      .in('id', ids);
+    if (!lookupErr && Array.isArray(existingRows)) {
+      for (const raw of existingRows as Record<string, unknown>[]) {
+        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+        const status = typeof raw.status === 'string' ? raw.status.trim().toUpperCase() : '';
+        if (id && status) existingStatusById.set(id, status);
+      }
+    }
+
+    const safeRows = filterMonotonicWalletRowsForUpsert(rows, existingStatusById);
+    if (safeRows.length === 0) {
+      return { syncedCount: 0, ok: true };
+    }
+    const { error } = await client.from('wallet_requests').upsert(safeRows, { onConflict: 'id' });
+    return { syncedCount: error ? 0 : safeRows.length, ok: !error };
   } catch {
-    return { syncedCount: 0 };
+    return { syncedCount: 0, ok: false };
   }
 }
 
@@ -3827,19 +3865,60 @@ export async function syncAdminWalletReviewToUserAccountSupabase(params: {
         patchPayload.live_balance = nextLive;
       }
 
-      await client
+      const { error: patchErr } = await client
         .from('profiles')
         .update(patchPayload)
         .eq('id', String(existing.id));
+      if (patchErr && isMissingColumnError(patchErr)) {
+        useCoreProfileColumnsOnly = true;
+        delete patchPayload.deposited_method_ids;
+        await client.from('profiles').update(patchPayload).eq('id', String(existing.id));
+      }
     }
 
+    const walletUpdates: AdminWalletRequestBackupInput[] = [];
     if (params.depositRequest) {
-      await syncUserDepositsBatchToSupabase(params.depositRequest.userId, [params.depositRequest]);
+      const d = params.depositRequest;
+      walletUpdates.push({
+        id: d.id,
+        requestKind: 'DEPOSIT',
+        userId: d.userId,
+        userName: d.userName,
+        userEmail: d.userEmail,
+        methodId: d.methodId,
+        network: d.network,
+        addressOrWallet: d.walletAddress,
+        amount: d.amount,
+        txHash: d.txHash,
+        promoCode: d.promoCode,
+        bonusPercent: d.bonusPercent,
+        bonusAmount: d.bonusAmount,
+        status: d.status,
+        reviewNote: d.reviewNote,
+        createdAt: d.createdAt,
+        reviewedAt: d.reviewedAt,
+      });
     }
     if (params.withdrawalRequest) {
-      await syncUserWithdrawalsBatchToSupabase(params.withdrawalRequest.userId, [
-        params.withdrawalRequest,
-      ]);
+      const w = params.withdrawalRequest;
+      walletUpdates.push({
+        id: w.id,
+        requestKind: 'WITHDRAWAL',
+        userId: w.userId,
+        userName: w.userName,
+        userEmail: w.userEmail,
+        methodId: w.methodId,
+        network: w.network,
+        addressOrWallet: w.destinationAddress,
+        amount: w.amount,
+        status: w.status,
+        reviewNote: w.reviewNote,
+        createdAt: w.createdAt,
+        reviewedAt: w.reviewedAt,
+      });
+    }
+    if (walletUpdates.length > 0) {
+      await syncWalletRequestsToSupabase(walletUpdates);
     }
   } catch {
     // Non-fatal

@@ -299,3 +299,45 @@ test('rapid consecutive optimistic trades deduct balance and reconcile cleanly a
   assert.deepEqual(rolledBack.activeTrades.map((t) => t.id), [t3.id, t1.id]);
 });
 
+test('mergeWalletTransactionsById deduplicates server and Supabase deposit rows by requestId monotonically', () => {
+  const serverPending = {
+    id: 'tx-uuid-1',
+    type: 'DEPOSIT' as const,
+    amount: 500,
+    balanceAfter: 0,
+    methodOrAsset: 'USDT (TRC-20)',
+    status: 'PENDING' as const,
+    timestamp: 1_700_000_000_000,
+    note: 'Pending verification',
+    requestId: 'dep-999',
+  };
+  const supabaseApproved = {
+    id: 'tx_dep-999',
+    type: 'DEPOSIT' as const,
+    amount: 500,
+    balanceAfter: 500,
+    methodOrAsset: 'TRC20',
+    status: 'COMPLETED' as const,
+    timestamp: 1_700_000_050_000,
+    note: 'Approved TRC20 deposit',
+    requestId: 'dep-999',
+  };
+  const refundTx = {
+    id: 'tx_wd-500_refund',
+    type: 'DEPOSIT' as const,
+    amount: 100,
+    balanceAfter: 600,
+    methodOrAsset: 'Withdrawal Refund (TRC20)',
+    status: 'COMPLETED' as const,
+    timestamp: 1_700_000_060_000,
+    note: 'Refunded rejected withdrawal',
+    requestId: 'wd-500',
+  };
+
+  const merged = mergeWalletTransactionsById([serverPending], [supabaseApproved, refundTx]);
+  const depRows = merged.filter((t) => t.requestId === 'dep-999');
+  assert.equal(depRows.length, 1);
+  assert.equal(depRows[0].status, 'COMPLETED');
+  assert.equal(depRows[0].balanceAfter, 500);
+  assert.equal(merged.filter((t) => t.requestId === 'wd-500').length, 1);
+});
