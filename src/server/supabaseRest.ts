@@ -1681,6 +1681,32 @@ export async function ensureUserProfileInSupabaseRest(params: {
   }
 }
 
+async function formatSupabaseRestError(res: Response | null, fallback: string): Promise<string> {
+  if (!res) return `${fallback} (network error or timeout)`;
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { code?: unknown; message?: unknown; error?: unknown; details?: unknown };
+        const msg =
+          (typeof parsed.message === 'string' && parsed.message) ||
+          (typeof parsed.error === 'string' && parsed.error) ||
+          (typeof parsed.details === 'string' && parsed.details) ||
+          '';
+        const code = typeof parsed.code === 'string' && parsed.code ? `[${parsed.code}] ` : '';
+        if (msg) {
+          return `HTTP ${res.status}: ${code}${msg}`.slice(0, 220);
+        }
+      } catch {
+        return `HTTP ${res.status}: ${text.slice(0, 180)}`;
+      }
+    }
+    return `HTTP ${res.status}: ${fallback}`;
+  } catch {
+    return `HTTP ${res.status}: ${fallback}`;
+  }
+}
+
 export async function applyWalletDeltaInSupabaseRest(params: {
   uid: string;
   email?: string;
@@ -1688,13 +1714,14 @@ export async function applyWalletDeltaInSupabaseRest(params: {
   displayName?: string;
   country?: string;
   idempotencyKey?: string;
-}): Promise<{ ok: boolean; newBalance?: number; alreadyApplied?: boolean }> {
-  if (!isServerSupabaseConfigured()) return { ok: false };
+}): Promise<{ ok: boolean; newBalance?: number; alreadyApplied?: boolean; error?: string }> {
+  if (!isServerSupabaseConfigured()) return { ok: false, error: 'Supabase not configured on server' };
   const cleanId = params.uid.trim();
-  if (!cleanId) return { ok: false };
+  if (!cleanId) return { ok: false, error: 'Missing user id' };
   const roundedDelta = roundUsd(params.deltaUsd);
   const cleanEmail = normalizeEmail(params.email) ?? null;
 
+  let rpcErrorDetail: string | undefined;
   try {
     const rpcBody: Record<string, unknown> = {
       p_user_id: cleanId,
@@ -1728,6 +1755,11 @@ export async function applyWalletDeltaInSupabaseRest(params: {
               : undefined,
         };
       }
+      if (data && typeof data.error === 'string' && data.error) {
+        rpcErrorDetail = data.error;
+      }
+    } else {
+      rpcErrorDetail = await formatSupabaseRestError(res, 'apply_wallet_delta_atomic RPC failed');
     }
 
     // Direct-table fallback when RPC is missing or fails on older schemas
@@ -1739,6 +1771,9 @@ export async function applyWalletDeltaInSupabaseRest(params: {
     if (existingRes && existingRes.ok) {
       const rows = (await existingRes.json().catch(() => [])) as Record<string, unknown>[];
       if (Array.isArray(rows) && rows.length > 0) existingRow = rows[0];
+    } else if (existingRes && !existingRes.ok) {
+      const lookupErr = await formatSupabaseRestError(existingRes, 'profiles lookup failed');
+      return { ok: false, error: lookupErr };
     }
     if (!existingRow && cleanEmail) {
       const byEmailRes = await supabaseProfileGetWithFallback(
@@ -1751,13 +1786,27 @@ export async function applyWalletDeltaInSupabaseRest(params: {
           existingRow = pickAuthoritativeProfileRowRest(rows);
         }
       }
+      if (!existingRow) {
+        const byIlikeRes = await supabaseProfileGetWithFallback(
+          (cols) =>
+            `profiles?email=ilike.${encodeURIComponent(cleanEmail)}&select=${cols}&limit=5`
+        );
+        if (byIlikeRes && byIlikeRes.ok) {
+          const rows = (await byIlikeRes.json().catch(() => [])) as Record<string, unknown>[];
+          if (Array.isArray(rows) && rows.length > 0) {
+            existingRow = pickAuthoritativeProfileRowRest(rows);
+          }
+        }
+      }
     }
 
     const nowMs = Date.now();
     const cleanKey = params.idempotencyKey?.trim() || null;
 
     if (!existingRow) {
-      if (roundedDelta <= 0) return { ok: false };
+      if (roundedDelta <= 0) {
+        return { ok: false, error: rpcErrorDetail || 'User profile not found in Supabase' };
+      }
       const initialBal = roundUsd(Math.max(0, roundedDelta));
       const insertPayload: Record<string, unknown> = {
         id: cleanId,
@@ -1794,7 +1843,7 @@ export async function applyWalletDeltaInSupabaseRest(params: {
             : initialBal;
         return { ok: true, alreadyApplied: false, newBalance: newBal };
       }
-      return { ok: false };
+      return { ok: false, error: await formatSupabaseRestError(insRes, 'profiles insert failed') };
     }
 
     const targetId = typeof existingRow.id === 'string' && existingRow.id.trim()
@@ -1844,9 +1893,15 @@ export async function applyWalletDeltaInSupabaseRest(params: {
           : nextBal;
       return { ok: true, alreadyApplied: false, newBalance: confirmed };
     }
-    return { ok: false };
-  } catch {
-    return { ok: false };
+    return {
+      ok: false,
+      error: await formatSupabaseRestError(patchRes, rpcErrorDetail || 'profiles balance update failed'),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message.slice(0, 180) : rpcErrorDetail || 'Supabase wallet update failed',
+    };
   }
 }
 
@@ -1890,12 +1945,12 @@ export async function syncUserSessionStateInSupabaseRest(params: {
   }
 }
 
-export async function syncWalletRequestToSupabaseRest(
+export async function syncWalletRequestToSupabaseRestDetailed(
   req: CryptoDepositRequest | CryptoWithdrawalRequest,
   kind: 'DEPOSIT' | 'WITHDRAWAL',
   options?: { insertOnly?: boolean }
-): Promise<boolean> {
-  if (!isServerSupabaseConfigured()) return false;
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isServerSupabaseConfigured()) return { ok: false, error: 'Supabase not configured on server' };
   try {
     const isDeposit = kind === 'DEPOSIT';
     const dep = req as CryptoDepositRequest;
@@ -1929,10 +1984,26 @@ export async function syncWalletRequestToSupabaseRest(
       },
       body: JSON.stringify(payload),
     });
-    return Boolean(res && res.ok);
-  } catch {
-    return false;
+    if (res && res.ok) return { ok: true };
+    return {
+      ok: false,
+      error: await formatSupabaseRestError(res, 'wallet_requests sync failed'),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message.slice(0, 180) : 'wallet_requests sync failed',
+    };
   }
+}
+
+export async function syncWalletRequestToSupabaseRest(
+  req: CryptoDepositRequest | CryptoWithdrawalRequest,
+  kind: 'DEPOSIT' | 'WITHDRAWAL',
+  options?: { insertOnly?: boolean }
+): Promise<boolean> {
+  const res = await syncWalletRequestToSupabaseRestDetailed(req, kind, options);
+  return res.ok;
 }
 
 export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{

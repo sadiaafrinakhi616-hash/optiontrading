@@ -6339,6 +6339,8 @@ export default function App() {
       request?: CryptoDepositRequest;
       transaction?: WalletTransaction;
       state?: AccountState;
+      supabaseSynced?: boolean;
+      supabaseError?: string;
     }>(res, 'Deposit submission failed.');
     if (!parsed.ok || !parsed.data?.request) {
       const errMsg = parsed.error ?? 'Deposit submission failed.';
@@ -6372,6 +6374,26 @@ export default function App() {
       });
     }
     setRecentDeposits((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
+    if (getSupabaseConfig().configured && parsed.data.supabaseSynced === false) {
+      const targetUid =
+        firebaseActiveUserRef.current?.uid ?? currentUserRef.current?.id ?? parsed.data.request.userId;
+      let clientSynced = false;
+      if (targetUid && targetUid !== 'guest') {
+        try {
+          const syncRes = await syncUserDepositsBatchToSupabase(targetUid, [parsed.data.request]);
+          clientSynced = syncRes.syncedCount > 0;
+        } catch {
+          clientSynced = false;
+        }
+      }
+      if (!clientSynced) {
+        showToast(
+          'error',
+          `Deposit saved locally, but Supabase sync failed${parsed.data.supabaseError ? ` (${parsed.data.supabaseError})` : ''}.`
+        );
+        return parsed.data.request;
+      }
+    }
     showToast('success', 'Deposit request submitted for review.');
     return parsed.data.request;
   };

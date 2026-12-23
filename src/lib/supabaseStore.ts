@@ -1189,22 +1189,25 @@ export async function settleTradeAtomicallyInSupabase(
   }
 }
 
-export async function applyWalletDeltaToSupabaseUser(params: {
+export async function applyWalletDeltaToSupabaseUserDetailed(params: {
   uid: string;
   email?: string;
   deltaUsd: number;
   displayName?: string;
   country?: string;
   idempotencyKey?: string;
-}): Promise<number | null> {
+}): Promise<{ ok: boolean; newBalance: number | null; error?: string }> {
   const client = getSupabaseClient();
-  if (!client || !params.uid.trim()) return null;
+  if (!client || !params.uid.trim()) {
+    return { ok: false, newBalance: null, error: 'Supabase client is not configured.' };
+  }
 
   const delta = roundUsd(Number(params.deltaUsd) || 0);
   const cleanEmail = normalizeEmail(params.email);
   const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
   const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
 
+  let lastError: string | undefined;
   try {
     const baseArgs = {
       p_user_id: params.uid.trim(),
@@ -1229,10 +1232,16 @@ export async function applyWalletDeltaToSupabaseUser(params: {
       rpcErr = fallback.error;
     }
     if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as { ok?: unknown }).ok === true) {
-      return roundUsd(Math.max(0, toNum((rpcData as { new_balance?: unknown }).new_balance, 0)));
+      return {
+        ok: true,
+        newBalance: roundUsd(Math.max(0, toNum((rpcData as { new_balance?: unknown }).new_balance, 0))),
+      };
     }
-  } catch {
-    // Fall through to CAS fallback when apply_wallet_delta_atomic is not yet installed
+    if (rpcErr) {
+      lastError = `${rpcErr.code ? `[${rpcErr.code}] ` : ''}${rpcErr.message}`;
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
   }
 
   try {
@@ -1242,7 +1251,9 @@ export async function applyWalletDeltaToSupabaseUser(params: {
       const nowMs = Date.now();
 
       if (!existing) {
-        if (delta <= 0) return null;
+        if (delta <= 0) {
+          return { ok: false, newBalance: null, error: lastError || 'User profile not found in Supabase.' };
+        }
         const nextBalance = roundUsd(Math.max(0, delta));
         const insertObj: Record<string, unknown> = {
           id: params.uid.trim(),
@@ -1263,7 +1274,13 @@ export async function applyWalletDeltaToSupabaseUser(params: {
           .select('live_balance')
           .maybeSingle();
         if (!error && data) {
-          return roundUsd(Math.max(0, toNum((data as { live_balance?: unknown }).live_balance, nextBalance)));
+          return {
+            ok: true,
+            newBalance: roundUsd(Math.max(0, toNum((data as { live_balance?: unknown }).live_balance, nextBalance))),
+          };
+        }
+        if (error) {
+          lastError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
         }
         if (error && isMissingColumnError(error)) {
           useCoreProfileColumnsOnly = true;
@@ -1274,7 +1291,13 @@ export async function applyWalletDeltaToSupabaseUser(params: {
             .select('live_balance')
             .maybeSingle();
           if (!retry.error && retry.data) {
-            return roundUsd(Math.max(0, toNum((retry.data as { live_balance?: unknown }).live_balance, nextBalance)));
+            return {
+              ok: true,
+              newBalance: roundUsd(Math.max(0, toNum((retry.data as { live_balance?: unknown }).live_balance, nextBalance))),
+            };
+          }
+          if (retry.error) {
+            lastError = `${retry.error.code ? `[${retry.error.code}] ` : ''}${retry.error.message}`;
           }
         }
         continue;
@@ -1285,7 +1308,7 @@ export async function applyWalletDeltaToSupabaseUser(params: {
         ? existing.applied_wallet_keys.filter((k): k is string => typeof k === 'string')
         : [];
       if (cleanKey && existingKeys.includes(cleanKey)) {
-        return roundUsd(Math.max(0, toNum(existing.live_balance, 0)));
+        return { ok: true, newBalance: roundUsd(Math.max(0, toNum(existing.live_balance, 0))) };
       }
       const rawPrevLive = toNum(existing.live_balance, 0);
       const baseBalance = roundUsd(Math.max(0, rawPrevLive));
@@ -1320,13 +1343,36 @@ export async function applyWalletDeltaToSupabaseUser(params: {
       }
 
       if (!error && updated) {
-        return roundUsd(Math.max(0, toNum((updated as { live_balance?: unknown }).live_balance, nextBalance)));
+        return {
+          ok: true,
+          newBalance: roundUsd(Math.max(0, toNum((updated as { live_balance?: unknown }).live_balance, nextBalance))),
+        };
+      }
+      if (error) {
+        lastError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
       }
     }
-    return null;
-  } catch {
-    return null;
+    if (lastError) {
+      console.warn('[supabaseStore] applyWalletDeltaToSupabaseUser failed:', lastError);
+    }
+    return { ok: false, newBalance: null, error: lastError || 'Balance update returned no row (check Supabase RLS policies).' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('[supabaseStore] applyWalletDeltaToSupabaseUser unexpected error:', msg);
+    return { ok: false, newBalance: null, error: msg.slice(0, 200) };
   }
+}
+
+export async function applyWalletDeltaToSupabaseUser(params: {
+  uid: string;
+  email?: string;
+  deltaUsd: number;
+  displayName?: string;
+  country?: string;
+  idempotencyKey?: string;
+}): Promise<number | null> {
+  const res = await applyWalletDeltaToSupabaseUserDetailed(params);
+  return res.ok ? res.newBalance : null;
 }
 
 export async function syncAuthoritativeBalanceToSupabaseUser(params: {
@@ -3778,9 +3824,15 @@ export function filterMonotonicWalletRowsForUpsert<
 
 export async function syncWalletRequestsToSupabase(
   requests: AdminWalletRequestBackupInput[]
-): Promise<{ syncedCount: number; ok: boolean }> {
+): Promise<{ syncedCount: number; ok: boolean; error?: string }> {
   const client = getSupabaseClient();
-  if (!client || requests.length === 0) return { syncedCount: 0, ok: requests.length === 0 };
+  if (!client || requests.length === 0) {
+    return {
+      syncedCount: 0,
+      ok: requests.length === 0,
+      ...(requests.length > 0 && !client ? { error: 'Supabase client is not configured.' } : {}),
+    };
+  }
 
   const rows = requests.slice(0, 200).map((item) => ({
     id: item.id,
@@ -3823,9 +3875,16 @@ export async function syncWalletRequestsToSupabase(
       return { syncedCount: 0, ok: true };
     }
     const { error } = await client.from('wallet_requests').upsert(safeRows, { onConflict: 'id' });
-    return { syncedCount: error ? 0 : safeRows.length, ok: !error };
-  } catch {
-    return { syncedCount: 0, ok: false };
+    if (error) {
+      const errMsg = `${error.code ? `[${error.code}] ` : ''}${error.message}`.slice(0, 220);
+      console.warn('[supabaseStore] syncWalletRequestsToSupabase failed:', errMsg);
+      return { syncedCount: 0, ok: false, error: errMsg };
+    }
+    return { syncedCount: safeRows.length, ok: true };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message.slice(0, 220) : 'wallet_requests sync failed';
+    console.warn('[supabaseStore] syncWalletRequestsToSupabase unexpected error:', errMsg);
+    return { syncedCount: 0, ok: false, error: errMsg };
   }
 }
 

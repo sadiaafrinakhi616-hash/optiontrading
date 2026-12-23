@@ -130,7 +130,7 @@ import {
   type SupabaseConnectionCheckResult,
 } from '../lib/supabase';
 import {
-  applyWalletDeltaToSupabaseUser,
+  applyWalletDeltaToSupabaseUserDetailed,
   deleteBonusCodeFromSupabase,
   deleteNotificationFromSupabase,
   deletePaymentMethodFromSupabase,
@@ -3081,19 +3081,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         supabaseCreditOk?: boolean;
         supabaseWalletSyncOk?: boolean;
         supabaseBalance?: number;
+        supabaseError?: string;
       }>(res, `Failed to ${action} deposit.`);
       if (data.volumeStats) setStats(data.volumeStats);
       if (data.deposits) setDeposits(data.deposits);
       if (data.traders) setTraders(data.traders);
       if (data.affiliates) applyAffiliateOverview(data.affiliates);
       if (Array.isArray(data.emailOutbox)) setEmailOutbox(data.emailOutbox);
+      const canSyncSupabase = isCloudAdmin || cloudDbConnected || getSupabaseConfig().configured;
       let cloudCreditVerified = Boolean(data.supabaseCreditOk);
       let cloudWalletVerified = Boolean(data.supabaseWalletSyncOk);
+      let cloudCreditErr: string | undefined;
+      let cloudWalletErr: string | undefined;
       let confirmedNewBalance: number | undefined =
         typeof data.supabaseBalance === 'number' && Number.isFinite(data.supabaseBalance)
           ? data.supabaseBalance
           : undefined;
-      if (isCloudAdmin) {
+      if (canSyncSupabase) {
         const cloudTasks: Promise<unknown>[] = [];
         const walletBackup: AdminWalletRequestBackupInput | null =
           data.exportWalletRequest ??
@@ -3122,6 +3126,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudTasks.push(
             syncWalletRequestsToSupabase([walletBackup]).then((syncRes) => {
               if (syncRes.ok) cloudWalletVerified = true;
+              else if (syncRes.error) cloudWalletErr = syncRes.error;
               return syncRes;
             })
           );
@@ -3133,19 +3138,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           const creditEmail = data.exportTrader?.email || data.request.userEmail;
           if (creditUid && creditUid !== 'guest') {
             cloudTasks.push(
-              applyWalletDeltaToSupabaseUser({
+              applyWalletDeltaToSupabaseUserDetailed({
                 uid: creditUid,
                 email: creditEmail,
                 deltaUsd: totalCredited,
                 displayName: data.exportTrader?.fullName || data.request.userName,
                 country: data.exportTrader?.country || 'BD',
                 idempotencyKey: `deposit_approve:${data.request.id}`,
-              }).then((newBal) => {
-                if (typeof newBal === 'number' && Number.isFinite(newBal)) {
+              }).then((creditRes) => {
+                if (creditRes.ok && typeof creditRes.newBalance === 'number' && Number.isFinite(creditRes.newBalance)) {
                   cloudCreditVerified = true;
-                  confirmedNewBalance = Math.max(0, Math.round(newBal * 100) / 100);
+                  confirmedNewBalance = Math.max(0, Math.round(creditRes.newBalance * 100) / 100);
+                } else if (!creditRes.ok && creditRes.error) {
+                  cloudCreditErr = creditRes.error;
                 }
-                return newBal;
+                return creditRes;
               })
             );
           }
@@ -3185,18 +3192,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
       await onWalletUpdated();
+      const errDetailSuffix = [cloudCreditErr || cloudWalletErr || data.supabaseError]
+        .filter(Boolean)
+        .join(' · ');
       if (action === 'approve') {
         const totalCredited = data.request
           ? Math.round((data.request.amount + (data.request.bonusAmount ?? 0)) * 100) / 100
           : 0;
         const amtText = data.request ? formatEmailDollarAmount(totalCredited) : '';
-        if (isCloudAdmin && !cloudCreditVerified && data.request?.userId !== 'guest') {
+        if (canSyncSupabase && !cloudCreditVerified && data.request?.userId !== 'guest') {
           setActionErr(
-            `Deposit ${amtText} marked approved on server, but Supabase balance update failed. Please check user balance and Supabase SQL permissions.`
+            `Deposit ${amtText} marked approved locally, but Supabase balance update failed${errDetailSuffix ? ` (${errDetailSuffix})` : ''}. Check Supabase SQL/RLS permissions and retry.`
           );
-        } else if (isCloudAdmin && !cloudWalletVerified) {
+        } else if (canSyncSupabase && !cloudWalletVerified) {
           setActionErr(
-            `Deposit ${amtText} credited, but Supabase deposit status update failed. Click Sync Cloud or retry to keep history in sync.`
+            `Deposit ${amtText} credited, but Supabase deposit history update failed${errDetailSuffix ? ` (${errDetailSuffix})` : ''}. Click Sync Cloud to keep history in sync.`
           );
         } else {
           const emailSuffix =
@@ -3207,11 +3217,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             confirmedNewBalance !== undefined
               ? ` New Live Balance: ${formatEmailDollarAmount(confirmedNewBalance)}.`
               : '';
-          setActionMsg(`Deposit approved & credited to Live Balance.${balSuffix} ${emailSuffix}`);
+          const filterSuffix =
+            statusFilter === 'PENDING' ? ' Switch to "All Requests" to view approved history.' : '';
+          setActionMsg(`Deposit approved & credited to Live Balance.${balSuffix} ${emailSuffix}${filterSuffix}`);
         }
       } else {
-        if (isCloudAdmin && !cloudWalletVerified) {
-          setActionErr('Deposit rejected on server, but Supabase status sync failed.');
+        if (canSyncSupabase && !cloudWalletVerified) {
+          setActionErr(
+            `Deposit rejected locally, but Supabase status sync failed${errDetailSuffix ? ` (${errDetailSuffix})` : ''}.`
+          );
         } else {
           setActionMsg('Deposit request rejected.');
         }
@@ -3251,18 +3265,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         supabaseWalletSyncOk?: boolean;
         supabaseRefundOk?: boolean;
         supabaseBalance?: number;
+        supabaseError?: string;
       }>(res, `Failed to ${action} withdrawal.`);
       if (data.volumeStats) setStats(data.volumeStats);
       if (data.withdrawals) setWithdrawals(data.withdrawals);
       if (data.traders) setTraders(data.traders);
       if (Array.isArray(data.emailOutbox)) setEmailOutbox(data.emailOutbox);
+      const canSyncSupabase = isCloudAdmin || cloudDbConnected || getSupabaseConfig().configured;
       let cloudWalletVerified = Boolean(data.supabaseWalletSyncOk);
       let cloudRefundVerified = Boolean(data.supabaseRefundOk);
+      let cloudRefundErr: string | undefined;
+      let cloudWalletErr: string | undefined;
       let confirmedNewBalance: number | undefined =
         typeof data.supabaseBalance === 'number' && Number.isFinite(data.supabaseBalance)
           ? data.supabaseBalance
           : undefined;
-      if (isCloudAdmin) {
+      if (canSyncSupabase) {
         const cloudTasks: Promise<unknown>[] = [];
         const walletBackup: AdminWalletRequestBackupInput | null =
           data.exportWalletRequest ??
@@ -3287,6 +3305,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cloudTasks.push(
             syncWalletRequestsToSupabase([walletBackup]).then((syncRes) => {
               if (syncRes.ok) cloudWalletVerified = true;
+              else if (syncRes.error) cloudWalletErr = syncRes.error;
               return syncRes;
             })
           );
@@ -3296,19 +3315,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           const refundEmail = data.exportTrader?.email || data.request.userEmail;
           if (refundUid && refundUid !== 'guest') {
             cloudTasks.push(
-              applyWalletDeltaToSupabaseUser({
+              applyWalletDeltaToSupabaseUserDetailed({
                 uid: refundUid,
                 email: refundEmail,
                 deltaUsd: data.request.amount,
                 displayName: data.exportTrader?.fullName || data.request.userName,
                 country: data.exportTrader?.country || 'BD',
                 idempotencyKey: `withdraw_reject_refund:${data.request.id}`,
-              }).then((newBal) => {
-                if (typeof newBal === 'number' && Number.isFinite(newBal)) {
+              }).then((refundRes) => {
+                if (refundRes.ok && typeof refundRes.newBalance === 'number' && Number.isFinite(refundRes.newBalance)) {
                   cloudRefundVerified = true;
-                  confirmedNewBalance = Math.max(0, Math.round(newBal * 100) / 100);
+                  confirmedNewBalance = Math.max(0, Math.round(refundRes.newBalance * 100) / 100);
+                } else if (!refundRes.ok && refundRes.error) {
+                  cloudRefundErr = refundRes.error;
                 }
-                return newBal;
+                return refundRes;
               })
             );
           }
@@ -3344,9 +3365,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
       await onWalletUpdated();
+      const errDetailSuffix = [cloudRefundErr || cloudWalletErr || data.supabaseError]
+        .filter(Boolean)
+        .join(' · ');
       if (action === 'approve') {
-        if (isCloudAdmin && !cloudWalletVerified) {
-          setActionErr('Withdrawal approved on server, but Supabase status sync failed.');
+        if (canSyncSupabase && !cloudWalletVerified) {
+          setActionErr(
+            `Withdrawal approved locally, but Supabase status sync failed${errDetailSuffix ? ` (${errDetailSuffix})` : ''}.`
+          );
         } else {
           const emailSuffix =
             data.emailNotification?.deliveryMode === 'SENT'
@@ -3355,8 +3381,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setActionMsg(`Withdrawal approved for payout. ${emailSuffix}`);
         }
       } else {
-        if (isCloudAdmin && !cloudRefundVerified && data.request?.userId !== 'guest') {
-          setActionErr('Withdrawal rejected on server, but Supabase refund failed.');
+        if (canSyncSupabase && !cloudRefundVerified && data.request?.userId !== 'guest') {
+          setActionErr(
+            `Withdrawal rejected locally, but Supabase refund failed${errDetailSuffix ? ` (${errDetailSuffix})` : ''}.`
+          );
         } else {
           const balSuffix =
             confirmedNewBalance !== undefined
@@ -4763,8 +4791,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {activeTab === 'deposits' && (
             <div className="bg-[#151a21] border border-white/[0.08] rounded-2xl overflow-hidden">
               {visibleDeposits.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-400">
-                  No {statusFilter === 'PENDING' ? 'pending ' : ''}deposit requests.
+                <div className="p-10 text-center text-sm text-slate-400 flex flex-col items-center gap-3">
+                  <div>
+                    No {statusFilter === 'PENDING' ? 'pending ' : ''}deposit requests.
+                    {statusFilter === 'PENDING' && deposits.length > 0 && (
+                      <span className="block text-xs text-slate-500 mt-1">
+                        {deposits.length} reviewed deposit request{deposits.length === 1 ? '' : 's'} saved in history.
+                      </span>
+                    )}
+                  </div>
+                  {statusFilter === 'PENDING' && deposits.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setStatusFilter('ALL')}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#00c853]/15 text-[#00c853] hover:bg-[#00c853]/25 transition-colors cursor-pointer"
+                    >
+                      View All History ({deposits.length})
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -4868,8 +4912,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {activeTab === 'withdrawals' && (
             <div className="bg-[#151a21] border border-white/[0.08] rounded-2xl overflow-hidden">
               {visibleWithdrawals.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-400">
-                  No {statusFilter === 'PENDING' ? 'pending ' : ''}withdrawal requests.
+                <div className="p-10 text-center text-sm text-slate-400 flex flex-col items-center gap-3">
+                  <div>
+                    No {statusFilter === 'PENDING' ? 'pending ' : ''}withdrawal requests.
+                    {statusFilter === 'PENDING' && withdrawals.length > 0 && (
+                      <span className="block text-xs text-slate-500 mt-1">
+                        {withdrawals.length} reviewed withdrawal request{withdrawals.length === 1 ? '' : 's'} saved in history.
+                      </span>
+                    )}
+                  </div>
+                  {statusFilter === 'PENDING' && withdrawals.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setStatusFilter('ALL')}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#00c853]/15 text-[#00c853] hover:bg-[#00c853]/25 transition-colors cursor-pointer"
+                    >
+                      View All History ({withdrawals.length})
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">

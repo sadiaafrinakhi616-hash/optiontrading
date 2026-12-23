@@ -231,6 +231,7 @@ import {
   syncAllPaymentMethodsToSupabaseRest,
   syncUserSessionStateInSupabaseRest,
   syncWalletRequestToSupabaseRest,
+  syncWalletRequestToSupabaseRestDetailed,
   updateTraderKycDetailedInSupabaseRest,
   updateTraderKycInSupabaseRest,
 } from './supabaseRest.ts';
@@ -1870,7 +1871,9 @@ export async function createBrokerApp(
     }
     if (cloudHydrationPromise) {
       await cloudHydrationPromise;
-      return;
+      if (!force) {
+        return;
+      }
     }
 
     cloudHydrationPromise = (async () => {
@@ -4194,6 +4197,7 @@ export async function createBrokerApp(
     ctx.persist();
 
     let supabaseSynced = false;
+    let supabaseError: string | undefined;
     if (ctx.user && isServerSupabaseConfigured()) {
       const targetUid =
         verifiedFirebaseRequestAuth.get(req)?.uid ||
@@ -4204,8 +4208,10 @@ export async function createBrokerApp(
         getRequestsForUser(ctx.user.id, ctx.user.email).deposits,
         ctx.account.live.transactions
       );
-      const [walletOk] = await Promise.all([
-        syncWalletRequestToSupabaseRest(depositReq, 'DEPOSIT', { insertOnly: true }).catch(() => false),
+      const [walletRes] = await Promise.all([
+        syncWalletRequestToSupabaseRestDetailed(depositReq, 'DEPOSIT', { insertOnly: true }).catch(
+          (err) => ({ ok: false as const, error: err instanceof Error ? err.message : 'Supabase sync failed' })
+        ),
         syncUserSessionStateInSupabaseRest({
           uid: targetUid,
           email: ctx.user.email,
@@ -4218,7 +4224,10 @@ export async function createBrokerApp(
           lastSeenAt: Date.now(),
         }).catch(() => false),
       ]);
-      supabaseSynced = Boolean(walletOk);
+      supabaseSynced = Boolean(walletRes.ok);
+      if (!walletRes.ok && walletRes.error) {
+        supabaseError = walletRes.error;
+      }
     }
 
     res.status(201).json({
@@ -4226,6 +4235,7 @@ export async function createBrokerApp(
       transaction: tx,
       state: toAccountState(ctx.account, ctx.label),
       supabaseSynced,
+      ...(supabaseError ? { supabaseError } : {}),
     });
   });
 
@@ -5666,12 +5676,16 @@ export async function createBrokerApp(
     let supabaseCreditOk = false;
     let supabaseWalletSyncOk = false;
     let supabaseBalance: number | undefined;
+    let supabaseError: string | undefined;
     if (isServerSupabaseConfigured()) {
       const targetUid = targetUser
         ? userFirebaseUidByEmail.get(canonicalizeEmail(targetUser.email)) || targetUser.id
         : result.request.userId;
-      const [walletOk, deltaRes] = await Promise.all([
-        syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT').catch(() => false),
+      const [walletRes, deltaRes] = await Promise.all([
+        syncWalletRequestToSupabaseRestDetailed(result.request, 'DEPOSIT').catch((err) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : 'wallet_requests sync failed',
+        })),
         targetUid && targetUid !== 'guest'
           ? applyWalletDeltaInSupabaseRest({
               uid: targetUid,
@@ -5680,10 +5694,13 @@ export async function createBrokerApp(
               displayName: result.request.userName,
               country: targetUser?.country ?? 'BD',
               idempotencyKey: `deposit_approve:${result.request.id}`,
-            }).catch(() => ({ ok: false as const }))
-          : Promise.resolve({ ok: false as const }),
+            }).catch((err) => ({
+              ok: false as const,
+              error: err instanceof Error ? err.message : 'Supabase balance credit failed',
+            }))
+          : Promise.resolve({ ok: false as const, error: undefined }),
       ]);
-      supabaseWalletSyncOk = Boolean(walletOk);
+      supabaseWalletSyncOk = Boolean(walletRes.ok);
       if (deltaRes && deltaRes.ok) {
         supabaseCreditOk = true;
         if (typeof deltaRes.newBalance === 'number' && Number.isFinite(deltaRes.newBalance)) {
@@ -5695,6 +5712,11 @@ export async function createBrokerApp(
           }
         }
       }
+      const errParts = [
+        !deltaRes.ok && deltaRes.error ? `Balance: ${deltaRes.error}` : '',
+        !walletRes.ok && walletRes.error ? `History: ${walletRes.error}` : '',
+      ].filter(Boolean);
+      if (errParts.length > 0) supabaseError = errParts.join(' | ');
     }
     res.json({
       request: result.request,
@@ -5709,6 +5731,7 @@ export async function createBrokerApp(
       supabaseCreditOk,
       supabaseWalletSyncOk,
       ...(supabaseBalance !== undefined ? { supabaseBalance } : {}),
+      ...(supabaseError ? { supabaseError } : {}),
     });
   });
 
@@ -5740,10 +5763,13 @@ export async function createBrokerApp(
       withdrawals: [],
     })[0];
     let supabaseWalletSyncOk = false;
+    let supabaseError: string | undefined;
     if (isServerSupabaseConfigured()) {
-      supabaseWalletSyncOk = Boolean(
-        await syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT').catch(() => false)
+      const walletRes = await syncWalletRequestToSupabaseRestDetailed(result.request, 'DEPOSIT').catch(
+        (err) => ({ ok: false as const, error: err instanceof Error ? err.message : 'wallet_requests sync failed' })
       );
+      supabaseWalletSyncOk = Boolean(walletRes.ok);
+      if (!walletRes.ok && walletRes.error) supabaseError = walletRes.error;
     }
     res.json({
       request: result.request,
@@ -5752,6 +5778,7 @@ export async function createBrokerApp(
       exportTrader,
       exportWalletRequest,
       supabaseWalletSyncOk,
+      ...(supabaseError ? { supabaseError } : {}),
     });
   });
 
@@ -5793,10 +5820,13 @@ export async function createBrokerApp(
       withdrawals: [result.request],
     })[0];
     let supabaseWalletSyncOk = false;
+    let supabaseError: string | undefined;
     if (isServerSupabaseConfigured()) {
-      supabaseWalletSyncOk = Boolean(
-        await syncWalletRequestToSupabaseRest(result.request, 'WITHDRAWAL').catch(() => false)
+      const walletRes = await syncWalletRequestToSupabaseRestDetailed(result.request, 'WITHDRAWAL').catch(
+        (err) => ({ ok: false as const, error: err instanceof Error ? err.message : 'wallet_requests sync failed' })
       );
+      supabaseWalletSyncOk = Boolean(walletRes.ok);
+      if (!walletRes.ok && walletRes.error) supabaseError = walletRes.error;
     }
     res.json({
       request: result.request,
@@ -5808,6 +5838,7 @@ export async function createBrokerApp(
       emailNotification,
       emailOutbox: getAdminEmailOutbox(),
       supabaseWalletSyncOk,
+      ...(supabaseError ? { supabaseError } : {}),
     });
   });
 
@@ -5866,13 +5897,17 @@ export async function createBrokerApp(
     let supabaseWalletSyncOk = false;
     let supabaseRefundOk = false;
     let supabaseBalance: number | undefined;
+    let supabaseError: string | undefined;
     if (isServerSupabaseConfigured()) {
       const targetUid = targetRejectWdUser
         ? userFirebaseUidByEmail.get(canonicalizeEmail(targetRejectWdUser.email)) ||
           targetRejectWdUser.id
         : result.request.userId;
-      const [walletOk, deltaRes] = await Promise.all([
-        syncWalletRequestToSupabaseRest(result.request, 'WITHDRAWAL').catch(() => false),
+      const [walletRes, deltaRes] = await Promise.all([
+        syncWalletRequestToSupabaseRestDetailed(result.request, 'WITHDRAWAL').catch((err) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : 'wallet_requests sync failed',
+        })),
         targetUid && targetUid !== 'guest'
           ? applyWalletDeltaInSupabaseRest({
               uid: targetUid,
@@ -5881,10 +5916,13 @@ export async function createBrokerApp(
               displayName: result.request.userName,
               country: targetRejectWdUser?.country ?? 'BD',
               idempotencyKey: `withdraw_reject_refund:${result.request.id}`,
-            }).catch(() => ({ ok: false as const }))
-          : Promise.resolve({ ok: false as const }),
+            }).catch((err) => ({
+              ok: false as const,
+              error: err instanceof Error ? err.message : 'Supabase refund failed',
+            }))
+          : Promise.resolve({ ok: false as const, error: undefined }),
       ]);
-      supabaseWalletSyncOk = Boolean(walletOk);
+      supabaseWalletSyncOk = Boolean(walletRes.ok);
       if (deltaRes && deltaRes.ok) {
         supabaseRefundOk = true;
         if (typeof deltaRes.newBalance === 'number' && Number.isFinite(deltaRes.newBalance)) {
@@ -5896,6 +5934,11 @@ export async function createBrokerApp(
           }
         }
       }
+      const errParts = [
+        !deltaRes.ok && deltaRes.error ? `Refund: ${deltaRes.error}` : '',
+        !walletRes.ok && walletRes.error ? `History: ${walletRes.error}` : '',
+      ].filter(Boolean);
+      if (errParts.length > 0) supabaseError = errParts.join(' | ');
     }
     res.json({
       request: result.request,
@@ -5907,6 +5950,7 @@ export async function createBrokerApp(
       supabaseWalletSyncOk,
       supabaseRefundOk,
       ...(supabaseBalance !== undefined ? { supabaseBalance } : {}),
+      ...(supabaseError ? { supabaseError } : {}),
     });
   });
 
