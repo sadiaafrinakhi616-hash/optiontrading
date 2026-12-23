@@ -38,6 +38,19 @@ const REST_TIMEOUT_MS = 4500;
 const REST_KYC_TIMEOUT_MS = 15000;
 export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
 
+// Explicit column lists to minimize egress (bulk queries omit multi-MB base64 KYC images)
+const PROFILE_LIGHT_COLUMNS =
+  'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,opened_trade_ids,applied_wallet_keys,is_public_leaderboard,ledger_updated_at,last_seen_at,created_at,updated_at';
+const PROFILE_AUTH_COLUMNS = `${PROFILE_LIGHT_COLUMNS},kyc_submission`;
+const TRADE_COLUMNS =
+  'id,user_id,email,symbol,pair,direction,amount,payout_percent,entry_price,exit_price,result,pnl,balance_after,opened_at,expires_at,settled_at,created_at';
+const WALLET_REQUEST_COLUMNS =
+  'id,request_kind,user_id,user_name,user_email,method_id,network,address_or_wallet,amount,tx_hash,promo_code,bonus_percent,bonus_amount,status,review_note,created_at_ms,reviewed_at_ms,updated_at';
+const PLATFORM_SETTINGS_COLUMNS =
+  'id,payouts,otc_controls,otp_settings,leaderboard_settings,admin_passcode_hash,settings_updated_at,updated_at';
+const PAYMENT_METHOD_COLUMNS =
+  'id,label,network_name,address,min_amount,confirmations,enabled,allow_deposit,allow_withdraw,kind,has_custom_scanner,scanner_updated_at,scanner_data_url,category,popular,icon_key,sort_order,updated_at';
+
 export interface RuntimeSupabaseHeaderConfig {
   url: string;
   anonKey: string;
@@ -617,7 +630,7 @@ export async function fetchAdminSecurityFromSupabaseRest(): Promise<{
   passcodeHash: string;
 } | null> {
   try {
-    const res = await supabaseRestFetch('platform_settings?id=eq.default&select=*');
+    const res = await supabaseRestFetch(`platform_settings?id=eq.default&select=${PLATFORM_SETTINGS_COLUMNS}`);
     if (!res || !res.ok) return null;
     const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
     if (!Array.isArray(rows) || rows.length === 0) return null;
@@ -636,7 +649,7 @@ export async function saveAdminSecurityToSupabaseRest(
   if (cleanHash.length < 10) return 'failed';
 
   try {
-    const checkRes = await supabaseRestFetch('platform_settings?id=eq.default&select=*');
+    const checkRes = await supabaseRestFetch(`platform_settings?id=eq.default&select=${PLATFORM_SETTINGS_COLUMNS}`);
     const nowIso = new Date().toISOString();
     if (checkRes && checkRes.ok) {
       const rows = (await checkRes.json().catch(() => null)) as Array<
@@ -762,7 +775,7 @@ export async function fetchPlatformSettingsFromSupabaseRest(): Promise<{
 } | null> {
   try {
     const res = await supabaseRestFetch(
-      'platform_settings?id=eq.default&select=*'
+      `platform_settings?id=eq.default&select=${PLATFORM_SETTINGS_COLUMNS}`
     );
     if (!res || !res.ok) return null;
     const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
@@ -811,7 +824,7 @@ export async function saveLeaderboardSettingsToSupabaseRest(
   if (!isServerSupabaseConfigured()) return null;
   const clean = normalizeAdminLeaderboardSettings(leaderboardSettings);
   try {
-    const checkRes = await supabaseRestFetch('platform_settings?id=eq.default&select=*');
+    const checkRes = await supabaseRestFetch(`platform_settings?id=eq.default&select=${PLATFORM_SETTINGS_COLUMNS}`);
     const existingRows =
       checkRes && checkRes.ok
         ? ((await checkRes.json().catch(() => null)) as Array<Record<string, unknown>> | null)
@@ -981,14 +994,14 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
     const queries: Array<Promise<Response | null>> = [];
     if (cleanId) {
       queries.push(
-        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=*&limit=5`)
+        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=${PROFILE_LIGHT_COLUMNS}&limit=5`)
       );
     }
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
         supabaseRestFetch(
-          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=*&limit=10`
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${PROFILE_LIGHT_COLUMNS}&limit=10`
         )
       );
     }
@@ -1024,7 +1037,7 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
           }
           if (extraIds.length > 0) {
             const extraRes = await supabaseRestFetch(
-              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=*&limit=10`
+              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${PROFILE_LIGHT_COLUMNS}&limit=10`
             );
             if (extraRes && extraRes.ok) {
               const extraRows = (await extraRes.json().catch(() => null)) as
@@ -1078,12 +1091,12 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
     const [tradesRes, walletRes] = await Promise.all([
       tradeOrParts.length > 0
         ? supabaseRestFetch(
-            `trades?or=${encodeURIComponent(`(${tradeOrParts.join(',')})`)}&select=*&order=created_at.desc,settled_at.desc&limit=500`
+            `trades?or=${encodeURIComponent(`(${tradeOrParts.join(',')})`)}&select=${TRADE_COLUMNS}&order=created_at.desc,settled_at.desc&limit=500`
           )
         : Promise.resolve(null),
       walletOrParts.length > 0
         ? supabaseRestFetch(
-            `wallet_requests?or=${encodeURIComponent(`(${walletOrParts.join(',')})`)}&select=*&order=created_at_ms.desc&limit=200`
+            `wallet_requests?or=${encodeURIComponent(`(${walletOrParts.join(',')})`)}&select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=200`
           )
         : Promise.resolve(null),
     ]);
@@ -1777,8 +1790,8 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
   if (!isServerSupabaseConfigured()) return null;
   try {
     const [profilesRes, walletsRes] = await Promise.all([
-      supabaseRestFetch('profiles?select=*&order=updated_at.desc&limit=500'),
-      supabaseRestFetch('wallet_requests?select=*&order=created_at_ms.desc&limit=500'),
+      supabaseRestFetch(`profiles?select=${PROFILE_LIGHT_COLUMNS}&order=updated_at.desc&limit=500`),
+      supabaseRestFetch(`wallet_requests?select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=500`),
     ]);
     if ((!profilesRes || !profilesRes.ok) && (!walletsRes || !walletsRes.ok)) {
       return null;
@@ -2031,14 +2044,14 @@ export async function fetchSingleProfileFromSupabaseRest(
     const queries: Promise<Response | null>[] = [];
     if (cleanId) {
       queries.push(
-        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=*&limit=5`)
+        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=${PROFILE_AUTH_COLUMNS}&limit=5`)
       );
     }
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
         supabaseRestFetch(
-          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=*&limit=10`
+          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${PROFILE_AUTH_COLUMNS}&limit=10`
         )
       );
     }
@@ -2070,7 +2083,7 @@ export async function fetchSingleProfileFromSupabaseRest(
           }
           if (extraIds.length > 0) {
             const extraRes = await supabaseRestFetch(
-              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=*&limit=10`
+              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${PROFILE_AUTH_COLUMNS}&limit=10`
             );
             if (extraRes && extraRes.ok) {
               const extraRows = (await extraRes.json().catch(() => null)) as Record<string, unknown>[] | null;
@@ -2087,7 +2100,7 @@ export async function fetchSingleProfileFromSupabaseRest(
     } else if (cleanEmail && byId.size === 0) {
       const ilikeEmail = cleanEmail.replace(/[%_\\]/g, '\\$&');
       const ciRes = await supabaseRestFetch(
-        `profiles?email=ilike.${encodeURIComponent(ilikeEmail)}&select=*&limit=5`
+        `profiles?email=ilike.${encodeURIComponent(ilikeEmail)}&select=${PROFILE_AUTH_COLUMNS}&limit=5`
       );
       if (ciRes && ciRes.ok) {
         const rows = (await ciRes.json().catch(() => null)) as Record<string, unknown>[] | null;
@@ -2434,7 +2447,7 @@ export async function fetchPaymentMethodsFromSupabaseRest(): Promise<
 > {
   if (!isServerSupabaseConfigured()) return null;
   try {
-    const res = await supabaseRestFetch('payment_methods?select=*&order=sort_order.asc&limit=100');
+    const res = await supabaseRestFetch(`payment_methods?select=${PAYMENT_METHOD_COLUMNS}&order=sort_order.asc&limit=100`);
     if (!res || !res.ok) return null;
     const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;
     if (!Array.isArray(rows)) return null;

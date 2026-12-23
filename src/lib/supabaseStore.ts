@@ -158,6 +158,27 @@ function normalizeEmail(email?: string | null): string | undefined {
   return clean.includes('@') ? clean : undefined;
 }
 
+// Explicit column projections avoid fetching multi-MB base64 KYC images or password hashes on routine reads
+const PROFILE_COLUMNS =
+  'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,opened_trade_ids,applied_wallet_keys,is_public_leaderboard,ledger_updated_at,last_seen_at,created_at,updated_at';
+const LEADERBOARD_PROFILE_COLUMNS =
+  'id,display_name,country,total_profit,total_turnover,wins,losses,is_public_leaderboard,updated_at';
+const TRADE_COLUMNS =
+  'id,user_id,email,symbol,pair,direction,amount,payout_percent,entry_price,exit_price,result,pnl,balance_after,opened_at,expires_at,settled_at,created_at';
+const DAILY_BALANCE_COLUMNS =
+  'id,user_id,date_key,opening_balance,closing_balance,net_pnl,trades_count,created_at,updated_at';
+const LEADERBOARD_DAILY_COLUMNS =
+  'id,day_key,user_id,display_name,country,net_profit_usd,trades_count,win_count,turnover_usd,is_public_leaderboard,updated_at';
+const PLATFORM_SETTINGS_COLUMNS =
+  'id,payouts,otc_controls,otp_settings,leaderboard_settings,admin_passcode_hash,settings_updated_at,updated_at';
+const PAYMENT_METHOD_COLUMNS =
+  'id,label,network_name,address,min_amount,confirmations,enabled,allow_deposit,allow_withdraw,kind,has_custom_scanner,scanner_updated_at,scanner_data_url,category,popular,icon_key,sort_order,updated_at';
+const WALLET_REQUEST_COLUMNS =
+  'id,request_kind,user_id,user_name,user_email,method_id,network,address_or_wallet,amount,tx_hash,promo_code,bonus_percent,bonus_amount,status,review_note,created_at_ms,reviewed_at_ms,updated_at';
+const NOTIFICATION_COLUMNS = 'id,title,message,category,created_at_ms,updated_at';
+const BONUS_CODE_COLUMNS =
+  'id,code,bonus_percent,min_deposit,enabled,usage_count,created_at_ms,updated_at_ms,updated_at';
+
 function subscribeTableChanges(
   client: SupabaseClient,
   table: string,
@@ -185,7 +206,7 @@ function subscribeTableChanges(
     timer = window.setTimeout(() => {
       timer = null;
       if (active) onChange();
-    }, 120);
+    }, 500);
   };
 
   const channel: RealtimeChannel = client
@@ -637,13 +658,13 @@ async function resolveProfileRows(
     const queries: Promise<unknown>[] = [];
     if (cleanId) {
       queries.push(
-        Promise.resolve(client.from('profiles').select('*').eq('id', cleanId).limit(5))
+        Promise.resolve(client.from('profiles').select(PROFILE_COLUMNS).eq('id', cleanId).limit(5))
       );
     }
     if (cleanEmail) {
       const candidateEmails = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
-        Promise.resolve(client.from('profiles').select('*').in('email', candidateEmails).limit(10))
+        Promise.resolve(client.from('profiles').select(PROFILE_COLUMNS).in('email', candidateEmails).limit(10))
       );
     }
 
@@ -678,7 +699,7 @@ async function resolveProfileRows(
         if (extraIds.length > 0) {
           const { data: extraRows } = await client
             .from('profiles')
-            .select('*')
+            .select(PROFILE_COLUMNS)
             .in('id', extraIds)
             .limit(10);
           if (Array.isArray(extraRows)) {
@@ -700,7 +721,7 @@ async function resolveProfileRows(
         const candidates = Array.from(new Set([discoveredEmail, discoveredCanon].filter(Boolean)));
         const { data: siblingRows } = await client
           .from('profiles')
-          .select('*')
+          .select(PROFILE_COLUMNS)
           .in('email', candidates)
           .limit(10);
         if (Array.isArray(siblingRows)) {
@@ -808,7 +829,7 @@ export async function ensureSupabaseUserInitialized(params: {
     const { data, error } = await client
       .from('profiles')
       .upsert(insertRow, { onConflict: 'id', ignoreDuplicates: true })
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .maybeSingle();
 
     if (error) {
@@ -1493,7 +1514,7 @@ export async function syncSessionStateAtomicallyInSupabase(params: {
       .from('profiles')
       .update(patchPayload)
       .eq('id', existingRow.id)
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .maybeSingle();
     return patched ? profileRowToUserAccount(patched as Record<string, unknown>) : null;
   } catch {
@@ -1580,7 +1601,7 @@ export async function saveUserAccountToSupabase(
           .from('profiles')
           .update(safePatch)
           .eq('id', existingItem.uid)
-          .select('*')
+          .select(PROFILE_COLUMNS)
           .maybeSingle();
         if (patchedRow) {
           return profileRowToUserAccount(patchedRow as Record<string, unknown>);
@@ -1624,7 +1645,7 @@ export async function saveUserAccountToSupabase(
         .from('profiles')
         .update(updateOnlyPayload)
         .eq('id', targetId)
-        .select('*')
+        .select(PROFILE_COLUMNS)
         .maybeSingle();
       if (error || !data) return existingItem;
       return profileRowToUserAccount(data as Record<string, unknown>);
@@ -1648,7 +1669,7 @@ export async function saveUserAccountToSupabase(
     const { data, error } = await client
       .from('profiles')
       .upsert(insertPayload, { onConflict: 'id' })
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .maybeSingle();
 
     if (error || !data) {
@@ -1697,7 +1718,7 @@ export async function loadUserSubcollectionsFromSupabase(
       walletFilters.length > 0
         ? client
             .from('wallet_requests')
-            .select('*')
+            .select(WALLET_REQUEST_COLUMNS)
             .or(walletFilters.join(','))
             .order('created_at_ms', { ascending: false })
             .limit(250)
@@ -1705,7 +1726,7 @@ export async function loadUserSubcollectionsFromSupabase(
       tradeFilters.length > 0
         ? client
             .from('trades')
-            .select('*')
+            .select(TRADE_COLUMNS)
             .or(tradeFilters.join(','))
             .order('created_at', { ascending: false })
             .order('settled_at', { ascending: false })
@@ -1973,7 +1994,7 @@ export async function loadDailyBalancesFromSupabase(
 
     const { data, error } = await client
       .from('daily_balances')
-      .select('*')
+      .select(DAILY_BALANCE_COLUMNS)
       .in('user_id', targetIds)
       .order('date_key', { ascending: false })
       .limit(60);
@@ -2143,7 +2164,7 @@ export async function loadDailyLeaderboardFromSupabase(
   try {
     const { data, error } = await client
       .from('leaderboard_daily')
-      .select('*')
+      .select(LEADERBOARD_DAILY_COLUMNS)
       .eq('day_key', dayKey)
       .eq('is_public_leaderboard', true)
       .order('net_profit_usd', { ascending: false })
@@ -2221,7 +2242,7 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
   try {
     const { data, error } = await client
       .from('platform_settings')
-      .select('*')
+      .select(PLATFORM_SETTINGS_COLUMNS)
       .eq('id', 'default')
       .maybeSingle();
 
@@ -2291,7 +2312,7 @@ export async function saveLeaderboardSettingsToSupabase(
   try {
     const { data: existingRow, error: readErr } = await client
       .from('platform_settings')
-      .select('*')
+      .select(PLATFORM_SETTINGS_COLUMNS)
       .eq('id', 'default')
       .maybeSingle();
     if (readErr) return null;
@@ -2455,7 +2476,7 @@ export async function loadAdminSecurityFromSupabase(): Promise<{ passcodeHash: s
   try {
     const { data, error } = await client
       .from('platform_settings')
-      .select('*')
+      .select(PLATFORM_SETTINGS_COLUMNS)
       .eq('id', 'default')
       .maybeSingle();
     if (error || !data) return null;
@@ -2479,7 +2500,7 @@ export async function saveAdminSecurityToSupabase(
   try {
     const { data: existingRow, error: readErr } = await client
       .from('platform_settings')
-      .select('*')
+      .select(PLATFORM_SETTINGS_COLUMNS)
       .eq('id', 'default')
       .maybeSingle();
 
@@ -2646,7 +2667,7 @@ export async function loadPaymentMethodsFromSupabase(): Promise<
   try {
     const { data, error } = await client
       .from('payment_methods')
-      .select('*')
+      .select(PAYMENT_METHOD_COLUMNS)
       .order('sort_order', { ascending: true })
       .limit(100);
 
@@ -2843,7 +2864,7 @@ export async function loadNotificationsFromSupabase(): Promise<AdminBroadcastNot
   try {
     const { data, error } = await client
       .from('notifications')
-      .select('*')
+      .select(NOTIFICATION_COLUMNS)
       .order('created_at_ms', { ascending: false })
       .limit(50);
 
@@ -2929,7 +2950,7 @@ export async function loadBonusCodesFromSupabase(): Promise<BonusPromoCode[]> {
   try {
     const { data, error } = await client
       .from('bonus_codes')
-      .select('*')
+      .select(BONUS_CODE_COLUMNS)
       .order('created_at_ms', { ascending: false })
       .limit(100);
 
@@ -3125,7 +3146,7 @@ export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]>
   try {
     const { data, error } = await client
       .from('profiles')
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .order('updated_at', { ascending: false })
       .limit(250);
 
@@ -3149,7 +3170,7 @@ export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserA
   try {
     const { data, error } = await client
       .from('profiles')
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .order('updated_at', { ascending: false })
       .limit(250);
 
@@ -3180,7 +3201,7 @@ export async function loadAdminProfilesBundleFromSupabase(): Promise<{
   try {
     const { data, error } = await client
       .from('profiles')
-      .select('*')
+      .select(PROFILE_COLUMNS)
       .order('updated_at', { ascending: false })
       .limit(250);
 
@@ -3223,7 +3244,7 @@ export async function syncAdminUsersToSupabase(
     if (!Array.isArray(rawProfileRows)) {
       const { data, error: rawLoadError } = await client
         .from('profiles')
-        .select('*')
+        .select(PROFILE_COLUMNS)
         .order('updated_at', { ascending: false })
         .limit(250);
       if (rawLoadError && !Array.isArray(data)) {
@@ -3376,7 +3397,10 @@ export async function syncAdminUsersToSupabase(
           ? preservedMeta
           : null;
 
-      pendingUpserts.push({
+      const shouldIncludeKyc = Boolean(
+        (prevRow && 'kyc_submission' in prevRow) || trader.kycSubmission
+      );
+      const nextPayload: Record<string, unknown> = {
         id: targetId,
         email: prev?.email || cleanEmail,
         display_name: nextDisplayName,
@@ -3384,14 +3408,17 @@ export async function syncAdminUsersToSupabase(
         phone: nextPhone,
         date_of_birth: nextDob,
         kyc_status: nextKycStatus,
-        kyc_submission: mergedKycSubmission,
         active_mode: activeMode,
         demo_balance: demoBalance,
         live_balance: liveBalance,
         deposited_method_ids: depositedMethods,
         ledger_updated_at: ledgerUpdatedAt,
         updated_at: new Date().toISOString(),
-      });
+      };
+      if (shouldIncludeKyc) {
+        nextPayload.kyc_submission = mergedKycSubmission;
+      }
+      pendingUpserts.push(nextPayload);
     }
 
     // Batch changed upserts in parallel groups of 5 for fast completion
@@ -3564,7 +3591,7 @@ export async function loadWalletRequestsFromSupabase(): Promise<CloudRestoredWal
   try {
     const { data, error } = await client
       .from('wallet_requests')
-      .select('*')
+      .select(WALLET_REQUEST_COLUMNS)
       .order('created_at_ms', { ascending: false })
       .limit(250);
 
@@ -4014,7 +4041,7 @@ export function subscribeSupabaseTradesRealtime(
 
       const { data, error } = await client
         .from('trades')
-        .select('*')
+        .select(TRADE_COLUMNS)
         .or(filters.join(','))
         .order('created_at', { ascending: false })
         .order('settled_at', { ascending: false })
@@ -4065,7 +4092,7 @@ export function subscribeSupabaseDailyBalancesRealtime(
 
       const { data, error } = await client
         .from('daily_balances')
-        .select('*')
+        .select(DAILY_BALANCE_COLUMNS)
         .in('user_id', allIds)
         .order('date_key', { ascending: false })
         .limit(60);
@@ -4128,7 +4155,7 @@ export function subscribeSupabaseLeaderboardUsersRealtime(
     try {
       const { data, error } = await client
         .from('profiles')
-        .select('*')
+        .select(LEADERBOARD_PROFILE_COLUMNS)
         .eq('is_public_leaderboard', true)
         .order('total_profit', { ascending: false })
         .limit(50);

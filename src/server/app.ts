@@ -4325,11 +4325,30 @@ export async function createBrokerApp(
       return;
     }
 
+    const preWithdrawUid =
+      verifiedFirebaseRequestAuth.get(req)?.uid ||
+      userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) ||
+      ctx.user.id;
+    let authoritativeLiveBalance = ctx.account.live.balance;
+    if (isServerSupabaseConfigured()) {
+      const freshProfile = await fetchSingleProfileFromSupabaseRest(
+        preWithdrawUid,
+        ctx.user.email
+      ).catch(() => null);
+      if (freshProfile) {
+        const rawBal = Number(freshProfile.live_balance);
+        if (Number.isFinite(rawBal) && rawBal >= 0) {
+          authoritativeLiveBalance = Math.round(rawBal * 100) / 100;
+          ctx.account.live.balance = authoritativeLiveBalance;
+        }
+      }
+    }
+
     const validation = validateWithdrawalForMethod({
       method,
       amount: parsedAmount,
       destinationAddress,
-      liveBalance: ctx.account.live.balance,
+      liveBalance: authoritativeLiveBalance,
     });
 
     if (!validation.valid) {
@@ -4352,8 +4371,40 @@ export async function createBrokerApp(
       }
     }
 
-    ctx.account.live.balance =
-      Math.round((ctx.account.live.balance - validation.normalizedAmount) * 100) / 100;
+    const targetWithdrawUid =
+      verifiedFirebaseRequestAuth.get(req)?.uid ||
+      userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) ||
+      ctx.user.id;
+    let confirmedSupabaseBalance: number | undefined;
+    const withdrawIdempotencyKey = `withdraw_debit:${crypto.randomUUID()}`;
+
+    if (isServerSupabaseConfigured()) {
+      userCloudHydrationCache.delete(targetWithdrawUid);
+      const deltaRes = await applyWalletDeltaInSupabaseRest({
+        uid: targetWithdrawUid,
+        email: ctx.user.email,
+        deltaUsd: -validation.normalizedAmount,
+        displayName: ctx.user.fullName,
+        country: ctx.user.country,
+        idempotencyKey: withdrawIdempotencyKey,
+      }).catch(() => ({ ok: false as const }));
+      if (!deltaRes || !deltaRes.ok) {
+        res.status(502).json({
+          error: 'Could not deduct balance in database. Please try again shortly.',
+        });
+        return;
+      }
+      if (typeof deltaRes.newBalance === 'number' && Number.isFinite(deltaRes.newBalance)) {
+        confirmedSupabaseBalance = Math.max(0, Math.round(deltaRes.newBalance * 100) / 100);
+        ctx.account.live.balance = confirmedSupabaseBalance;
+      } else {
+        ctx.account.live.balance =
+          Math.round((ctx.account.live.balance - validation.normalizedAmount) * 100) / 100;
+      }
+    } else {
+      ctx.account.live.balance =
+        Math.round((ctx.account.live.balance - validation.normalizedAmount) * 100) / 100;
+    }
 
     const networkDisplay = method.kind === 'CUSTOM' ? method.label : method.kind;
     const withdrawalReq = createWithdrawalRequest({
@@ -4385,25 +4436,6 @@ export async function createBrokerApp(
     touchUserLedger(ctx.account);
     ctx.persist();
 
-    const targetWithdrawUid =
-      verifiedFirebaseRequestAuth.get(req)?.uid ||
-      userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) ||
-      ctx.user.id;
-    userCloudHydrationCache.delete(targetWithdrawUid);
-    const walletSyncPromise = isServerSupabaseConfigured()
-      ? Promise.all([
-          syncWalletRequestToSupabaseRest(withdrawalReq, 'WITHDRAWAL'),
-          applyWalletDeltaInSupabaseRest({
-            uid: targetWithdrawUid,
-            email: ctx.user.email,
-            deltaUsd: -validation.normalizedAmount,
-            displayName: ctx.user.fullName,
-            country: ctx.user.country,
-            idempotencyKey: `withdraw_debit:${withdrawalReq.id}`,
-          }),
-        ]).catch(() => false)
-      : Promise.resolve(false);
-
     const [emailNotification] = await Promise.all([
       sendPendingWithdrawEmail({
         email: ctx.user.email,
@@ -4413,13 +4445,18 @@ export async function createBrokerApp(
         destinationAddress: validation.normalizedAddress,
         liveBalance: ctx.account.live.balance,
       }),
-      isServerless ? walletSyncPromise : Promise.resolve(false),
+      isServerSupabaseConfigured()
+        ? syncWalletRequestToSupabaseRest(withdrawalReq, 'WITHDRAWAL').catch(() => false)
+        : Promise.resolve(false),
     ]);
 
     res.status(201).json({
       request: withdrawalReq,
       transaction: tx,
       state: toAccountState(ctx.account, ctx.label),
+      ...(confirmedSupabaseBalance !== undefined
+        ? { supabaseBalance: confirmedSupabaseBalance }
+        : {}),
       emailNotification,
     });
   });
@@ -5633,11 +5670,7 @@ export async function createBrokerApp(
             })
           : Promise.resolve({ ok: false }),
       ]);
-      if (isServerless) {
-        await reviewSyncPromise.catch(() => false);
-      } else {
-        void reviewSyncPromise.catch(() => false);
-      }
+      await reviewSyncPromise.catch(() => false);
     }
     res.json({
       request: result.request,
@@ -5813,11 +5846,7 @@ export async function createBrokerApp(
             })
           : Promise.resolve({ ok: false }),
       ]);
-      if (isServerless) {
-        await reviewSyncPromise.catch(() => false);
-      } else {
-        void reviewSyncPromise.catch(() => false);
-      }
+      await reviewSyncPromise.catch(() => false);
     }
     res.json({
       request: result.request,

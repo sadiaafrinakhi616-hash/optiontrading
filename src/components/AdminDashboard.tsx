@@ -2518,7 +2518,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     };
     void refreshOtc();
-    const timer = window.setInterval(() => void refreshOtc(), 2000);
+    const timer = window.setInterval(() => void refreshOtc(), 15000);
     return () => clearInterval(timer);
   }, [adminToken, activeTab, setOtcControls, setOtcExposures]);
 

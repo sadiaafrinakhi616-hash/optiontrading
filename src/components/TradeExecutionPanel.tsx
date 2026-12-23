@@ -13,7 +13,6 @@ import {
   EXPIRATION_OPTIONS,
   EXPIRATION_PRESET_GRID,
   calculatePayout,
-  evaluateFloatingOutcome,
   formatAssetPrice,
   formatCountdown,
   formatCurrency,
@@ -128,6 +127,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   }, [oneClickTrade]);
 
   const handleActionClick = (dir: TradeDirection) => {
+    if (isSubmitting) return;
     if (oneClickTrade) {
       setConfirmDirection(null);
       void onPlaceTrade(dir);
@@ -192,6 +192,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   };
 
   const canAfford =
+    !isSubmitting &&
     marketEnabled &&
     !isRealWeekendClosed &&
     investment >= 1 &&
@@ -458,13 +459,13 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!canAfford}
+                disabled={!canAfford || isSubmitting}
                 onClick={() => {
                   const dir = confirmDirection;
                   setConfirmDirection(null);
                   void onPlaceTrade(dir);
                 }}
-                className={`px-2.5 py-1 rounded font-bold text-white cursor-pointer ${
+                className={`px-2.5 py-1 rounded font-bold text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   confirmDirection === 'UP' ? 'bg-[#00c853]' : 'bg-[#ff1744]'
                 }`}
               >
@@ -478,12 +479,12 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
         <div className="grid grid-cols-2 gap-[10px]">
           <button
             type="button"
-            disabled={!canAfford}
+            disabled={!canAfford || isSubmitting}
             onClick={() => handleActionClick('UP')}
             data-testid="mobile-buy-btn"
             className="h-[46px] px-3.5 rounded-[9px] bg-gradient-to-b from-[#00e660] via-[#00c853] to-[#009c40] hover:from-[#00f266] hover:to-[#00b048] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#3bff8c]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_6px_18px_rgba(0,200,83,0.3),0_2px_0_#006d2c] text-white font-bold text-[15px] flex items-center justify-between transition-all cursor-pointer"
           >
-            <span>{labels.buy}</span>
+            <span>{isSubmitting ? 'Opening...' : labels.buy}</span>
             <span className="w-5 h-5 rounded-full bg-white/25 flex items-center justify-center shrink-0">
               <ArrowUp className="w-3 h-3 stroke-[2.75]" aria-hidden="true" />
             </span>
@@ -491,12 +492,12 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
 
           <button
             type="button"
-            disabled={!canAfford}
+            disabled={!canAfford || isSubmitting}
             onClick={() => handleActionClick('DOWN')}
             data-testid="mobile-sell-btn"
             className="h-[46px] px-3.5 rounded-[9px] bg-gradient-to-b from-[#ff5c6a] via-[#ff3b4e] to-[#d41e30] hover:from-[#ff6b78] hover:to-[#e02437] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#ff8b96]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_6px_18px_rgba(255,59,78,0.3),0_2px_0_#961421] text-white font-bold text-[15px] flex items-center justify-between transition-all cursor-pointer"
           >
-            <span>{labels.sell}</span>
+            <span>{isSubmitting ? 'Opening...' : labels.sell}</span>
             <span className="w-5 h-5 rounded-full bg-white/25 flex items-center justify-center shrink-0">
               <ArrowDown className="w-3 h-3 stroke-[2.75]" aria-hidden="true" />
             </span>
@@ -789,13 +790,13 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 <button
                   type="button"
                   data-testid="confirm-trade-submit-btn"
-                  disabled={!canAfford}
+                  disabled={!canAfford || isSubmitting}
                   onClick={() => {
                     const dir = confirmDirection;
                     setConfirmDirection(null);
                     void onPlaceTrade(dir);
                   }}
-                  className={`h-8 rounded-md font-bold text-white cursor-pointer ${
+                  className={`h-8 rounded-md font-bold text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                     confirmDirection === 'UP'
                       ? 'bg-[#00c853] hover:bg-[#00db5b]'
                       : 'bg-[#ff3b30] hover:bg-[#ff5147]'
@@ -811,12 +812,12 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
           <div className="flex flex-col gap-2 2xl:gap-2.5">
             <button
               type="button"
-              disabled={!canAfford}
+              disabled={!canAfford || isSubmitting}
               onClick={() => handleActionClick('UP')}
               data-testid="desktop-buy-btn"
               className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[9px] bg-gradient-to-b from-[#00e660] via-[#00c853] to-[#009c40] hover:from-[#00f266] hover:to-[#00b048] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#3bff8c]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_6px_18px_rgba(0,200,83,0.3),0_2px_0_#006d2c] text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer"
             >
-              <span>{labels.buy}</span>
+              <span>{isSubmitting ? 'Opening...' : labels.buy}</span>
               <span className="w-5 h-5 2xl:w-6 2xl:h-6 rounded-full bg-white/20 flex items-center justify-center">
                 <ArrowUp className="w-3 2xl:w-3.5 h-3 2xl:h-3.5 stroke-[2.75]" aria-hidden="true" />
               </span>
@@ -824,12 +825,12 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
 
             <button
               type="button"
-              disabled={!canAfford}
+              disabled={!canAfford || isSubmitting}
               onClick={() => handleActionClick('DOWN')}
               data-testid="desktop-sell-btn"
               className="h-[42px] 2xl:h-[46px] px-3 2xl:px-3.5 rounded-[9px] bg-gradient-to-b from-[#ff5247] via-[#ff3b30] to-[#cc1c12] hover:from-[#ff665c] hover:to-[#db2218] active:translate-y-[1px] disabled:opacity-45 disabled:cursor-not-allowed border border-[#ff867f]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_6px_18px_rgba(255,59,48,0.3),0_2px_0_#8f110a] text-white font-bold text-[14px] 2xl:text-[15px] flex items-center justify-between transition-all cursor-pointer"
             >
-              <span>{labels.sell}</span>
+              <span>{isSubmitting ? 'Opening...' : labels.sell}</span>
               <span className="w-5 h-5 2xl:w-6 2xl:h-6 rounded-full bg-white/20 flex items-center justify-center">
                 <ArrowDown className="w-3 2xl:w-3.5 h-3 2xl:h-3.5 stroke-[2.75]" aria-hidden="true" />
               </span>
@@ -890,16 +891,10 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 {activeTrades.map((trade) => {
                   const pairCodes = getPairCodes(trade.symbol, trade.pair);
                   const spotPrice = quotes?.[trade.symbol]?.price ?? trade.entryPrice;
-                  const floating = evaluateFloatingOutcome(
-                    trade.direction,
-                    trade.entryPrice,
-                    spotPrice,
-                    trade.amount,
-                    trade.payoutPercent
-                  );
                   const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
                   const isExpanded = expandedTradeId === trade.id;
+                  const isSettling = remainingMs === 0;
 
                   return (
                     <div key={trade.id} className="bg-[#06080c] hover:bg-[#0d1118] transition-colors">
@@ -941,18 +936,8 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                           >
                             {isUp ? '↑' : '↓'} {trade.amount} $
                           </span>
-                          <span
-                            className={`font-bold ${
-                              floating.outcome === 'WON'
-                                ? 'text-[#00c853]'
-                                : floating.outcome === 'LOST'
-                                  ? 'text-[#ff3b30]'
-                                  : 'text-slate-300'
-                            }`}
-                          >
-                            {floating.outcome === 'WON'
-                              ? formatCurrency(trade.amount + floating.profitLoss)
-                              : '$0.00'}
+                          <span className="font-semibold text-sky-400">
+                            {isSettling ? 'Settling...' : 'Pending'}
                           </span>
                         </div>
                       </button>

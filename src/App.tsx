@@ -1001,6 +1001,11 @@ export default function App() {
 
   const applyInitialAccountHint = useCallback(
     (profile: UserProfile, state?: AccountState | null) => {
+      // When Supabase is configured, never flash stale server/localStorage balances before hydration finishes.
+      if (getSupabaseConfig().configured) {
+        accountStateOwnerRef.current = profile.id;
+        return;
+      }
       const preferredMode = readPreferredAccountMode(profile.id);
       const serverMode =
         state?.accountMode === 'LIVE' || state?.accountMode === 'DEMO' ? state.accountMode : null;
@@ -1078,10 +1083,31 @@ export default function App() {
   const [otcFeedMode, setOtcFeedMode] = useState<'EXTERNAL_API_LIVE' | 'SMOOTH_INTERNAL_ENGINE'>(
     'SMOOTH_INTERNAL_ENGINE'
   );
-  const isSubmittingTrade = false;
+  const [isSubmittingTrade, setIsSubmittingTrade] = useState(false);
+  const isSubmittingTradeRef = useRef(false);
   const [isSwitchingAccount, setIsSwitchingAccount] = useState(false);
   const [tradeError, setTradeError] = useState<string | null>(null);
   const settlingRef = useRef(false);
+  const [toast, setToast] = useState<{
+    id: number;
+    kind: 'error' | 'success' | 'info';
+    message: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((kind: 'error' | 'success' | 'info', message: string) => {
+    const clean = message.trim();
+    if (!clean) return;
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const id = Date.now();
+    setToast({ id, kind, message: clean });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((prev) => (prev && prev.id === id ? null : prev));
+      toastTimerRef.current = null;
+    }, kind === 'error' ? 5500 : 3800);
+  }, []);
 
   const prevAdminRouteRef = useRef<boolean>(isAdminRoute);
 
@@ -2509,20 +2535,25 @@ export default function App() {
                 !hasHydratedUserAccountRef.current && !currentUserRef.current;
               currentUserRef.current = authData.user;
               persistActiveSession(authData.token ?? authTokenRef.current, authData.user);
-              applyInitialAccountHint(authData.user, authData.state);
+              if (!getSupabaseConfig().configured) {
+                applyInitialAccountHint(authData.user, authData.state);
+              }
               if (shouldShowHydrationLoader) {
                 setIsHydratingAccount(true);
               }
               setUser(authData.user);
               try {
+                let hydrationFailed = false;
                 await withBootTimeout(
                   hydrateUserFromSupabase(authData.user, {
                     liveBalance: authData.state?.liveBalance,
                     demoBalance: authData.state?.demoBalance,
                     accountMode: authData.state?.accountMode,
                     closedTradesCount: authData.state?.closedTrades?.length,
-                  }).catch(() => undefined),
-                  4000,
+                  }).catch(() => {
+                    hydrationFailed = true;
+                  }),
+                  10000,
                   undefined
                 );
                 if (isBootstrapAborted()) {
@@ -2530,6 +2561,9 @@ export default function App() {
                 }
                 if (getSupabaseConfig().configured) {
                   applyServerMetadataOnly(authData.state);
+                  if (hydrationFailed) {
+                    showToast('error', 'Could not refresh balance from database. Showing last confirmed state.');
+                  }
                 } else {
                   applyAccountState(authData.state);
                 }
@@ -3843,7 +3877,7 @@ export default function App() {
 
   useRealtimePersistence({
     enabled: Boolean(user && authChecked && !hasExplicitlyLoggedOutRef.current),
-    intervalMs: 1000,
+    intervalMs: 30000,
     getSnapshot: buildPersistenceSnapshot,
     onSyncSessionState: syncSessionStateAtomicallyInSupabase,
     onSyncDeposits: async (uid, deps) => {
@@ -3890,7 +3924,7 @@ export default function App() {
     void flushPendingCloudTrades();
     const timer = window.setInterval(() => {
       void flushPendingCloudTrades();
-    }, 2500);
+    }, 30000);
     const onOnline = () => {
       void flushPendingCloudTrades();
     };
@@ -4012,7 +4046,7 @@ export default function App() {
       }
     };
     void syncTickers();
-    const timer = window.setInterval(() => void syncTickers(), 3500);
+    const timer = window.setInterval(() => void syncTickers(), 15000);
     return () => {
       clearInterval(timer);
       window.removeEventListener('online', handleVisibilityOrOnline);
@@ -4775,7 +4809,9 @@ export default function App() {
           } catch {
             // Keep failed Supabase settlements marked pending so flushPendingCloudTrades retries
             // and stale realtime snapshots cannot revert balance or remove trade history.
-            if (!getSupabaseConfig().configured) {
+            if (getSupabaseConfig().configured) {
+              showToast('error', 'Trade settlement sync delayed. Retrying safely in background.');
+            } else {
               for (const t of job.expiredTrades) {
                 pendingCloudSettlementIdsRef.current.delete(t.id);
               }
@@ -4792,7 +4828,7 @@ export default function App() {
     }, msUntilExpiry);
     const intervalTimer = window.setInterval(() => {
       runSettlementCheck();
-    }, 50);
+    }, 1000);
 
     return () => {
       cancelled = true;
@@ -5571,6 +5607,9 @@ export default function App() {
 
   const handlePlaceTrade = useCallback(
     (direction: TradeDirection) => {
+      if (isSubmittingTradeRef.current) {
+        return Promise.resolve();
+      }
       primeTradeAudio();
       setTradeError(null);
 
@@ -5595,8 +5634,12 @@ export default function App() {
       });
       if (!orderCheck.valid) {
         setTradeError(orderCheck.error);
+        showToast('error', orderCheck.error);
         return Promise.resolve();
       }
+
+      isSubmittingTradeRef.current = true;
+      setIsSubmittingTrade(true);
 
       const clientNowMs = Date.now();
       const serverAlignedNowMs = clientNowMs + clockOffsetMsRef.current;
@@ -5638,6 +5681,8 @@ export default function App() {
           closedTrades: optimisticNext.closedTrades,
           transactions: optimisticNext.transactions,
         });
+        isSubmittingTradeRef.current = false;
+        setIsSubmittingTrade(false);
         return Promise.resolve();
       }
 
@@ -5851,11 +5896,12 @@ export default function App() {
                   };
                   return rolledBack;
                 });
-                setTradeError(
+                const errMsg =
                   openRes.reason === 'INSUFFICIENT_BALANCE'
                     ? 'Insufficient Live balance for this trade.'
-                    : 'Unable to open live trade in database. Please try again.'
-                );
+                    : 'Unable to open live trade in database. Please try again.';
+                setTradeError(errMsg);
+                showToast('error', errMsg);
                 return;
               } else {
                 uncloudedOpenTradeIdsRef.current.add(localTrade.id);
@@ -5882,7 +5928,9 @@ export default function App() {
                   accountRef.current = rolledBack;
                   return rolledBack;
                 });
-                setTradeError('Network error opening live trade. Please try again.');
+                const errMsg = 'Network error opening live trade. Please try again.';
+                setTradeError(errMsg);
+                showToast('error', errMsg);
                 return;
               }
               uncloudedOpenTradeIdsRef.current.add(localTrade.id);
@@ -5988,6 +6036,10 @@ export default function App() {
           }
 
           await mirrorToBackend();
+        })
+        .finally(() => {
+          isSubmittingTradeRef.current = false;
+          setIsSubmittingTrade(false);
         });
 
       tradeSubmitQueueRef.current = task;
@@ -6004,6 +6056,7 @@ export default function App() {
       payouts,
       platformSettings.soundEnabled,
       selectedSymbol,
+      showToast,
       syncDemoLedger,
     ]
   );
@@ -6256,10 +6309,19 @@ export default function App() {
       state?: AccountState;
     }>(res, 'Deposit submission failed.');
     if (!parsed.ok || !parsed.data?.request) {
-      throw new Error(parsed.error ?? 'Deposit submission failed.');
+      const errMsg = parsed.error ?? 'Deposit submission failed.';
+      showToast('error', errMsg);
+      throw new Error(errMsg);
     }
-    if (parsed.data.state) applyAccountState(parsed.data.state);
+    if (parsed.data.state) {
+      if (getSupabaseConfig().configured) {
+        applyServerMetadataOnly(parsed.data.state);
+      } else {
+        applyAccountState(parsed.data.state);
+      }
+    }
     setRecentDeposits((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
+    showToast('success', 'Deposit request submitted for review.');
     return parsed.data.request;
   };
 
@@ -6312,30 +6374,67 @@ export default function App() {
     otpChallengeToken: string;
     otpCode: string;
   }): Promise<CryptoWithdrawalRequest> => {
+    const cleanAmount = Math.round(Number(params.amount) * 100) / 100;
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      const msg = 'Withdrawal amount must be greater than $0.';
+      showToast('error', msg);
+      throw new Error(msg);
+    }
+    if (cleanAmount > accountRef.current.liveBalance + 0.001) {
+      const msg = 'Insufficient Live balance for this withdrawal.';
+      showToast('error', msg);
+      throw new Error(msg);
+    }
     const res = await apiFetch('/api/wallet/withdraw', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      body: JSON.stringify({ ...params, amount: cleanAmount }),
     });
     const parsed = await parseApiResponse<{
       error?: string;
       request?: CryptoWithdrawalRequest;
       state?: AccountState;
+      supabaseBalance?: number;
     }>(res, 'Withdrawal request failed.');
     if (!parsed.ok || !parsed.data?.request) {
-      throw new Error(parsed.error ?? 'Withdrawal request failed.');
+      const msg = parsed.error ?? 'Withdrawal request failed.';
+      showToast('error', msg);
+      throw new Error(msg);
     }
-    if (parsed.data.state) applyAccountState(parsed.data.state);
+    const confirmedBalance =
+      typeof parsed.data.supabaseBalance === 'number' && Number.isFinite(parsed.data.supabaseBalance)
+        ? Math.max(0, Math.round(parsed.data.supabaseBalance * 100) / 100)
+        : undefined;
+    if (confirmedBalance !== undefined) {
+      setAccount((prev) => {
+        const next: AccountState = {
+          ...prev,
+          liveBalance: confirmedBalance,
+          balance: prev.accountMode === 'LIVE' ? confirmedBalance : prev.balance,
+          transactions: parsed.data?.state?.transactions ?? prev.transactions,
+          ledgerUpdatedAt: Math.max(
+            prev.ledgerUpdatedAt ?? 0,
+            parsed.data?.state?.ledgerUpdatedAt ?? Date.now()
+          ),
+        };
+        accountRef.current = next;
+        liveLedgerRef.current = {
+          ...liveLedgerRef.current,
+          liveBalance: confirmedBalance,
+          transactions: next.transactions,
+        };
+        return next;
+      });
+      if (quotexUserRef.current) {
+        const updated = { ...quotexUserRef.current, balance: confirmedBalance };
+        quotexUserRef.current = updated;
+        setQuotexUser(updated);
+      }
+    } else if (parsed.data.state) {
+      applyAccountState(parsed.data.state, { authoritativeMutation: true });
+    }
     setRecentWithdrawals((prev) => mergeWalletRequestsById([parsed.data!.request!], prev, 250));
-    const withdrawUid = firebaseActiveUserRef.current?.uid ?? currentUserRef.current?.id;
-    if (withdrawUid) {
-      void applyWalletDeltaToSupabaseUser({
-        uid: withdrawUid,
-        email: currentUserRef.current?.email,
-        deltaUsd: -parsed.data.request.amount,
-        idempotencyKey: `withdraw_debit:${parsed.data.request.id}`,
-      }).catch(() => undefined);
-    }
+    showToast('success', `Withdrawal of $${parsed.data.request.amount.toFixed(2)} submitted.`);
     return parsed.data.request;
   };
 
@@ -7329,6 +7428,31 @@ export default function App() {
         onRequestWithdrawOtp={handleRequestWithdrawOtp}
         onSubmitWithdrawal={handleSubmitCryptoWithdrawal}
       />
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="app-toast"
+          className={`fixed bottom-4 right-4 z-[120] max-w-sm flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border shadow-xl text-xs font-medium backdrop-blur-md transition-all ${
+            toast.kind === 'error'
+              ? 'bg-[#2a1215]/95 border-rose-500/45 text-rose-100'
+              : toast.kind === 'success'
+                ? 'bg-[#0f291c]/95 border-emerald-500/45 text-emerald-100'
+                : 'bg-[#161c28]/95 border-sky-500/45 text-sky-100'
+          }`}
+        >
+          <span className="leading-snug">{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="shrink-0 p-0.5 rounded hover:bg-white/10 text-current opacity-80 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

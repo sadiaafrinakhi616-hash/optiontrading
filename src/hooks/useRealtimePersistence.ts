@@ -78,7 +78,7 @@ function buildLocalBackupSig(backup: UserLedgerBackup): string {
 }
 
 export function createRealtimeSyncQueue(deps: RealtimeSyncQueueDeps) {
-  const intervalMs = Math.max(250, deps.intervalMs ?? 1000);
+  const intervalMs = Math.max(1000, deps.intervalMs ?? 30000);
   const nowFn = deps.now ?? (() => Date.now());
 
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -145,7 +145,8 @@ export function createRealtimeSyncQueue(deps: RealtimeSyncQueueDeps) {
       snap.ledgerUpdatedAt,
     ].join('|');
 
-    const heartbeatDue = nowMs - lastHeartbeatSentAt >= intervalMs;
+    const heartbeatDue =
+      lastHeartbeatSentAt === 0 || nowMs - lastHeartbeatSentAt >= Math.max(15000, intervalMs);
     if (sessionSig !== lastSessionSig || heartbeatDue) {
       const payload: SyncSessionStateInput = {
         uid: snap.uid,
@@ -174,7 +175,7 @@ export function createRealtimeSyncQueue(deps: RealtimeSyncQueueDeps) {
           deps.onSessionSynced?.(saved, payload);
         }
       } catch {
-        // Non-fatal; will retry automatically on next 1s tick
+        // Non-fatal; will retry automatically on next scheduled sync
       }
     }
 
@@ -313,7 +314,7 @@ export function useRealtimePersistence(options: UseRealtimePersistenceOptions): 
           ? latestOptionsRef.current.onSyncLeaderboardDaily(params)
           : Promise.resolve(),
       onSessionSynced: (saved, sent) => latestOptionsRef.current.onSessionSynced?.(saved, sent),
-      intervalMs: options.intervalMs ?? 1000,
+      intervalMs: options.intervalMs ?? 30000,
     });
   }
 
