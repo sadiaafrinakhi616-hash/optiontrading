@@ -2560,9 +2560,14 @@ export default function App() {
                   return;
                 }
                 if (getSupabaseConfig().configured) {
-                  applyServerMetadataOnly(authData.state);
-                  if (hydrationFailed) {
-                    showToast('error', 'Could not refresh balance from database. Showing last confirmed state.');
+                  if (hydrationFailed && !quotexUserRef.current && authData.state) {
+                    applyAccountState(authData.state);
+                    showToast('error', 'Could not reach Supabase balance. Showing server-confirmed balance.');
+                  } else {
+                    applyServerMetadataOnly(authData.state);
+                    if (hydrationFailed) {
+                      showToast('error', 'Could not refresh balance from database. Showing last confirmed state.');
+                    }
                   }
                 } else {
                   applyAccountState(authData.state);

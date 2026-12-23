@@ -3078,39 +3078,54 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         exportWalletRequest?: AdminWalletRequestBackupInput | null;
         emailNotification?: { deliveryMode?: string } | null;
         emailOutbox?: EmailOutboxEntry[];
+        supabaseCreditOk?: boolean;
+        supabaseBalance?: number;
       }>(res, `Failed to ${action} deposit.`);
       if (data.volumeStats) setStats(data.volumeStats);
       if (data.deposits) setDeposits(data.deposits);
       if (data.traders) setTraders(data.traders);
       if (data.affiliates) applyAffiliateOverview(data.affiliates);
       if (Array.isArray(data.emailOutbox)) setEmailOutbox(data.emailOutbox);
+      let cloudCreditVerified = Boolean(data.supabaseCreditOk);
       if (isCloudAdmin) {
         const cloudTasks: Promise<unknown>[] = [];
         if (data.exportWalletRequest) {
           cloudTasks.push(syncWalletRequestsToSupabase([data.exportWalletRequest]));
         }
-        if (data.exportTrader) {
-          if (action === 'approve' && data.request) {
-            const totalCredited =
-              Math.round((data.request.amount + (data.request.bonusAmount ?? 0)) * 100) / 100;
+        if (action === 'approve' && data.request && !data.supabaseCreditOk) {
+          const totalCredited =
+            Math.round((data.request.amount + (data.request.bonusAmount ?? 0)) * 100) / 100;
+          const creditUid = data.exportTrader?.id || data.request.userId;
+          const creditEmail = data.exportTrader?.email || data.request.userEmail;
+          if (creditUid && creditUid !== 'guest') {
             cloudTasks.push(
               applyWalletDeltaToSupabaseUser({
-                uid: data.exportTrader.id,
-                email: data.exportTrader.email,
+                uid: creditUid,
+                email: creditEmail,
                 deltaUsd: totalCredited,
-                displayName: data.exportTrader.fullName,
-                country: data.exportTrader.country,
+                displayName: data.exportTrader?.fullName || data.request.userName,
+                country: data.exportTrader?.country || 'BD',
                 idempotencyKey: `deposit_approve:${data.request.id}`,
+              }).then((newBal) => {
+                if (typeof newBal === 'number' && Number.isFinite(newBal)) {
+                  cloudCreditVerified = true;
+                }
+                return newBal;
               })
             );
           }
+        }
+        if (data.exportTrader) {
           cloudTasks.push(
             syncAdminUsersToSupabase([data.exportTrader], { skipLiveBalanceOverwrite: true })
           );
           cloudTasks.push(
             syncAdminWalletReviewToUserAccountSupabase({
               userEmail: data.exportTrader.email,
-              liveBalance: data.exportTrader.liveBalance,
+              liveBalance:
+                typeof data.supabaseBalance === 'number'
+                  ? data.supabaseBalance
+                  : data.exportTrader.liveBalance,
               ledgerUpdatedAt: data.exportTrader.ledgerUpdatedAt ?? Date.now(),
               depositedMethodIds: data.exportTrader.depositedMethodIds,
               depositRequest: data.request,
@@ -3133,11 +3148,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ? Math.round((data.request.amount + (data.request.bonusAmount ?? 0)) * 100) / 100
           : 0;
         const amtText = data.request ? formatEmailDollarAmount(totalCredited) : '';
-        const emailSuffix =
-          data.emailNotification?.deliveryMode === 'SENT'
-            ? `"${amtText} deposit complete" email sent to user Gmail.`
-            : `"${amtText} deposit complete" email logged in Email & OTP Alerts.`;
-        setActionMsg(`Deposit approved & credited to Live Balance. ${emailSuffix}`);
+        if (isCloudAdmin && !cloudCreditVerified && data.request?.userId !== 'guest') {
+          setActionErr(
+            `Deposit ${amtText} marked approved on server, but Supabase balance update failed. Please check user balance and Supabase SQL permissions.`
+          );
+        } else {
+          const emailSuffix =
+            data.emailNotification?.deliveryMode === 'SENT'
+              ? `"${amtText} deposit complete" email sent to user Gmail.`
+              : `"${amtText} deposit complete" email logged in Email & OTP Alerts.`;
+          const balSuffix =
+            typeof data.supabaseBalance === 'number'
+              ? ` New Live Balance: ${formatEmailDollarAmount(data.supabaseBalance)}.`
+              : '';
+          setActionMsg(`Deposit approved & credited to Live Balance.${balSuffix} ${emailSuffix}`);
+        }
       } else {
         setActionMsg('Deposit request rejected.');
       }

@@ -5653,12 +5653,14 @@ export async function createBrokerApp(
       deposits: [result.request],
       withdrawals: [],
     })[0];
+    let supabaseCreditOk = false;
+    let supabaseBalance: number | undefined;
     if (isServerSupabaseConfigured()) {
       const targetUid = targetUser
         ? userFirebaseUidByEmail.get(canonicalizeEmail(targetUser.email)) || targetUser.id
         : result.request.userId;
-      const reviewSyncPromise = Promise.all([
-        syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT'),
+      const [, deltaRes] = await Promise.all([
+        syncWalletRequestToSupabaseRest(result.request, 'DEPOSIT').catch(() => false),
         targetUid && targetUid !== 'guest'
           ? applyWalletDeltaInSupabaseRest({
               uid: targetUid,
@@ -5667,10 +5669,20 @@ export async function createBrokerApp(
               displayName: result.request.userName,
               country: targetUser?.country ?? 'BD',
               idempotencyKey: `deposit_approve:${result.request.id}`,
-            })
-          : Promise.resolve({ ok: false }),
+            }).catch(() => ({ ok: false as const }))
+          : Promise.resolve({ ok: false as const }),
       ]);
-      await reviewSyncPromise.catch(() => false);
+      if (deltaRes && deltaRes.ok) {
+        supabaseCreditOk = true;
+        if (typeof deltaRes.newBalance === 'number' && Number.isFinite(deltaRes.newBalance)) {
+          supabaseBalance = Math.max(0, Math.round(deltaRes.newBalance * 100) / 100);
+          if (targetUser) {
+            targetUser.account.live.balance = supabaseBalance;
+            touchUserLedger(targetUser.account);
+            saveUsersToDisk();
+          }
+        }
+      }
     }
     res.json({
       request: result.request,
@@ -5682,6 +5694,8 @@ export async function createBrokerApp(
       exportWalletRequest,
       emailNotification,
       emailOutbox: getAdminEmailOutbox(),
+      supabaseCreditOk,
+      ...(supabaseBalance !== undefined ? { supabaseBalance } : {}),
     });
   });
 

@@ -38,10 +38,14 @@ const REST_TIMEOUT_MS = 4500;
 const REST_KYC_TIMEOUT_MS = 15000;
 export const DEFAULT_SUPABASE_URL = 'https://syzsbptsqwsjvbkmqmkm.supabase.co';
 
-// Explicit column lists to minimize egress (bulk queries omit multi-MB base64 KYC images)
+// Explicit column lists to minimize egress (bulk queries omit multi-MB base64 KYC images).
+// PROFILE_CORE_COLUMNS omits optional ALTER TABLE columns so queries succeed even on older schemas.
+const PROFILE_CORE_COLUMNS =
+  'id,email,display_name,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,is_public_leaderboard,ledger_updated_at,created_at,updated_at';
 const PROFILE_LIGHT_COLUMNS =
   'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,opened_trade_ids,applied_wallet_keys,is_public_leaderboard,ledger_updated_at,last_seen_at,created_at,updated_at';
 const PROFILE_AUTH_COLUMNS = `${PROFILE_LIGHT_COLUMNS},kyc_submission`;
+const PROFILE_AUTH_CORE_COLUMNS = `${PROFILE_CORE_COLUMNS},kyc_submission`;
 const TRADE_COLUMNS =
   'id,user_id,email,symbol,pair,direction,amount,payout_percent,entry_price,exit_price,result,pnl,balance_after,opened_at,expires_at,settled_at,created_at';
 const WALLET_REQUEST_COLUMNS =
@@ -50,6 +54,27 @@ const PLATFORM_SETTINGS_COLUMNS =
   'id,payouts,otc_controls,otp_settings,leaderboard_settings,admin_passcode_hash,settings_updated_at,updated_at';
 const PAYMENT_METHOD_COLUMNS =
   'id,label,network_name,address,min_amount,confirmations,enabled,allow_deposit,allow_withdraw,kind,has_custom_scanner,scanner_updated_at,scanner_data_url,category,popular,icon_key,sort_order,updated_at';
+
+let useCoreProfileColumnsOnlyRest = false;
+function activeLightProfileCols(): string {
+  return useCoreProfileColumnsOnlyRest ? PROFILE_CORE_COLUMNS : PROFILE_LIGHT_COLUMNS;
+}
+function activeAuthProfileCols(): string {
+  return useCoreProfileColumnsOnlyRest ? PROFILE_AUTH_CORE_COLUMNS : PROFILE_AUTH_COLUMNS;
+}
+async function supabaseProfileGetWithFallback(
+  pathBuilder: (selectCols: string) => string,
+  withAuth = false
+): Promise<Response | null> {
+  const cols = withAuth ? activeAuthProfileCols() : activeLightProfileCols();
+  const res = await supabaseRestFetch(pathBuilder(cols));
+  if (res && !res.ok && res.status === 400 && !useCoreProfileColumnsOnlyRest) {
+    useCoreProfileColumnsOnlyRest = true;
+    const fallbackCols = withAuth ? PROFILE_AUTH_CORE_COLUMNS : PROFILE_CORE_COLUMNS;
+    return supabaseRestFetch(pathBuilder(fallbackCols));
+  }
+  return res;
+}
 
 export interface RuntimeSupabaseHeaderConfig {
   url: string;
@@ -994,14 +1019,17 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
     const queries: Array<Promise<Response | null>> = [];
     if (cleanId) {
       queries.push(
-        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=${PROFILE_LIGHT_COLUMNS}&limit=5`)
+        supabaseProfileGetWithFallback(
+          (cols) => `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=5`
+        )
       );
     }
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
-        supabaseRestFetch(
-          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${PROFILE_LIGHT_COLUMNS}&limit=10`
+        supabaseProfileGetWithFallback(
+          (cols) =>
+            `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${cols}&limit=10`
         )
       );
     }
@@ -1036,8 +1064,9 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
             }
           }
           if (extraIds.length > 0) {
-            const extraRes = await supabaseRestFetch(
-              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${PROFILE_LIGHT_COLUMNS}&limit=10`
+            const extraRes = await supabaseProfileGetWithFallback(
+              (cols) =>
+                `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${cols}&limit=10`
             );
             if (extraRes && extraRes.ok) {
               const extraRows = (await extraRes.json().catch(() => null)) as
@@ -1687,17 +1716,135 @@ export async function applyWalletDeltaInSupabaseRest(params: {
         body: JSON.stringify(rpcBody),
       });
     }
-    if (!res || !res.ok) return { ok: false };
-    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!data || data.ok !== true) return { ok: false };
-    return {
-      ok: true,
-      alreadyApplied: data.already_applied === true,
-      newBalance:
-        typeof data.new_balance === 'number' || typeof data.new_balance === 'string'
-          ? roundUsd(Math.max(0, toNum(data.new_balance, 0)))
-          : undefined,
+    if (res && res.ok) {
+      const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (data && data.ok === true) {
+        return {
+          ok: true,
+          alreadyApplied: data.already_applied === true,
+          newBalance:
+            typeof data.new_balance === 'number' || typeof data.new_balance === 'string'
+              ? roundUsd(Math.max(0, toNum(data.new_balance, 0)))
+              : undefined,
+        };
+      }
+    }
+
+    // Direct-table fallback when RPC is missing or fails on older schemas
+    const existingRes = await supabaseProfileGetWithFallback(
+      (cols) =>
+        `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=1`
+    );
+    let existingRow: Record<string, unknown> | null = null;
+    if (existingRes && existingRes.ok) {
+      const rows = (await existingRes.json().catch(() => [])) as Record<string, unknown>[];
+      if (Array.isArray(rows) && rows.length > 0) existingRow = rows[0];
+    }
+    if (!existingRow && cleanEmail) {
+      const byEmailRes = await supabaseProfileGetWithFallback(
+        (cols) =>
+          `profiles?email=eq.${encodeURIComponent(cleanEmail)}&select=${cols}&limit=5`
+      );
+      if (byEmailRes && byEmailRes.ok) {
+        const rows = (await byEmailRes.json().catch(() => [])) as Record<string, unknown>[];
+        if (Array.isArray(rows) && rows.length > 0) {
+          existingRow = pickAuthoritativeProfileRowRest(rows);
+        }
+      }
+    }
+
+    const nowMs = Date.now();
+    const cleanKey = params.idempotencyKey?.trim() || null;
+
+    if (!existingRow) {
+      if (roundedDelta <= 0) return { ok: false };
+      const initialBal = roundUsd(Math.max(0, roundedDelta));
+      const insertPayload: Record<string, unknown> = {
+        id: cleanId,
+        email: cleanEmail,
+        display_name: (params.displayName || 'Trader').trim().slice(0, 80),
+        country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
+        active_mode: 'LIVE',
+        live_balance: initialBal,
+        ledger_updated_at: nowMs,
+        updated_at: new Date().toISOString(),
+      };
+      if (cleanKey && !useCoreProfileColumnsOnlyRest) {
+        insertPayload.applied_wallet_keys = [cleanKey];
+      }
+      let insRes = await supabaseRestFetch('profiles?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify(insertPayload),
+      });
+      if (insRes && !insRes.ok && insRes.status === 400 && insertPayload.applied_wallet_keys) {
+        useCoreProfileColumnsOnlyRest = true;
+        delete insertPayload.applied_wallet_keys;
+        insRes = await supabaseRestFetch('profiles?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+          body: JSON.stringify(insertPayload),
+        });
+      }
+      if (insRes && insRes.ok) {
+        const insRows = (await insRes.json().catch(() => [])) as Record<string, unknown>[];
+        const newBal =
+          Array.isArray(insRows) && insRows[0]
+            ? roundUsd(Math.max(0, toNum(insRows[0].live_balance, initialBal)))
+            : initialBal;
+        return { ok: true, alreadyApplied: false, newBalance: newBal };
+      }
+      return { ok: false };
+    }
+
+    const targetId = typeof existingRow.id === 'string' && existingRow.id.trim()
+      ? existingRow.id.trim()
+      : cleanId;
+    const existingKeys = Array.isArray(existingRow.applied_wallet_keys)
+      ? existingRow.applied_wallet_keys.filter((k): k is string => typeof k === 'string')
+      : [];
+    const baseBal = roundUsd(Math.max(0, toNum(existingRow.live_balance, 0)));
+    if (cleanKey && existingKeys.includes(cleanKey)) {
+      return { ok: true, alreadyApplied: true, newBalance: baseBal };
+    }
+    const nextBal = roundUsd(Math.max(0, baseBal + roundedDelta));
+    const patchBody: Record<string, unknown> = {
+      live_balance: nextBal,
+      ledger_updated_at: Math.max(toNum(existingRow.ledger_updated_at, 0), nowMs),
+      updated_at: new Date().toISOString(),
     };
+    if (cleanKey && !useCoreProfileColumnsOnlyRest) {
+      patchBody.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
+    }
+    let patchRes = await supabaseRestFetch(
+      `profiles?id=eq.${encodeURIComponent(targetId)}`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify(patchBody),
+      }
+    );
+    if (patchRes && !patchRes.ok && patchRes.status === 400 && patchBody.applied_wallet_keys) {
+      useCoreProfileColumnsOnlyRest = true;
+      delete patchBody.applied_wallet_keys;
+      patchRes = await supabaseRestFetch(
+        `profiles?id=eq.${encodeURIComponent(targetId)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: JSON.stringify(patchBody),
+        }
+      );
+    }
+    if (patchRes && patchRes.ok) {
+      const rows = (await patchRes.json().catch(() => [])) as Record<string, unknown>[];
+      const confirmed =
+        Array.isArray(rows) && rows[0]
+          ? roundUsd(Math.max(0, toNum(rows[0].live_balance, nextBal)))
+          : nextBal;
+      return { ok: true, alreadyApplied: false, newBalance: confirmed };
+    }
+    return { ok: false };
   } catch {
     return { ok: false };
   }
@@ -1790,7 +1937,9 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
   if (!isServerSupabaseConfigured()) return null;
   try {
     const [profilesRes, walletsRes] = await Promise.all([
-      supabaseRestFetch(`profiles?select=${PROFILE_LIGHT_COLUMNS}&order=updated_at.desc&limit=500`),
+      supabaseProfileGetWithFallback(
+        (cols) => `profiles?select=${cols}&order=updated_at.desc&limit=500`
+      ),
       supabaseRestFetch(`wallet_requests?select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=500`),
     ]);
     if ((!profilesRes || !profilesRes.ok) && (!walletsRes || !walletsRes.ok)) {
@@ -2044,14 +2193,19 @@ export async function fetchSingleProfileFromSupabaseRest(
     const queries: Promise<Response | null>[] = [];
     if (cleanId) {
       queries.push(
-        supabaseRestFetch(`profiles?id=eq.${encodeURIComponent(cleanId)}&select=${PROFILE_AUTH_COLUMNS}&limit=5`)
+        supabaseProfileGetWithFallback(
+          (cols) => `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=5`,
+          true
+        )
       );
     }
     if (cleanEmail) {
       const candidates = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
       queries.push(
-        supabaseRestFetch(
-          `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${PROFILE_AUTH_COLUMNS}&limit=10`
+        supabaseProfileGetWithFallback(
+          (cols) =>
+            `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${cols}&limit=10`,
+          true
         )
       );
     }
@@ -2082,8 +2236,10 @@ export async function fetchSingleProfileFromSupabaseRest(
             }
           }
           if (extraIds.length > 0) {
-            const extraRes = await supabaseRestFetch(
-              `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${PROFILE_AUTH_COLUMNS}&limit=10`
+            const extraRes = await supabaseProfileGetWithFallback(
+              (cols) =>
+                `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${cols}&limit=10`,
+              true
             );
             if (extraRes && extraRes.ok) {
               const extraRows = (await extraRes.json().catch(() => null)) as Record<string, unknown>[] | null;
@@ -2099,8 +2255,9 @@ export async function fetchSingleProfileFromSupabaseRest(
       }
     } else if (cleanEmail && byId.size === 0) {
       const ilikeEmail = cleanEmail.replace(/[%_\\]/g, '\\$&');
-      const ciRes = await supabaseRestFetch(
-        `profiles?email=ilike.${encodeURIComponent(ilikeEmail)}&select=${PROFILE_AUTH_COLUMNS}&limit=5`
+      const ciRes = await supabaseProfileGetWithFallback(
+        (cols) => `profiles?email=ilike.${encodeURIComponent(ilikeEmail)}&select=${cols}&limit=5`,
+        true
       );
       if (ciRes && ciRes.ok) {
         const rows = (await ciRes.json().catch(() => null)) as Record<string, unknown>[] | null;

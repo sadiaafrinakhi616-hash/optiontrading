@@ -158,7 +158,11 @@ function normalizeEmail(email?: string | null): string | undefined {
   return clean.includes('@') ? clean : undefined;
 }
 
-// Explicit column projections avoid fetching multi-MB base64 KYC images or password hashes on routine reads
+// Explicit column projections avoid fetching multi-MB base64 KYC images or password hashes on routine reads.
+// PROFILE_CORE_COLUMNS omits optional ALTER TABLE columns (role, opened_trade_ids, applied_wallet_keys, last_seen_at)
+// so queries still succeed on older Supabase schemas that haven't run every migration yet.
+const PROFILE_CORE_COLUMNS =
+  'id,email,display_name,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,is_public_leaderboard,ledger_updated_at,created_at,updated_at';
 const PROFILE_COLUMNS =
   'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,opened_trade_ids,applied_wallet_keys,is_public_leaderboard,ledger_updated_at,last_seen_at,created_at,updated_at';
 const LEADERBOARD_PROFILE_COLUMNS =
@@ -178,6 +182,24 @@ const WALLET_REQUEST_COLUMNS =
 const NOTIFICATION_COLUMNS = 'id,title,message,category,created_at_ms,updated_at';
 const BONUS_CODE_COLUMNS =
   'id,code,bonus_percent,min_deposit,enabled,usage_count,created_at_ms,updated_at_ms,updated_at';
+
+function isMissingColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const msg = `${typeof e.message === 'string' ? e.message : ''} ${typeof e.details === 'string' ? e.details : ''}`.toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the')
+  );
+}
+
+let useCoreProfileColumnsOnly = false;
+function activeProfileColumns(): string {
+  return useCoreProfileColumnsOnly ? PROFILE_CORE_COLUMNS : PROFILE_COLUMNS;
+}
 
 function subscribeTableChanges(
   client: SupabaseClient,
@@ -655,21 +677,36 @@ async function resolveProfileRows(
   const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
 
   try {
-    const queries: Promise<unknown>[] = [];
-    if (cleanId) {
-      queries.push(
-        Promise.resolve(client.from('profiles').select(PROFILE_COLUMNS).eq('id', cleanId).limit(5))
-      );
-    }
-    if (cleanEmail) {
-      const candidateEmails = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
-      queries.push(
-        Promise.resolve(client.from('profiles').select(PROFILE_COLUMNS).in('email', candidateEmails).limit(10))
-      );
-    }
+    const cols = activeProfileColumns();
+    const runProfileLookup = async (selectCols: string) => {
+      const qList: Promise<unknown>[] = [];
+      if (cleanId) {
+        qList.push(
+          Promise.resolve(client.from('profiles').select(selectCols).eq('id', cleanId).limit(5))
+        );
+      }
+      if (cleanEmail) {
+        const candidateEmails = Array.from(new Set([cleanEmail, canonEmail].filter(Boolean)));
+        qList.push(
+          Promise.resolve(client.from('profiles').select(selectCols).in('email', candidateEmails).limit(10))
+        );
+      }
+      return Promise.all(qList);
+    };
 
     const byId = new Map<string, Record<string, unknown>>();
-    const results = await Promise.all(queries);
+    let results = await runProfileLookup(cols);
+    let sawMissingCol = false;
+    for (const res of results) {
+      const typed = res as { data?: unknown; error?: unknown } | null;
+      if (typed?.error && isMissingColumnError(typed.error)) {
+        sawMissingCol = true;
+      }
+    }
+    if (sawMissingCol && cols !== PROFILE_CORE_COLUMNS) {
+      useCoreProfileColumnsOnly = true;
+      results = await runProfileLookup(PROFILE_CORE_COLUMNS);
+    }
     for (const res of results) {
       const typed = res as { data?: unknown; error?: unknown } | null;
       if (typed && !typed.error && Array.isArray(typed.data)) {
@@ -699,11 +736,11 @@ async function resolveProfileRows(
         if (extraIds.length > 0) {
           const { data: extraRows } = await client
             .from('profiles')
-            .select(PROFILE_COLUMNS)
+            .select(activeProfileColumns())
             .in('id', extraIds)
             .limit(10);
           if (Array.isArray(extraRows)) {
-            for (const raw of extraRows as Record<string, unknown>[]) {
+            for (const raw of extraRows as unknown as Record<string, unknown>[]) {
               const id = typeof raw.id === 'string' ? raw.id.trim() : '';
               if (id) byId.set(id, raw);
             }
@@ -721,11 +758,11 @@ async function resolveProfileRows(
         const candidates = Array.from(new Set([discoveredEmail, discoveredCanon].filter(Boolean)));
         const { data: siblingRows } = await client
           .from('profiles')
-          .select(PROFILE_COLUMNS)
+          .select(activeProfileColumns())
           .in('email', candidates)
           .limit(10);
         if (Array.isArray(siblingRows)) {
-          for (const raw of siblingRows as Record<string, unknown>[]) {
+          for (const raw of siblingRows as unknown as Record<string, unknown>[]) {
             const id = typeof raw.id === 'string' ? raw.id.trim() : '';
             if (id) byId.set(id, raw);
           }
@@ -826,11 +863,38 @@ export async function ensureSupabaseUserInitialized(params: {
       updated_at: new Date().toISOString(),
     };
 
-    const { data, error } = await client
+    let data: unknown = null;
+    let error: unknown = null;
+    const initialInsert = await client
       .from('profiles')
       .upsert(insertRow, { onConflict: 'id', ignoreDuplicates: true })
-      .select(PROFILE_COLUMNS)
+      .select(activeProfileColumns())
       .maybeSingle();
+    data = initialInsert.data;
+    error = initialInsert.error;
+
+    if (error && isMissingColumnError(error)) {
+      useCoreProfileColumnsOnly = true;
+      const coreInsertRow = {
+        id: params.uid.trim(),
+        email: cleanEmail ?? null,
+        display_name: cleanName,
+        country: cleanCountry,
+        active_mode: 'DEMO',
+        demo_balance: initialDemo,
+        live_balance: initialBalance,
+        is_public_leaderboard: true,
+        ledger_updated_at: nowMs,
+        updated_at: new Date().toISOString(),
+      };
+      const retry = await client
+        .from('profiles')
+        .upsert(coreInsertRow, { onConflict: 'id', ignoreDuplicates: true })
+        .select(PROFILE_CORE_COLUMNS)
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       // Fallback for older schemas missing `role` or `last_seen_at` columns
@@ -1172,51 +1236,88 @@ export async function applyWalletDeltaToSupabaseUser(params: {
   }
 
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    const cleanKey = params.idempotencyKey?.trim() || null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       const existing = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
       const nowMs = Date.now();
 
       if (!existing) {
         if (delta <= 0) return null;
         const nextBalance = roundUsd(Math.max(0, delta));
+        const insertObj: Record<string, unknown> = {
+          id: params.uid.trim(),
+          email: cleanEmail ?? null,
+          display_name: cleanName,
+          country: cleanCountry,
+          active_mode: 'LIVE',
+          live_balance: nextBalance,
+          ledger_updated_at: nowMs,
+          updated_at: new Date().toISOString(),
+        };
+        if (cleanKey && !useCoreProfileColumnsOnly) {
+          insertObj.applied_wallet_keys = [cleanKey];
+        }
         const { data, error } = await client
           .from('profiles')
-          .upsert(
-            {
-              id: params.uid.trim(),
-              email: cleanEmail ?? null,
-              display_name: cleanName,
-              country: cleanCountry,
-              active_mode: 'LIVE',
-              live_balance: nextBalance,
-              ledger_updated_at: nowMs,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'id' }
-          )
+          .upsert(insertObj, { onConflict: 'id' })
           .select('live_balance')
           .maybeSingle();
         if (!error && data) {
           return roundUsd(Math.max(0, toNum((data as { live_balance?: unknown }).live_balance, nextBalance)));
         }
+        if (error && isMissingColumnError(error)) {
+          useCoreProfileColumnsOnly = true;
+          delete insertObj.applied_wallet_keys;
+          const retry = await client
+            .from('profiles')
+            .upsert(insertObj, { onConflict: 'id' })
+            .select('live_balance')
+            .maybeSingle();
+          if (!retry.error && retry.data) {
+            return roundUsd(Math.max(0, toNum((retry.data as { live_balance?: unknown }).live_balance, nextBalance)));
+          }
+        }
         continue;
       }
 
       const targetId = String(existing.id);
+      const existingKeys = Array.isArray(existing.applied_wallet_keys)
+        ? existing.applied_wallet_keys.filter((k): k is string => typeof k === 'string')
+        : [];
+      if (cleanKey && existingKeys.includes(cleanKey)) {
+        return roundUsd(Math.max(0, toNum(existing.live_balance, 0)));
+      }
       const rawPrevLive = toNum(existing.live_balance, 0);
       const baseBalance = roundUsd(Math.max(0, rawPrevLive));
       const nextBalance = roundUsd(Math.max(0, baseBalance + delta));
-      const { data: updated, error } = await client
+      const updatePayload: Record<string, unknown> = {
+        live_balance: nextBalance,
+        ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), nowMs),
+        updated_at: new Date().toISOString(),
+      };
+      if (cleanKey && !useCoreProfileColumnsOnly) {
+        updatePayload.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
+      }
+
+      let { data: updated, error } = await client
         .from('profiles')
-        .update({
-          live_balance: nextBalance,
-          ledger_updated_at: Math.max(toNum(existing.ledger_updated_at, 0), nowMs),
-          updated_at: new Date().toISOString(),
-        })
+        .update(updatePayload)
         .eq('id', targetId)
-        .eq('live_balance', existing.live_balance ?? 0)
         .select('live_balance')
         .maybeSingle();
+
+      if (error && isMissingColumnError(error)) {
+        useCoreProfileColumnsOnly = true;
+        delete updatePayload.applied_wallet_keys;
+        const retry = await client
+          .from('profiles')
+          .update(updatePayload)
+          .eq('id', targetId)
+          .select('live_balance')
+          .maybeSingle();
+        updated = retry.data;
+        error = retry.error;
+      }
 
       if (!error && updated) {
         return roundUsd(Math.max(0, toNum((updated as { live_balance?: unknown }).live_balance, nextBalance)));
@@ -3144,11 +3245,23 @@ export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]>
   if (!client) return [];
 
   try {
-    const { data, error } = await client
+    const initial = await client
       .from('profiles')
-      .select(PROFILE_COLUMNS)
+      .select(activeProfileColumns())
       .order('updated_at', { ascending: false })
       .limit(250);
+    let data: unknown = initial.data;
+    let error: unknown = initial.error;
+    if (error && isMissingColumnError(error)) {
+      useCoreProfileColumnsOnly = true;
+      const retry = await client
+        .from('profiles')
+        .select(PROFILE_CORE_COLUMNS)
+        .order('updated_at', { ascending: false })
+        .limit(250);
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !Array.isArray(data)) return [];
     const consolidated = consolidateProfileRowsByEmail(data as Record<string, unknown>[]);
@@ -3168,11 +3281,23 @@ export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserA
   if (!client) return [];
 
   try {
-    const { data, error } = await client
+    const initial = await client
       .from('profiles')
-      .select(PROFILE_COLUMNS)
+      .select(activeProfileColumns())
       .order('updated_at', { ascending: false })
       .limit(250);
+    let data: unknown = initial.data;
+    let error: unknown = initial.error;
+    if (error && isMissingColumnError(error)) {
+      useCoreProfileColumnsOnly = true;
+      const retry = await client
+        .from('profiles')
+        .select(PROFILE_CORE_COLUMNS)
+        .order('updated_at', { ascending: false })
+        .limit(250);
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !Array.isArray(data)) return [];
     const consolidated = consolidateProfileRowsByEmail(data as Record<string, unknown>[]);
@@ -3199,11 +3324,23 @@ export async function loadAdminProfilesBundleFromSupabase(): Promise<{
   }
 
   try {
-    const { data, error } = await client
+    const initial = await client
       .from('profiles')
-      .select(PROFILE_COLUMNS)
+      .select(activeProfileColumns())
       .order('updated_at', { ascending: false })
       .limit(250);
+    let data: unknown = initial.data;
+    let error: unknown = initial.error;
+    if (error && isMissingColumnError(error)) {
+      useCoreProfileColumnsOnly = true;
+      const retry = await client
+        .from('profiles')
+        .select(PROFILE_CORE_COLUMNS)
+        .order('updated_at', { ascending: false })
+        .limit(250);
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !Array.isArray(data)) {
       return { traders: [], userAccounts: [], quotexUsers: [], rawRows: [] };
@@ -3242,11 +3379,23 @@ export async function syncAdminUsersToSupabase(
   try {
     let rawProfileRows = options?.existingRawRows;
     if (!Array.isArray(rawProfileRows)) {
-      const { data, error: rawLoadError } = await client
+      const initial = await client
         .from('profiles')
-        .select(PROFILE_COLUMNS)
+        .select(activeProfileColumns())
         .order('updated_at', { ascending: false })
         .limit(250);
+      let data: unknown = initial.data;
+      let rawLoadError: unknown = initial.error;
+      if (rawLoadError && isMissingColumnError(rawLoadError)) {
+        useCoreProfileColumnsOnly = true;
+        const retry = await client
+          .from('profiles')
+          .select(PROFILE_CORE_COLUMNS)
+          .order('updated_at', { ascending: false })
+          .limit(250);
+        data = retry.data;
+        rawLoadError = retry.error;
+      }
       if (rawLoadError && !Array.isArray(data)) {
         return { syncedCount: 0 };
       }
