@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowDownRight, ArrowUpRight, Clock, Minus, Plus } from 'lucide-react';
 import {
+  evaluateFloatingOutcome,
   formatAssetPrice,
   formatCountdown,
   formatCurrency,
@@ -149,9 +150,18 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
               <div className="lg:hidden divide-y divide-white/[0.06]">
                 {activeTrades.map((trade) => {
                   const livePrice = quotes[trade.symbol]?.price ?? trade.entryPrice;
+                  const floating = evaluateFloatingOutcome(
+                    trade.direction,
+                    trade.entryPrice,
+                    livePrice,
+                    trade.amount,
+                    trade.payoutPercent
+                  );
                   const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
                   const isSettling = remainingMs === 0;
+                  const isWinning = floating.outcome === 'WON';
+                  const isLosing = floating.outcome === 'LOST';
                   return (
                     <div key={`mob-act-${trade.id}`} className="px-4 py-2.5 flex items-center justify-between gap-3">
                       <div className="min-w-0">
@@ -175,8 +185,24 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
                         </div>
                       </div>
                       <div className="text-right shrink-0">
-                        <div className="text-xs font-mono tabular-nums font-bold text-sky-400">
-                          {isSettling ? 'Settling...' : 'Pending'}
+                        <div
+                          className={`text-xs font-mono tabular-nums font-bold ${
+                            isSettling
+                              ? 'text-sky-400'
+                              : isWinning
+                                ? 'text-[#00c853]'
+                                : isLosing
+                                  ? 'text-[#ff1744]'
+                                  : 'text-slate-300'
+                          }`}
+                        >
+                          {isSettling
+                            ? 'Settling...'
+                            : isWinning
+                              ? `WIN ${formatCurrency(floating.profitLoss, true)}`
+                              : isLosing
+                                ? `LOSS ${formatCurrency(floating.profitLoss, true)}`
+                                : 'TIE $0.00'}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-400 flex items-center justify-end gap-1 mt-0.5">
                           <Clock className="w-3 h-3" aria-hidden="true" />
@@ -196,15 +222,24 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
                   <th className="py-2 px-2 text-right">Entry</th>
                   <th className="py-2 px-2 text-right">Live</th>
                   <th className="py-2 px-2 text-right">Time</th>
-                  <th className="py-2 px-3 text-right">Status</th>
+                  <th className="py-2 px-3 text-right">Live P&amp;L</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] text-xs">
                 {activeTrades.map((trade) => {
                   const livePrice = quotes[trade.symbol]?.price ?? trade.entryPrice;
+                  const floating = evaluateFloatingOutcome(
+                    trade.direction,
+                    trade.entryPrice,
+                    livePrice,
+                    trade.amount,
+                    trade.payoutPercent
+                  );
                   const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
                   const isSettling = remainingMs === 0;
+                  const isWinning = floating.outcome === 'WON';
+                  const isLosing = floating.outcome === 'LOST';
 
                   return (
                     <tr key={trade.id} className="hover:bg-white/[0.03] transition-colors">
@@ -240,9 +275,25 @@ export const TradesHistoryPanel: React.FC<TradesHistoryPanelProps> = ({
                           {formatCountdown(remainingMs)}
                         </span>
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
-                        <span className="text-sky-400">
-                          {isSettling ? 'Settling...' : 'Pending'}
+                      <td className="py-2 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap">
+                        <span
+                          className={
+                            isSettling
+                              ? 'text-sky-400'
+                              : isWinning
+                                ? 'text-[#00c853]'
+                                : isLosing
+                                  ? 'text-[#ff1744]'
+                                  : 'text-slate-300'
+                          }
+                        >
+                          {isSettling
+                            ? 'Settling...'
+                            : isWinning
+                              ? `WIN ${formatCurrency(floating.profitLoss, true)}`
+                              : isLosing
+                                ? `LOSS ${formatCurrency(floating.profitLoss, true)}`
+                                : 'TIE $0.00'}
                         </span>
                       </td>
                     </tr>

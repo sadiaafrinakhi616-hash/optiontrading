@@ -13,6 +13,7 @@ import {
   EXPIRATION_OPTIONS,
   EXPIRATION_PRESET_GRID,
   calculatePayout,
+  evaluateFloatingOutcome,
   formatAssetPrice,
   formatCountdown,
   formatCurrency,
@@ -890,11 +891,23 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
               <>
                 {activeTrades.map((trade) => {
                   const pairCodes = getPairCodes(trade.symbol, trade.pair);
-                  const spotPrice = quotes?.[trade.symbol]?.price ?? trade.entryPrice;
+                  const spotPrice =
+                    (trade.symbol === selectedSymbol && livePrice > 0
+                      ? livePrice
+                      : quotes?.[trade.symbol]?.price) ?? trade.entryPrice;
+                  const floating = evaluateFloatingOutcome(
+                    trade.direction,
+                    trade.entryPrice,
+                    spotPrice,
+                    trade.amount,
+                    trade.payoutPercent
+                  );
                   const remainingMs = Math.max(0, trade.expiresAt - (nowMs + clockOffsetMs));
                   const isUp = trade.direction === 'UP';
                   const isExpanded = expandedTradeId === trade.id;
                   const isSettling = remainingMs === 0;
+                  const isWinning = floating.outcome === 'WON';
+                  const isLosing = floating.outcome === 'LOST';
 
                   return (
                     <div key={trade.id} className="bg-[#06080c] hover:bg-[#0d1118] transition-colors">
@@ -936,8 +949,24 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                           >
                             {isUp ? '↑' : '↓'} {trade.amount} $
                           </span>
-                          <span className="font-semibold text-sky-400">
-                            {isSettling ? 'Settling...' : 'Pending'}
+                          <span
+                            className={`font-bold ${
+                              isSettling
+                                ? 'text-sky-400'
+                                : isWinning
+                                  ? 'text-[#00c853]'
+                                  : isLosing
+                                    ? 'text-[#ff3b30]'
+                                    : 'text-slate-300'
+                            }`}
+                          >
+                            {isSettling
+                              ? 'Settling...'
+                              : isWinning
+                                ? `WIN ${formatCurrency(floating.profitLoss, true)}`
+                                : isLosing
+                                  ? `LOSS ${formatCurrency(floating.profitLoss, true)}`
+                                  : 'TIE $0.00'}
                           </span>
                         </div>
                       </button>
@@ -950,7 +979,17 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                               {formatAssetPrice(spotPrice, trade.symbol)}
                             </span>
                           </span>
-                          <span className="uppercase font-bold text-sky-400">LIVE</span>
+                          <span
+                            className={`uppercase font-bold ${
+                              isWinning
+                                ? 'text-[#00c853]'
+                                : isLosing
+                                  ? 'text-[#ff3b30]'
+                                  : 'text-slate-300'
+                            }`}
+                          >
+                            {isWinning ? 'WIN' : isLosing ? 'LOSS' : 'TIE'}
+                          </span>
                         </div>
                       )}
                     </div>

@@ -119,11 +119,11 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const isLive = accountMode === 'LIVE';
 
-  const handleSelectMode = async (mode: AccountMode) => {
-    if (mode !== accountMode) {
-      await onSwitchAccountMode(mode);
-    }
+  const handleSelectMode = (mode: AccountMode) => {
     setSwitcherOpen(false);
+    if (mode !== accountMode) {
+      void onSwitchAccountMode(mode);
+    }
   };
 
   const handleDemoRefillClick = async (e: React.MouseEvent) => {

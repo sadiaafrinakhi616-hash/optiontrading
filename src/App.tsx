@@ -6091,187 +6091,168 @@ export default function App() {
 
   const handleSwitchAccountMode = useCallback(
     async (mode: AccountMode) => {
-      setIsSwitchingAccount(true);
+      const currentMode = accountRef.current.accountMode;
+      if (currentMode === mode) return;
       setTradeError(null);
-      try {
-        const currentMode = accountRef.current.accountMode;
-        if (currentMode === 'DEMO') {
-          syncDemoLedger({
-            demoBalance: accountRef.current.demoBalance,
-            activeTrades: accountRef.current.activeTrades,
-            closedTrades: accountRef.current.closedTrades,
-            transactions: accountRef.current.transactions,
-          });
-        } else {
-          liveLedgerRef.current = {
-            liveBalance: accountRef.current.liveBalance,
-            activeTrades: accountRef.current.activeTrades,
-            closedTrades: accountRef.current.closedTrades,
-            transactions: accountRef.current.transactions,
+
+      if (currentMode === 'DEMO') {
+        syncDemoLedger({
+          demoBalance: accountRef.current.demoBalance,
+          activeTrades: accountRef.current.activeTrades,
+          closedTrades: accountRef.current.closedTrades,
+          transactions: accountRef.current.transactions,
+        });
+      } else {
+        liveLedgerRef.current = {
+          liveBalance: accountRef.current.liveBalance,
+          activeTrades: accountRef.current.activeTrades,
+          closedTrades: accountRef.current.closedTrades,
+          transactions: accountRef.current.transactions,
+        };
+      }
+
+      if (mode === 'DEMO') {
+        quotexAccountModeRef.current = 'DEMO';
+        writePreferredAccountMode(currentUserRef.current?.id, 'DEMO');
+        const localDemo = demoLedgerRef.current;
+        setAccount((prev) => {
+          const next: AccountState = {
+            ...prev,
+            accountMode: 'DEMO',
+            demoBalance: localDemo.demoBalance,
+            balance: localDemo.demoBalance,
+            activeTrades: localDemo.activeTrades,
+            closedTrades: localDemo.closedTrades,
+            transactions: localDemo.transactions,
           };
-        }
-
-        if (mode === 'DEMO') {
-          quotexAccountModeRef.current = 'DEMO';
-          writePreferredAccountMode(currentUserRef.current?.id, 'DEMO');
-          const localDemo = demoLedgerRef.current;
-          setAccount((prev) => {
-            const next: AccountState = {
-              ...prev,
-              accountMode: 'DEMO',
-              demoBalance: localDemo.demoBalance,
-              balance: localDemo.demoBalance,
-              activeTrades: localDemo.activeTrades,
-              closedTrades: localDemo.closedTrades,
-              transactions: localDemo.transactions,
-            };
-            accountRef.current = next;
-            return next;
-          });
-          if (getSupabaseConfig().configured && currentUserRef.current?.id) {
-            void syncSessionStateAtomicallyInSupabase({
-              uid: firebaseActiveUserRef.current?.uid ?? currentUserRef.current.id,
-              email: currentUserRef.current.email,
-              displayName: currentUserRef.current.fullName,
-              country: currentUserRef.current.country,
-              activeMode: 'DEMO',
-              demoBalance: localDemo.demoBalance,
-              ledgerUpdatedAt: Math.max(ledgerUpdatedAtRef.current, Date.now()),
-            }).catch(() => undefined);
-          }
-          if (!staticHostDetectedRef.current || hasExternalApiBase()) {
-            void apiFetch('/api/account/mode', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ mode: 'DEMO' }),
-            }).catch(() => undefined);
-          }
-          return;
-        }
-
-        // Switching to LIVE
-        quotexAccountModeRef.current = 'LIVE';
-        writePreferredAccountMode(currentUserRef.current?.id, 'LIVE');
+          accountRef.current = next;
+          return next;
+        });
+        setIsSwitchingAccount(false);
         if (getSupabaseConfig().configured && currentUserRef.current?.id) {
           void syncSessionStateAtomicallyInSupabase({
             uid: firebaseActiveUserRef.current?.uid ?? currentUserRef.current.id,
             email: currentUserRef.current.email,
             displayName: currentUserRef.current.fullName,
             country: currentUserRef.current.country,
-            activeMode: 'LIVE',
+            activeMode: 'DEMO',
+            demoBalance: localDemo.demoBalance,
             ledgerUpdatedAt: Math.max(ledgerUpdatedAtRef.current, Date.now()),
           }).catch(() => undefined);
         }
-        const activeFb = firebaseActiveUserRef.current;
-        const effectiveCloudUid = activeFb?.uid ?? currentUserRef.current?.id ?? null;
-        if (effectiveCloudUid && !quotexUserRef.current) {
-          void ensureSupabaseUserInitialized({
-            uid: effectiveCloudUid,
-            email: currentUserRef.current?.email || activeFb?.email || undefined,
-            displayName: currentUserRef.current?.fullName || activeFb?.displayName || 'Trader',
-            country: currentUserRef.current?.country || 'BD',
-            seedInitialBalance: liveLedgerRef.current.liveBalance,
-          })
-            .then((initialized) => {
-              const currentId = firebaseActiveUserRef.current?.uid ?? currentUserRef.current?.id;
-              if (initialized && currentId === effectiveCloudUid) {
-                quotexHydratedUidRef.current = effectiveCloudUid;
-                setQuotexUser(initialized);
-              }
-            })
-            .catch(() => undefined);
+        if (!staticHostDetectedRef.current || hasExternalApiBase()) {
+          void apiFetch('/api/account/mode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'DEMO' }),
+          }).catch(() => undefined);
         }
-
-        if (staticHostDetectedRef.current && !hasExternalApiBase()) {
-          setAccount((prev) => {
-            const liveSnap = liveLedgerRef.current;
-            const qClosed = quotexTradesRef.current.map(quotexTradeDocToClosedTrade);
-            const mergedClosed = mergeClosedTradesById(qClosed, liveSnap.closedTrades, 400);
-            const avail = quotexUserRef.current
-              ? computeAvailableLiveBalance(quotexUserRef.current.balance, liveSnap.activeTrades)
-              : prev.liveBalance;
-            const next: AccountState = {
-              ...prev,
-              accountMode: 'LIVE',
-              liveBalance: avail,
-              balance: avail,
-              activeTrades: liveSnap.activeTrades,
-              closedTrades: mergedClosed,
-              transactions: liveSnap.transactions,
-            };
-            accountRef.current = next;
-            return next;
-          });
-          return;
-        }
-
-        const res = await apiFetch('/api/account/mode', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'LIVE' }),
-        });
-        const parsed = await parseApiResponse<AccountState | { state?: AccountState }>(
-          res,
-          'Failed to switch account.'
-        );
-        if (parsed.isBackendUnavailable) {
-          ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, Date.now());
-          setAccount((prev) => {
-            const liveSnap = liveLedgerRef.current;
-            const next: AccountState = {
-              ...prev,
-              accountMode: 'LIVE',
-              balance: prev.liveBalance,
-              activeTrades: liveSnap.activeTrades,
-              closedTrades: liveSnap.closedTrades,
-              transactions: liveSnap.transactions,
-              ledgerUpdatedAt: ledgerUpdatedAtRef.current,
-            };
-            accountRef.current = next;
-            return next;
-          });
-          return;
-        }
-        if (!parsed.ok || !parsed.data) return;
-        const nextState = 'state' in parsed.data && parsed.data.state ? parsed.data.state : (parsed.data as AccountState);
-        if (nextState) {
-          if (getSupabaseConfig().configured) {
-            applyServerMetadataOnly(nextState);
-            setAccount((prev) => {
-              const liveSnap = liveLedgerRef.current;
-              const qClosed = quotexTradesRef.current.map(quotexTradeDocToClosedTrade);
-              const mergedClosed =
-                qClosed.length > 0 ? qClosed : liveSnap.closedTrades;
-              const avail = quotexUserRef.current
-                ? computeAvailableLiveBalance(quotexUserRef.current.balance, liveSnap.activeTrades)
-                : liveSnap.liveBalance;
-              const next: AccountState = {
-                ...prev,
-                accountMode: 'LIVE',
-                liveBalance: avail,
-                balance: avail,
-                activeTrades: liveSnap.activeTrades,
-                closedTrades: mergedClosed,
-                transactions: liveSnap.transactions,
-              };
-              accountRef.current = next;
-              return next;
-            });
-          } else {
-            applyAccountState(nextState, {
-              authoritativeMutation: true,
-            });
-          }
-        }
-        if (getSupabaseConfig().configured && currentUserRef.current) {
-          await refreshLiveStateFromSupabase({
-            profile: currentUserRef.current,
-            ignoreLocalGuard: true,
-          });
-        }
-      } finally {
-        setIsSwitchingAccount(false);
+        return;
       }
+
+      // Switching to LIVE — update UI synchronously at 0ms, sync cloud/server in background
+      quotexAccountModeRef.current = 'LIVE';
+      writePreferredAccountMode(currentUserRef.current?.id, 'LIVE');
+      setAccount((prev) => {
+        const liveSnap = liveLedgerRef.current;
+        const qClosed = quotexTradesRef.current.map(quotexTradeDocToClosedTrade);
+        const mergedClosed =
+          qClosed.length > 0
+            ? mergeClosedTradesById(qClosed, liveSnap.closedTrades, 400)
+            : liveSnap.closedTrades;
+        const avail = quotexUserRef.current
+          ? computeAvailableLiveBalance(quotexUserRef.current.balance, liveSnap.activeTrades)
+          : liveSnap.liveBalance;
+        const next: AccountState = {
+          ...prev,
+          accountMode: 'LIVE',
+          liveBalance: avail,
+          balance: avail,
+          activeTrades: liveSnap.activeTrades,
+          closedTrades: mergedClosed,
+          transactions: liveSnap.transactions,
+        };
+        accountRef.current = next;
+        return next;
+      });
+      setIsSwitchingAccount(false);
+
+      if (getSupabaseConfig().configured && currentUserRef.current?.id) {
+        void syncSessionStateAtomicallyInSupabase({
+          uid: firebaseActiveUserRef.current?.uid ?? currentUserRef.current.id,
+          email: currentUserRef.current.email,
+          displayName: currentUserRef.current.fullName,
+          country: currentUserRef.current.country,
+          activeMode: 'LIVE',
+          ledgerUpdatedAt: Math.max(ledgerUpdatedAtRef.current, Date.now()),
+        }).catch(() => undefined);
+      }
+
+      const activeFb = firebaseActiveUserRef.current;
+      const effectiveCloudUid = activeFb?.uid ?? currentUserRef.current?.id ?? null;
+      if (effectiveCloudUid && !quotexUserRef.current) {
+        void ensureSupabaseUserInitialized({
+          uid: effectiveCloudUid,
+          email: currentUserRef.current?.email || activeFb?.email || undefined,
+          displayName: currentUserRef.current?.fullName || activeFb?.displayName || 'Trader',
+          country: currentUserRef.current?.country || 'BD',
+          seedInitialBalance: liveLedgerRef.current.liveBalance,
+        })
+          .then((initialized) => {
+            const currentId = firebaseActiveUserRef.current?.uid ?? currentUserRef.current?.id;
+            if (initialized && currentId === effectiveCloudUid) {
+              quotexHydratedUidRef.current = effectiveCloudUid;
+              setQuotexUser(initialized);
+            }
+          })
+          .catch(() => undefined);
+      }
+
+      if (staticHostDetectedRef.current && !hasExternalApiBase()) {
+        return;
+      }
+
+      void (async () => {
+        try {
+          const res = await apiFetch('/api/account/mode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'LIVE' }),
+          });
+          if (quotexAccountModeRef.current !== 'LIVE') return;
+          const parsed = await parseApiResponse<AccountState | { state?: AccountState }>(
+            res,
+            'Failed to switch account.'
+          );
+          if (quotexAccountModeRef.current !== 'LIVE') return;
+          if (parsed.isBackendUnavailable || !parsed.ok || !parsed.data) return;
+          const nextState =
+            'state' in parsed.data && parsed.data.state
+              ? parsed.data.state
+              : (parsed.data as AccountState);
+          if (nextState) {
+            if (getSupabaseConfig().configured) {
+              applyServerMetadataOnly(nextState);
+            } else {
+              applyAccountState(nextState, {
+                authoritativeMutation: true,
+              });
+            }
+          }
+          if (
+            getSupabaseConfig().configured &&
+            currentUserRef.current &&
+            quotexAccountModeRef.current === 'LIVE'
+          ) {
+            void refreshLiveStateFromSupabase({
+              profile: currentUserRef.current,
+              ignoreLocalGuard: false,
+            }).catch(() => undefined);
+          }
+        } catch {
+          // Background sync failure keeps optimistic local switch intact
+        }
+      })();
     },
     [
       apiFetch,
