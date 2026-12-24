@@ -51,7 +51,7 @@ export interface SupabaseConnectionCheckResult {
   checkedAt: number;
 }
 
-export const SUPABASE_SETUP_SQL = `-- Option Trading — Complete Supabase Schema, Atomic RPC & Realtime Setup
+export const SUPABASE_SETUP_SQL = `-- Zentra Market — Complete Supabase Schema, Atomic RPC & Realtime Setup
 -- Paste this entire script into your Supabase Dashboard -> SQL Editor and click RUN.
 
 -- 1. Trader Profiles & Balances

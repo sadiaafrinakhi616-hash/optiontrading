@@ -101,7 +101,7 @@ async function startServer() {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Option Trading server listening on http://localhost:${PORT}`);
+    console.log(`Zentra Market server listening on http://localhost:${PORT}`);
   });
 
   const handleShutdown = () => {

@@ -238,7 +238,7 @@ export async function sendPlatformEmail(params: {
       const apiKey = process.env.RESEND_API_KEY?.trim() ?? '';
       const fromHeader = status.senderAddress?.includes('<')
         ? status.senderAddress
-        : `Option Trading <${status.senderAddress ?? 'onboarding@resend.dev'}>`;
+        : `Zentra Market <${status.senderAddress ?? 'onboarding@resend.dev'}>`;
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
@@ -306,7 +306,7 @@ export async function sendPlatformEmail(params: {
             });
 
       await transporter.sendMail({
-        from: `Option Trading <${fromAddr}>`,
+        from: `Zentra Market <${fromAddr}>`,
         replyTo: fromAddr,
         to: cleanTo,
         subject: params.subject,

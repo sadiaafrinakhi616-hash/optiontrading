@@ -426,7 +426,7 @@ async function fetchExternalJson(url: URL, apiKey: string, provider: OtcFeedProv
   const requestUrl = new URL(url.toString());
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'User-Agent': 'OptionTrading-OTC-Bridge/1.0',
+    'User-Agent': 'ZentraMarket-OTC-Bridge/1.0',
   };
 
   if (provider === 'twelvedata') {

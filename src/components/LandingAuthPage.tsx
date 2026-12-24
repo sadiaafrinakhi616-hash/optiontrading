@@ -436,12 +436,12 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
       {/* Top Navigation Bar - Obsidian Black 3D */}
       <header className="relative z-20 w-full border-b border-white/[0.08] bg-[#060910]/90 shadow-[0_12px_32px_rgba(0,0,0,0.85)]">
         <div className="max-w-[1360px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-3">
-          {/* Left: Option Trading Logo */}
+          {/* Left: Zentra Market Logo */}
           <button
             type="button"
             onClick={() => handleSwitchMode('login')}
             className="flex items-center cursor-pointer focus:outline-none"
-            aria-label="Option Trading Home"
+            aria-label="Zentra Market Home"
           >
             <Logo />
           </button>
@@ -678,7 +678,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                         <span>Gmail Security Verification</span>
                       </div>
                       <p className="text-xs sm:text-[13px] text-slate-300 leading-relaxed">
-                        We sent a 6-digit verification code to {otpPrompt.maskedEmail}. Enter it below to access your Option Trading account.
+                        We sent a 6-digit verification code to {otpPrompt.maskedEmail}. Enter it below to access your Zentra Market account.
                       </p>
                     </>
                   ) : otpPrompt.deliveryMode === 'PREVIEW_ONLY' ? (
@@ -1157,7 +1157,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
 
       {/* Public SEO Platform Overview, FAQ & Crawlable Footer */}
       <section
-        aria-label="Option Trading Platform Overview"
+        aria-label="Zentra Market Platform Overview"
         className="relative z-10 w-full border-t border-white/[0.06] bg-[#070a0f]/75 px-4 py-12"
       >
         <div className="max-w-5xl mx-auto space-y-10">
@@ -1166,7 +1166,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
               className="text-xl sm:text-2xl font-bold text-white tracking-tight"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              Option Trading – 24/7 Live OTC &amp; Forex Broker
+              Zentra Market – 24/7 Live OTC &amp; Forex Broker
             </h2>
             <p className="text-sm text-slate-400 leading-relaxed">
               Trade binary options across live Forex currency pairs and 24/7 OTC markets with real-time
@@ -1203,16 +1203,16 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
             </h2>
             <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
               <summary className="cursor-pointer font-medium text-slate-100">
-                What is Option Trading?
+                What is Zentra Market?
               </summary>
               <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
-                Option Trading is an online binary options trading platform offering 24/7 OTC markets, live
+                Zentra Market is an online binary options trading platform offering 24/7 OTC markets, live
                 Forex currency pairs, interactive candlestick charts, and instant trade execution.
               </p>
             </details>
             <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
               <summary className="cursor-pointer font-medium text-slate-100">
-                Does Option Trading offer a free demo account?
+                Does Zentra Market offer a free demo account?
               </summary>
               <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
                 Yes. Every trader can practice strategies risk-free with a $10,000 free Demo account before
@@ -1221,7 +1221,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
             </details>
             <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
               <summary className="cursor-pointer font-medium text-slate-100">
-                Are OTC markets available 24/7 on Option Trading?
+                Are OTC markets available 24/7 on Zentra Market?
               </summary>
               <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
                 Yes, OTC currency pairs remain open 24 hours a day, 7 days a week, alongside live global Forex
@@ -1230,17 +1230,17 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
             </details>
             <details className="rounded-xl border border-white/[0.08] bg-[#0d131d]/80 px-4 py-3 text-sm">
               <summary className="cursor-pointer font-medium text-slate-100">
-                What is the maximum payout on Option Trading?
+                What is the maximum payout on Zentra Market?
               </summary>
               <p className="mt-2 text-xs sm:text-[13px] text-slate-400 leading-relaxed">
-                Option Trading offers competitive payouts of up to 92% depending on the selected market pair
+                Zentra Market offers competitive payouts of up to 92% depending on the selected market pair
                 and session conditions.
               </p>
             </details>
           </div>
 
           <footer className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-6 border-t border-white/[0.06] text-xs text-slate-400">
-            <span>© {new Date().getFullYear()} Option Trading. Risk warning: trading involves risk of loss.</span>
+            <span>© {new Date().getFullYear()} Zentra Market. Risk warning: trading involves risk of loss.</span>
             <nav aria-label="Footer" className="flex items-center gap-4">
               <a href="/about.html" className="hover:text-white transition-colors">
                 About
@@ -1275,9 +1275,9 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                 {infoModal === 'blog' && <BookOpen className="w-5 h-5 text-[#f59e0b]" />}
                 {infoModal === 'forgot' && <ShieldCheck className="w-5 h-5 text-[#38bdf8]" />}
                 <h2 className="text-base font-bold text-white">
-                  {infoModal === 'about' && 'About Option Trading'}
+                  {infoModal === 'about' && 'About Zentra Market'}
                   {infoModal === 'faq' && 'Frequently Asked Questions'}
-                  {infoModal === 'blog' && 'Option Trading Insights'}
+                  {infoModal === 'blog' && 'Zentra Market Insights'}
                   {infoModal === 'forgot' && 'Password Recovery'}
                 </h2>
               </div>
@@ -1294,7 +1294,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
             {infoModal === 'about' && (
               <div className="pt-4 space-y-3 text-xs sm:text-sm text-slate-300 leading-relaxed">
                 <p>
-                  <strong className="text-white">Option Trading</strong> is a modern multi-asset digital options broker built for fast execution, transparent server-verified trade settlements, and 24/7 OTC &amp; live global Forex pairs.
+                  <strong className="text-white">Zentra Market</strong> is a modern multi-asset digital options broker built for fast execution, transparent server-verified trade settlements, and 24/7 OTC &amp; live global Forex pairs.
                 </p>
                 <div className="grid grid-cols-2 gap-3 pt-1">
                   <div className="rounded-xl well-3d-black p-3">
@@ -1325,7 +1325,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
               <div className="pt-4 space-y-3 text-xs sm:text-[13px] text-slate-300">
                 <div className="rounded-xl well-3d-black p-3">
                   <div className="font-semibold text-white mb-1">
-                    How do I start trading on Option Trading?
+                    How do I start trading on Zentra Market?
                   </div>
                   <p className="text-slate-400">
                     Click Demo account anytime for a $10,000 practice balance with zero sign-up, or register with your Gmail to unlock live deposits, leaderboard rankings, and withdrawals.
@@ -1504,7 +1504,7 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
                   </form>
                 ) : forgotSent ? (
                   <div className="rounded-xl bg-[#00e676]/10 border border-[#00e676]/30 p-3.5 text-slate-200">
-                    If <strong className="text-white">{forgotEmail}</strong> is registered with Option Trading, you can use Google Sign-In above for instant verified access or contact support to reset your password.
+                    If <strong className="text-white">{forgotEmail}</strong> is registered with Zentra Market, you can use Google Sign-In above for instant verified access or contact support to reset your password.
                   </div>
                 ) : (
                   <form

@@ -389,7 +389,7 @@ export const AffiliatePortal: React.FC<AffiliatePortalProps> = ({
           <button
             type="button"
             onClick={onBackToApp}
-            aria-label="Return to Option Trading"
+            aria-label="Return to Zentra Market"
             className="flex items-center cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1d9bf0] rounded"
           >
             <Logo />
@@ -1205,7 +1205,7 @@ export const AffiliatePortal: React.FC<AffiliatePortalProps> = ({
               <div className="lg:col-span-7 flex flex-col justify-between gap-6 py-2">
                 <div className="flex flex-col gap-4">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                    <span>Option Trading Partner Program</span>
+                    <span>Zentra Market Partner Program</span>
                     <span aria-hidden="true">·</span>
                     <span>RevShare up to 80%</span>
                     <span aria-hidden="true">·</span>

@@ -44,7 +44,7 @@ describe('emailAlerts pure helpers & templates', () => {
       email: 'ariyan@gmail.com',
       otpCode: '482913',
     });
-    assert.equal(loginMail.subject, 'Login Verification Code - Option Trading');
+    assert.equal(loginMail.subject, 'Login Verification Code - Zentra Market');
     assert.ok(loginMail.text.includes('OTP Code: 482913'));
     assert.ok(loginMail.html.includes('482913'));
 

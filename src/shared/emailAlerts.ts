@@ -106,7 +106,7 @@ function wrapCleanEmailHtml(params: {
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:10px;">
     <tr>
       <td style="padding:24px 28px;border-bottom:1px solid #e2e8f0;">
-        <div style="font-size:18px;font-weight:700;color:#0f172a;">Option Trading</div>
+        <div style="font-size:18px;font-weight:700;color:#0f172a;">Zentra Market</div>
         <div style="font-size:13px;color:#475569;margin-top:2px;">${escapeEmailHtml(params.title)}</div>
       </td>
     </tr>
@@ -131,11 +131,11 @@ export function buildLoginOtpEmailContent(params: {
   otpCode: string;
 }): { subject: string; text: string; html: string } {
   const name = params.fullName.trim() || 'Trader';
-  const subject = 'Login Verification Code - Option Trading';
+  const subject = 'Login Verification Code - Zentra Market';
   const text = [
     `Hello ${name},`,
     '',
-    `Use this 6-digit OTP verification code to log in to your Option Trading account (${params.email}):`,
+    `Use this 6-digit OTP verification code to log in to your Zentra Market account (${params.email}):`,
     '',
     `OTP Code: ${params.otpCode}`,
     '',
@@ -152,7 +152,7 @@ export function buildLoginOtpEmailContent(params: {
       </div>
       <p style="margin:14px 0 0;font-size:13px;color:#475569;">This verification code is valid for 5 minutes. Never share this code with anyone.</p>
     `.trim(),
-    footerNote: `You received this security email because a sign-in was requested for ${params.email} on Option Trading.`,
+    footerNote: `You received this security email because a sign-in was requested for ${params.email} on Zentra Market.`,
   });
 
   return { subject, text, html };
@@ -164,11 +164,11 @@ export function buildPasswordResetOtpEmailContent(params: {
   otpCode: string;
 }): { subject: string; text: string; html: string } {
   const name = params.fullName.trim() || 'Trader';
-  const subject = 'Password Reset Code - Option Trading';
+  const subject = 'Password Reset Code - Zentra Market';
   const text = [
     `Hello ${name},`,
     '',
-    `Use this 6-digit verification code to reset the password for your Option Trading account (${params.email}):`,
+    `Use this 6-digit verification code to reset the password for your Zentra Market account (${params.email}):`,
     '',
     `OTP Code: ${params.otpCode}`,
     '',
@@ -185,7 +185,7 @@ export function buildPasswordResetOtpEmailContent(params: {
       </div>
       <p style="margin:14px 0 0;font-size:13px;color:#475569;">This code expires in 5 minutes. Never share this verification code with anyone.</p>
     `.trim(),
-    footerNote: `You received this security email because a password reset was requested for ${params.email} on Option Trading.`,
+    footerNote: `You received this security email because a password reset was requested for ${params.email} on Zentra Market.`,
   });
 
   return { subject, text, html };
@@ -200,7 +200,7 @@ export function buildWithdrawOtpEmailContent(params: {
 }): { subject: string; text: string; html: string } {
   const name = params.fullName.trim() || 'Trader';
   const amountText = formatEmailDollarAmount(params.amount);
-  const subject = `Withdrawal Verification Code (${amountText}) - Option Trading`;
+  const subject = `Withdrawal Verification Code (${amountText}) - Zentra Market`;
   const text = [
     `Hello ${name},`,
     '',
@@ -229,7 +229,7 @@ export function buildWithdrawOtpEmailContent(params: {
       </div>
       <p style="margin:14px 0 0;font-size:13px;color:#475569;">This verification code expires in 5 minutes.</p>
     `.trim(),
-    footerNote: 'You received this security confirmation because a withdrawal request was initiated from your Option Trading account.',
+    footerNote: 'You received this security confirmation because a withdrawal request was initiated from your Zentra Market account.',
   });
 
   return { subject, text, html };
@@ -245,7 +245,7 @@ export function buildDepositCompleteEmailContent(params: {
   const name = params.fullName.trim() || 'Trader';
   const amountText = formatEmailDollarAmount(params.amount);
   const balanceText = formatEmailDollarAmount(params.liveBalance);
-  const subject = `${amountText} Deposit Complete - Option Trading`;
+  const subject = `${amountText} Deposit Complete - Zentra Market`;
   const text = [
     `Hello ${name},`,
     '',
@@ -268,7 +268,7 @@ export function buildDepositCompleteEmailContent(params: {
         <div><strong>New Live Balance:</strong> ${escapeEmailHtml(balanceText)}</div>
       </div>
     `.trim(),
-    footerNote: 'Account transaction notification from Option Trading.',
+    footerNote: 'Account transaction notification from Zentra Market.',
   });
 
   return { subject, text, html };
@@ -284,7 +284,7 @@ export function buildPendingWithdrawEmailContent(params: {
   const name = params.fullName.trim() || 'Trader';
   const amountText = formatEmailDollarAmount(params.amount);
   const balanceText = formatEmailDollarAmount(params.liveBalance);
-  const subject = `Pending Withdraw (${amountText}) - Option Trading`;
+  const subject = `Pending Withdraw (${amountText}) - Zentra Market`;
   const text = [
     `Hello ${name},`,
     '',
@@ -310,7 +310,7 @@ export function buildPendingWithdrawEmailContent(params: {
         <div><strong>Remaining Live Balance:</strong> ${escapeEmailHtml(balanceText)}</div>
       </div>
     `.trim(),
-    footerNote: 'Account withdrawal status update from Option Trading.',
+    footerNote: 'Account withdrawal status update from Zentra Market.',
   });
 
   return { subject, text, html };
@@ -324,7 +324,7 @@ export function buildCompleteWithdrawEmailContent(params: {
 }): { subject: string; text: string; html: string } {
   const name = params.fullName.trim() || 'Trader';
   const amountText = formatEmailDollarAmount(params.amount);
-  const subject = `Complete Withdraw (${amountText}) - Option Trading`;
+  const subject = `Complete Withdraw (${amountText}) - Zentra Market`;
   const text = [
     `Hello ${name},`,
     '',
@@ -345,7 +345,7 @@ export function buildCompleteWithdrawEmailContent(params: {
         <div><strong>Destination:</strong> ${escapeEmailHtml(params.destinationAddress)}</div>
       </div>
     `.trim(),
-    footerNote: 'Account withdrawal completion notification from Option Trading.',
+    footerNote: 'Account withdrawal completion notification from Zentra Market.',
   });
 
   return { subject, text, html };

@@ -46,7 +46,7 @@ export const Logo: React.FC<LogoProps> = ({ compact = false, hideTextOnMobile = 
           className={`${hideTextOnMobile ? 'hidden sm:inline' : ''} text-[13px] sm:text-[17px] font-bold tracking-tight text-white whitespace-nowrap`}
           style={{ fontFamily: 'var(--font-display)' }}
         >
-          Option Trading
+          Zentra Market
         </span>
       )}
     </div>
