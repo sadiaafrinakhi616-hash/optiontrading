@@ -1012,3 +1012,163 @@ test('POST /api/trades honors cloudStakeDeducted and cloudBalanceAfter without d
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('admin OTC control mode PATCH endpoints update all modes, return cloudSynced, and enforce owner/admin auth', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-otc-modes-test-'));
+  const prevDataDir = process.env.OT_DATA_DIR;
+  process.env.OT_DATA_DIR = tempDir;
+
+  try {
+    const { createBrokerApp } = await import('./app.ts');
+    const authStore = await import('./authStore.ts');
+    const platformStore = await import('./platformStore.ts');
+    const { app } = await createBrokerApp({ serverless: true });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const owner = authStore.findOrCreateGoogleUser({
+        email: 'shifatfx86@gmail.com',
+        fullName: 'Owner Admin',
+      });
+      const nonOwner = authStore.findOrCreateGoogleUser({
+        email: `trader.${Date.now()}@gmail.com`,
+        fullName: 'Regular Trader',
+      });
+      const ownerToken = authStore.createSessionToken(owner.id);
+      const nonOwnerToken = authStore.createSessionToken(nonOwner.id);
+      const adminToken = platformStore.createAdminToken();
+
+      const patchHeaders = (userTok?: string, admTok?: string) => {
+        const h: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Origin: 'https://zentramarket.vercel.app',
+          'X-Forwarded-Host': 'zentramarket.vercel.app',
+        };
+        if (userTok) h['X-User-Authorization'] = `Bearer ${userTok}`;
+        if (admTok) h.Authorization = `Bearer ${admTok}`;
+        return h;
+      };
+
+      // Non-owner must receive 403
+      const forbiddenRes = await fetch(`${base}/api/admin/otc-controls-all`, {
+        method: 'PATCH',
+        headers: patchHeaders(nonOwnerToken, adminToken),
+        body: JSON.stringify({ controlMode: 'FORCE_UP' }),
+      });
+      assert.equal(forbiddenRes.status, 403);
+
+      // Owner without admin token must receive 401
+      const unauthRes = await fetch(`${base}/api/admin/otc-controls-all`, {
+        method: 'PATCH',
+        headers: patchHeaders(ownerToken, undefined),
+        body: JSON.stringify({ controlMode: 'FORCE_UP' }),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      const updates: Array<{
+        url: string;
+        body: Record<string, unknown>;
+        check: (c: Record<string, unknown>) => boolean;
+      }> = [
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { controlMode: 'AUTO_MINOR_SIDE' },
+          check: (c) => c.controlMode === 'AUTO_MINOR_SIDE',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { controlMode: 'FORCE_UP' },
+          check: (c) => c.controlMode === 'FORCE_UP',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { controlMode: 'FORCE_DOWN' },
+          check: (c) => c.controlMode === 'FORCE_DOWN',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { controlMode: 'NEUTRAL' },
+          check: (c) => c.controlMode === 'NEUTRAL',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { smoothnessMode: 'NORMAL' },
+          check: (c) => c.smoothnessMode === 'NORMAL',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { candleSizeMode: 'MEDIUM' },
+          check: (c) => c.candleSizeMode === 'MEDIUM',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { marketPattern: 'UPTREND' },
+          check: (c) => c.marketPattern === 'UPTREND',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { marketPattern: 'DOWNTREND' },
+          check: (c) => c.marketPattern === 'DOWNTREND',
+        },
+        {
+          url: '/api/admin/otc-controls-all',
+          body: { marketPattern: 'RANGING' },
+          check: (c) => c.marketPattern === 'RANGING',
+        },
+        {
+          url: '/api/index?__vercel_path=admin%2Fotc-controls-all',
+          body: { srtrMode: true },
+          check: (c) => c.srtrMode === true,
+        },
+        {
+          url: '/api/admin/otc-controls/EURUSD_OTC',
+          body: { srtrMode: false, marketPattern: 'AUTO_MIXED' },
+          check: (c) => c.srtrMode === false && c.marketPattern === 'AUTO_MIXED',
+        },
+        {
+          url: '/api/admin/otc-controls/EURUSD_OTC',
+          body: { controlMode: 'FORCE_UP', marketPattern: 'UPTREND', upDownMode: true },
+          check: (c) => c.controlMode === 'FORCE_UP' && c.marketPattern === 'UPTREND' && c.upDownMode === true,
+        },
+        {
+          url: '/api/admin/otc-controls/EURUSD_OTC',
+          body: { upDownMode: false },
+          check: (c) => c.controlMode === 'FORCE_UP' && c.marketPattern === 'UPTREND' && c.upDownMode === false,
+        },
+      ];
+
+      for (const item of updates) {
+        const res = await fetch(`${base}${item.url}`, {
+          method: 'PATCH',
+          headers: patchHeaders(ownerToken, adminToken),
+          body: JSON.stringify(item.body),
+        });
+        assert.equal(res.status, 200, `${item.url} ${JSON.stringify(item.body)}`);
+        const json = (await res.json()) as {
+          otcControls: Record<string, Record<string, unknown>>;
+          cloudSynced?: boolean;
+          settingsUpdatedAt?: number;
+        };
+        assert.equal(typeof json.cloudSynced, 'boolean');
+        assert.equal(typeof json.settingsUpdatedAt, 'number');
+        assert.equal(item.check(json.otcControls.EURUSD_OTC), true);
+      }
+    } finally {
+      server.close();
+    }
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.OT_DATA_DIR;
+    } else {
+      process.env.OT_DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+

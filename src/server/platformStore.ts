@@ -209,6 +209,10 @@ function normalizeOtcControls(raw: unknown): OtcControlMap {
         controlMode: isValidOtcControlMode(item.controlMode)
           ? item.controlMode
           : 'NEUTRAL',
+        upDownMode:
+          typeof item.upDownMode === 'boolean'
+            ? item.upDownMode
+            : item.controlMode === 'AUTO_MINOR_SIDE',
         biasStrength:
           typeof item.biasStrength === 'number' &&
           Number.isFinite(item.biasStrength) &&
@@ -933,6 +937,7 @@ export function updateOtcControl(
   updates: {
     enabled?: unknown;
     controlMode?: unknown;
+    upDownMode?: unknown;
     biasStrength?: unknown;
     marketPattern?: unknown;
     smoothnessMode?: unknown;
@@ -960,6 +965,18 @@ export function updateOtcControl(
       return { ok: false, status: 400, error: 'Invalid OTC control mode.' };
     }
     next.controlMode = updates.controlMode;
+    if (updates.controlMode === 'AUTO_MINOR_SIDE' && updates.upDownMode === undefined) {
+      next.upDownMode = true;
+    }
+  }
+  if (updates.upDownMode !== undefined) {
+    if (typeof updates.upDownMode !== 'boolean') {
+      return { ok: false, status: 400, error: 'Up/Down mode must be boolean.' };
+    }
+    next.upDownMode = updates.upDownMode;
+    if (!updates.upDownMode && next.controlMode === 'AUTO_MINOR_SIDE') {
+      next.controlMode = 'NEUTRAL';
+    }
   }
   if (updates.biasStrength !== undefined) {
     const num = Number(updates.biasStrength);
@@ -1058,6 +1075,7 @@ export function updateOtcControl(
 
 export function updateAllOtcControls(updates: {
   controlMode?: unknown;
+  upDownMode?: unknown;
   biasStrength?: unknown;
   marketPattern?: unknown;
   smoothnessMode?: unknown;

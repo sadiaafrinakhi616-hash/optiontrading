@@ -510,6 +510,11 @@ export function sanitizePlatformSettingsForCloud(params: {
           symbol: sym,
           enabled: typeof src.enabled === 'boolean' ? src.enabled : true,
           controlMode: isValidOtcControlMode(src.controlMode) ? src.controlMode : 'NEUTRAL',
+          ...(typeof src.upDownMode === 'boolean'
+            ? { upDownMode: src.upDownMode }
+            : src.controlMode === 'AUTO_MINOR_SIDE'
+              ? { upDownMode: true }
+              : {}),
           biasStrength:
             typeof src.biasStrength === 'number' &&
             Number.isFinite(src.biasStrength) &&

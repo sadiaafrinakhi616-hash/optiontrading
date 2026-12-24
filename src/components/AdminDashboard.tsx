@@ -62,6 +62,7 @@ import {
   formatAssetPrice,
   formatCurrency,
   inferPaymentMethodCategory,
+  isUpDownModeEnabled,
   type AdminBroadcastNotification,
   type AdminLeaderboardCustomEntry,
   type AdminLeaderboardSettings,
@@ -541,8 +542,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   lbDirtyRef.current = lbDirty;
   const [savingLeaderboard, setSavingLeaderboard] = useState(false);
 
-  // OTC market busy state
+  // OTC market busy & inline feedback state
   const [otcBusySymbol, setOtcBusySymbol] = useState<OtcSymbol | null>(null);
+  const [otcFeedback, setOtcFeedback] = useState<{
+    kind: 'saving' | 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Broadcast notifications draft state
   const [notifTitle, setNotifTitle] = useState('');
@@ -2522,11 +2527,157 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => clearInterval(timer);
   }, [adminToken, activeTab, setOtcControls, setOtcExposures]);
 
+  const withOtcClientTimeout = async <T,>(
+    promise: Promise<T>,
+    ms: number,
+    fallback: T
+  ): Promise<T> => {
+    let timer: number | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((resolve) => {
+          timer = window.setTimeout(() => resolve(fallback), ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  };
+
+  const applyOtcPatchRequest = async (
+    url: string,
+    busyKey: OtcSymbol,
+    payload: Record<string, unknown>,
+    fallbackError: string,
+    msg: string
+  ) => {
+    if (!adminToken) {
+      const errMsg = 'Admin session is locked. Unlock admin panel to update OTC controls.';
+      setOtcFeedback({ kind: 'error', message: errMsg });
+      setActionErr(errMsg);
+      return;
+    }
+    otcMutationSeqRef.current += 1;
+    const mySeq = otcMutationSeqRef.current;
+    setOtcBusySymbol(busyKey);
+    setOtcFeedback({ kind: 'saving', message: 'Saving OTC setting...' });
+    setActionMsg(null);
+    setActionErr(null);
+
+    const controller = new AbortController();
+    const abortTimer = window.setTimeout(() => controller.abort(), 12_000);
+    try {
+      const res = await adminFetch(url, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (res.status === 401) {
+        const errMsg = 'Admin session expired. Enter your passcode again to change OTC controls.';
+        markAdminTabUnlocked(false);
+        lockSessionPreservingData();
+        setLockNotice(errMsg);
+        setOtcFeedback({ kind: 'error', message: errMsg });
+        setActionErr(errMsg);
+        return;
+      }
+      if (res.status === 403) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        const errMsg =
+          errBody?.error ||
+          'Admin owner session expired. Please sign in again as the owner account.';
+        setOtcFeedback({ kind: 'error', message: errMsg });
+        setActionErr(errMsg);
+        return;
+      }
+      const data = await readAdminJson<{
+        error?: string;
+        otcControls?: OtcControlMap;
+        settingsUpdatedAt?: number;
+        cloudSynced?: boolean;
+        otcExposures?: OtcLiveExposure[];
+      }>(res, fallbackError);
+      if (!data.otcControls) {
+        throw new Error(data.error ?? fallbackError);
+      }
+      const incomingTs =
+        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
+          ? data.settingsUpdatedAt
+          : 0;
+      if (mySeq === otcMutationSeqRef.current || incomingTs >= latestSettingsUpdatedAtRef.current) {
+        if (incomingTs > latestSettingsUpdatedAtRef.current) {
+          latestSettingsUpdatedAtRef.current = incomingTs;
+        }
+        setOtcControls(data.otcControls);
+        onOtcControlsUpdatedRef.current?.(data.otcControls, incomingTs || data.settingsUpdatedAt);
+      }
+      if (data.otcExposures) setOtcExposures(data.otcExposures);
+
+      const hasSupabase = getSupabaseConfig().configured;
+      if (data.cloudSynced) {
+        setCloudLastSyncedAt(Date.now());
+        const successMsg = `${msg} (Synced to Supabase)`;
+        setOtcFeedback({ kind: 'success', message: successMsg });
+        setActionMsg(successMsg);
+      } else if (hasSupabase || isCloudAdmin) {
+        const persistedTs = await withOtcClientTimeout(
+          savePlatformSettingsToSupabase(
+            payoutsFromDraft(payoutDraft),
+            data.otcControls,
+            data.settingsUpdatedAt,
+            { force: true }
+          ),
+          8_000,
+          null
+        );
+        if (persistedTs && persistedTs > 0) {
+          const effectiveTs = Math.max(incomingTs, persistedTs);
+          if (effectiveTs > latestSettingsUpdatedAtRef.current) {
+            latestSettingsUpdatedAtRef.current = effectiveTs;
+            onOtcControlsUpdatedRef.current?.(data.otcControls, effectiveTs);
+          }
+          void markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
+          setCloudLastSyncedAt(Date.now());
+          const successMsg = `${msg} (Synced to Supabase)`;
+          setOtcFeedback({ kind: 'success', message: successMsg });
+          setActionMsg(successMsg);
+        } else {
+          const warnMsg = `${msg} (Saved on server; Supabase sync failed — check database connection/quota.)`;
+          setOtcFeedback({ kind: 'error', message: warnMsg });
+          setActionErr(warnMsg);
+        }
+      } else {
+        const successMsg = `${msg} (Saved on live server)`;
+        setOtcFeedback({ kind: 'success', message: successMsg });
+        setActionMsg(successMsg);
+      }
+    } catch (err) {
+      const errMsg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Request timed out while saving OTC setting. Please try again.'
+          : err instanceof Error
+            ? err.message
+            : fallbackError;
+      setOtcFeedback({ kind: 'error', message: errMsg });
+      setActionErr(errMsg);
+    } finally {
+      window.clearTimeout(abortTimer);
+      setOtcBusySymbol(null);
+    }
+  };
+
   const handlePatchOtcControl = async (
     symbol: OtcSymbol,
     payload: {
       enabled?: boolean;
       controlMode?: OtcControlMode;
+      upDownMode?: boolean;
       biasStrength?: number;
       marketPattern?: OtcMarketPattern;
       smoothnessMode?: OtcSmoothnessMode;
@@ -2535,73 +2686,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     },
     msg: string
   ) => {
-    if (!adminToken) return;
-    otcMutationSeqRef.current += 1;
-    const mySeq = otcMutationSeqRef.current;
-    setOtcBusySymbol(symbol);
-    setActionMsg(null);
-    setActionErr(null);
-    try {
-      const res = await adminFetch(`/api/admin/otc-controls/${symbol}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await readAdminJson<{
-        error?: string;
-        otcControls?: OtcControlMap;
-        settingsUpdatedAt?: number;
-        otcExposures?: OtcLiveExposure[];
-      }>(res, 'Failed to update OTC market setting.');
-      if (!data.otcControls) {
-        throw new Error(data.error ?? 'Failed to update OTC market setting.');
-      }
-      const incomingTs =
-        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
-          ? data.settingsUpdatedAt
-          : 0;
-      if (mySeq === otcMutationSeqRef.current || incomingTs >= latestSettingsUpdatedAtRef.current) {
-        if (incomingTs > latestSettingsUpdatedAtRef.current) {
-          latestSettingsUpdatedAtRef.current = incomingTs;
-        }
-        setOtcControls(data.otcControls);
-        onOtcControlsUpdatedRef.current?.(data.otcControls, incomingTs || data.settingsUpdatedAt);
-      }
-      if (data.otcExposures) setOtcExposures(data.otcExposures);
-
-      const hasSupabase = getSupabaseConfig().configured;
-      if (hasSupabase || isCloudAdmin) {
-        const persistedTs = await savePlatformSettingsToSupabase(
-          payoutsFromDraft(payoutDraft),
-          data.otcControls,
-          data.settingsUpdatedAt,
-          { force: true }
-        );
-        const effectiveTs = Math.max(incomingTs, persistedTs ?? 0);
-        if (effectiveTs > latestSettingsUpdatedAtRef.current) {
-          latestSettingsUpdatedAtRef.current = effectiveTs;
-          onOtcControlsUpdatedRef.current?.(data.otcControls, effectiveTs);
-        }
-        await markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
-        setCloudLastSyncedAt(Date.now());
-        setActionMsg(`${msg} (Synced to Supabase)`);
-      } else {
-        setActionMsg(`${msg} (Saved on live server)`);
-      }
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : 'Unable to update OTC control.');
-    } finally {
-      setOtcBusySymbol(null);
-    }
+    await applyOtcPatchRequest(
+      `/api/admin/otc-controls/${symbol}`,
+      symbol,
+      payload,
+      'Failed to update OTC market setting.',
+      msg
+    );
   };
 
   const handlePatchAllOtcControls = async (
     payload: {
       controlMode?: OtcControlMode;
+      upDownMode?: boolean;
       marketPattern?: OtcMarketPattern;
       smoothnessMode?: OtcSmoothnessMode;
       candleSizeMode?: OtcCandleSizeMode;
@@ -2609,68 +2706,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     },
     msg: string
   ) => {
-    if (!adminToken) return;
-    otcMutationSeqRef.current += 1;
-    const mySeq = otcMutationSeqRef.current;
-    setOtcBusySymbol('EURUSD_OTC');
-    setActionMsg(null);
-    setActionErr(null);
-    try {
-      const res = await adminFetch('/api/admin/otc-controls-all', {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await readAdminJson<{
-        error?: string;
-        otcControls?: OtcControlMap;
-        settingsUpdatedAt?: number;
-        otcExposures?: OtcLiveExposure[];
-      }>(res, 'Failed to update all OTC markets.');
-      if (!data.otcControls) {
-        throw new Error(data.error ?? 'Failed to update all OTC markets.');
-      }
-      const incomingTs =
-        typeof data.settingsUpdatedAt === 'number' && Number.isFinite(data.settingsUpdatedAt)
-          ? data.settingsUpdatedAt
-          : 0;
-      if (mySeq === otcMutationSeqRef.current || incomingTs >= latestSettingsUpdatedAtRef.current) {
-        if (incomingTs > latestSettingsUpdatedAtRef.current) {
-          latestSettingsUpdatedAtRef.current = incomingTs;
-        }
-        setOtcControls(data.otcControls);
-        onOtcControlsUpdatedRef.current?.(data.otcControls, incomingTs || data.settingsUpdatedAt);
-      }
-      if (data.otcExposures) setOtcExposures(data.otcExposures);
-
-      const hasSupabase = getSupabaseConfig().configured;
-      if (hasSupabase || isCloudAdmin) {
-        const persistedTs = await savePlatformSettingsToSupabase(
-          payoutsFromDraft(payoutDraft),
-          data.otcControls,
-          data.settingsUpdatedAt,
-          { force: true }
-        );
-        const effectiveTs = Math.max(incomingTs, persistedTs ?? 0);
-        if (effectiveTs > latestSettingsUpdatedAtRef.current) {
-          latestSettingsUpdatedAtRef.current = effectiveTs;
-          onOtcControlsUpdatedRef.current?.(data.otcControls, effectiveTs);
-        }
-        await markServerCloudSynced(adminToken, { settings: true }).catch(() => undefined);
-        setCloudLastSyncedAt(Date.now());
-        setActionMsg(`${msg} (Synced to Supabase)`);
-      } else {
-        setActionMsg(`${msg} (Saved on live server)`);
-      }
-    } catch (err) {
-      setActionErr(err instanceof Error ? err.message : 'Unable to update OTC presets.');
-    } finally {
-      setOtcBusySymbol(null);
-    }
+    await applyOtcPatchRequest(
+      '/api/admin/otc-controls-all',
+      'EURUSD_OTC',
+      payload,
+      'Failed to update all OTC markets.',
+      msg
+    );
   };
 
   const handleRestoreCloudPasscode = async () => {
@@ -5617,45 +5659,82 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {activeTab === 'otc' && (
             <div data-testid="admin-otc-section" className="flex flex-col gap-5">
               <div className="bg-[#151a21] border border-white/[0.08] rounded-2xl p-5 sm:p-6 space-y-4">
-                <div>
-                  <h2
-                    className="text-lg font-bold text-white"
-                    style={{ fontFamily: 'var(--font-display)' }}
-                  >
-                    OTC Markets, 3 Control Modes, Smoothness &amp; Candle Size ({OTC_SYMBOLS.length})
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Choose between <span className="text-[#00c853] font-semibold">Simple Mode</span> (smooth, natural market behavior regardless of UP/DOWN trades),{' '}
-                    <span className="text-amber-300 font-semibold">Up/Down Move</span> (if $500 is on UP and $200 on DOWN, market moves DOWN so majority loses), or{' '}
-                    <span className="text-sky-300 font-semibold">Manual Force UP / DOWN</span>.
-                  </p>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2
+                      className="text-lg font-bold text-white"
+                      style={{ fontFamily: 'var(--font-display)' }}
+                    >
+                      OTC Markets, 3 Control Modes, Smoothness &amp; Candle Size ({OTC_SYMBOLS.length})
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Choose between <span className="text-[#00c853] font-semibold">Simple Mode</span> (smooth, natural market behavior regardless of UP/DOWN trades),{' '}
+                      <span className="text-amber-300 font-semibold">Up/Down Move</span> (if $500 is on UP and $200 on DOWN, market moves DOWN so majority loses), or{' '}
+                      <span className="text-sky-300 font-semibold">Manual Force UP / DOWN</span>.
+                    </p>
+                  </div>
+                  {otcBusySymbol !== null && (
+                    <span className="text-[11px] font-semibold text-sky-300 shrink-0">
+                      Saving...
+                    </span>
+                  )}
                 </div>
+
+                {otcFeedback && (
+                  <div
+                    role={otcFeedback.kind === 'error' ? 'alert' : 'status'}
+                    data-testid="otc-control-feedback"
+                    className={`rounded-xl px-3.5 py-2.5 text-xs border flex items-center gap-2 ${
+                      otcFeedback.kind === 'error'
+                        ? 'bg-[#ff1744]/10 border-[#ff1744]/35 text-[#ff6b81]'
+                        : otcFeedback.kind === 'saving'
+                          ? 'bg-sky-500/10 border-sky-400/35 text-sky-200'
+                          : 'bg-[#00c853]/10 border-[#00c853]/35 text-[#00c853]'
+                    }`}
+                  >
+                    {otcFeedback.kind === 'success' && (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{otcFeedback.message}</span>
+                  </div>
+                )}
 
                 {/* Global 3-Mode Control Bar (Applies to All OTC Markets) */}
                 {(() => {
                   const activeModes = new Set(
-                    OTC_SYMBOLS.map((sym) => (otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym]).controlMode)
+                    OTC_SYMBOLS.map((sym) => {
+                      const c = otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym];
+                      return c.controlMode === 'AUTO_MINOR_SIDE' ? 'NEUTRAL' : c.controlMode;
+                    })
                   );
+                  const upDownStates = OTC_SYMBOLS.map((sym) =>
+                    isUpDownModeEnabled(otcControls[sym] ?? DEFAULT_OTC_CONTROLS[sym])
+                  );
+                  const allUpDownOn = upDownStates.every(Boolean);
+                  const someUpDownOn = upDownStates.some(Boolean);
                   const allSimple = activeModes.size === 1 && activeModes.has('NEUTRAL');
-                  const allUpDownMove = activeModes.size === 1 && activeModes.has('AUTO_MINOR_SIDE');
                   const allForceUp = activeModes.size === 1 && activeModes.has('FORCE_UP');
                   const allForceDown = activeModes.size === 1 && activeModes.has('FORCE_DOWN');
+                  const baseLabel = allSimple
+                    ? 'Simple Mode'
+                    : allForceUp
+                      ? 'Manual Force UP ↑'
+                      : allForceDown
+                        ? 'Manual Force DOWN ↓'
+                        : 'Custom Modes';
+                  const activeSummary = allUpDownOn
+                    ? `${baseLabel} + Last-Second Up/Down ON`
+                    : someUpDownOn
+                      ? `${baseLabel} + Up/Down CUSTOM`
+                      : baseLabel;
                   return (
                     <div className="bg-[#0b0e11] border border-white/[0.08] rounded-xl p-3.5 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-bold text-white">
-                          All Markets Mode (3 Modes)
+                          All Markets Mode (3 Modes — Up/Down combines with ANY Mood)
                         </span>
                         <span className="text-[11px] text-slate-400">
-                          {allSimple
-                            ? 'Active: Simple Mode (Smooth & Fair)'
-                            : allUpDownMove
-                              ? 'Active: Up/Down Move (Minor Side Wins)'
-                              : allForceUp
-                                ? 'Active: Manual Force UP ↑'
-                                : allForceDown
-                                  ? 'Active: Manual Force DOWN ↓'
-                                  : 'Active: Custom Per-Pair Modes'}
+                          Active: {activeSummary}
                         </span>
                       </div>
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
@@ -5666,10 +5745,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           onClick={() =>
                             void handlePatchAllOtcControls(
                               { controlMode: 'NEUTRAL' },
-                              'All OTC markets set to Simple Mode (smooth natural behavior).'
+                              'All OTC markets set to Simple Mode (smooth natural candles).'
                             )
                           }
-                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
                             allSimple
                               ? 'bg-[#00c853]/15 border-[#00c853]/60 text-white'
                               : 'bg-[#151a21] border-white/[0.08] text-slate-300 hover:border-white/25'
@@ -5684,7 +5763,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
                           </div>
                           <p className="text-[11px] text-slate-400 mt-1">
-                            Smooth natural candles. Live &amp; Demo UP/DOWN trades settle fairly without steering.
+                            Smooth natural candles. Works standalone or together with Up/Down Move.
                           </p>
                         </button>
 
@@ -5694,26 +5773,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           data-testid="otc-all-mode-AUTO_MINOR_SIDE"
                           onClick={() =>
                             void handlePatchAllOtcControls(
-                              { controlMode: 'AUTO_MINOR_SIDE' },
-                              'All OTC markets set to Up/Down Move (larger Live volume loses).'
+                              { upDownMode: !allUpDownOn },
+                              !allUpDownOn
+                                ? 'Up/Down Mode turned ON with current mood (normal candles, last-second loss).'
+                                : 'Up/Down Mode turned OFF across all OTC markets.'
                             )
                           }
-                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
-                            allUpDownMove
+                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+                            allUpDownOn
                               ? 'bg-amber-500/15 border-amber-400/60 text-white'
-                              : 'bg-[#151a21] border-white/[0.08] text-slate-300 hover:border-white/25'
+                              : someUpDownOn
+                                ? 'bg-amber-500/10 border-amber-400/40 text-slate-200'
+                                : 'bg-[#151a21] border-white/[0.08] text-slate-300 hover:border-white/25'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-bold text-amber-300">2. Up/Down Move</span>
-                            {allUpDownMove && (
-                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                                ON
-                              </span>
-                            )}
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                allUpDownOn
+                                  ? 'bg-amber-500/25 text-amber-300'
+                                  : someUpDownOn
+                                    ? 'bg-amber-500/15 text-amber-200'
+                                    : 'bg-white/[0.06] text-slate-400'
+                              }`}
+                            >
+                              {allUpDownOn ? 'ON' : someUpDownOn ? 'CUSTOM' : 'OFF'}
+                            </span>
                           </div>
                           <p className="text-[11px] text-slate-400 mt-1">
-                            Example: $500 UP vs $200 DOWN moves DOWN so the larger UP side loses.
+                            Works with ANY mood &amp; keeps the exact same candle size — only the last 2s gently slips so the larger Live side loses.
                           </p>
                         </button>
 
@@ -6275,72 +6364,109 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      {/* Price Control Mode (3 Modes) */}
+                      {/* Price Control Mode (3 Modes — Up/Down combines with ANY Mood) */}
                       <div className="flex flex-col gap-2">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="font-medium text-slate-400">
-                            Price Control Mode (3 Modes)
-                          </span>
-                          <span className="text-[10.5px] font-semibold text-slate-300">
-                            {ctrl.controlMode === 'NEUTRAL'
-                              ? 'Simple Mode (Fair)'
-                              : ctrl.controlMode === 'AUTO_MINOR_SIDE'
-                                ? 'Up/Down Move (Minor Wins)'
-                                : ctrl.controlMode === 'FORCE_UP'
-                                  ? 'Manual Force UP ↑'
-                                  : 'Manual Force DOWN ↓'}
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                          {(
-                            [
-                              {
-                                id: 'NEUTRAL',
-                                label: 'Simple Mode',
-                                activeCls: 'bg-[#00c853]/18 border-[#00c853]/60 text-[#00c853]',
-                              },
-                              {
-                                id: 'AUTO_MINOR_SIDE',
-                                label: 'Up/Down Move',
-                                activeCls: 'bg-amber-500/18 border-amber-400/60 text-amber-300',
-                              },
-                              {
-                                id: 'FORCE_UP',
-                                label: 'Force UP ↑',
-                                activeCls: 'bg-[#00c853]/18 border-[#00c853]/60 text-[#00c853]',
-                              },
-                              {
-                                id: 'FORCE_DOWN',
-                                label: 'Force DOWN ↓',
-                                activeCls: 'bg-[#ff1744]/18 border-[#ff1744]/60 text-[#ff6b81]',
-                              },
-                            ] as const
-                          ).map((opt) => {
-                            const active = ctrl.controlMode === opt.id;
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                disabled={busy}
-                                data-testid={`otc-mode-${sym}-${opt.id}`}
-                                onClick={() =>
-                                  void handlePatchOtcControl(
-                                    sym,
-                                    { controlMode: opt.id },
-                                    `${asset.pair} mode set to "${opt.label}".`
-                                  )
-                                }
-                                className={`px-2 py-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                                  active
-                                    ? opt.activeCls
-                                    : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
+                        {(() => {
+                          const upDownOn = isUpDownModeEnabled(ctrl);
+                          const baseMode =
+                            ctrl.controlMode === 'AUTO_MINOR_SIDE' ? 'NEUTRAL' : ctrl.controlMode;
+                          const modeText =
+                            baseMode === 'FORCE_UP'
+                              ? 'Manual Force UP ↑'
+                              : baseMode === 'FORCE_DOWN'
+                                ? 'Manual Force DOWN ↓'
+                                : 'Simple Mode';
+                          return (
+                            <>
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-medium text-slate-400">
+                                  Price Control Mode
+                                </span>
+                                <span className="text-[10.5px] font-semibold text-slate-300">
+                                  {upDownOn ? `${modeText} + Up/Down ON` : modeText}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  data-testid={`otc-mode-${sym}-NEUTRAL`}
+                                  onClick={() =>
+                                    void handlePatchOtcControl(
+                                      sym,
+                                      { controlMode: 'NEUTRAL' },
+                                      `${asset.pair} set to Simple Mode.`
+                                    )
+                                  }
+                                  className={`px-2 py-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    baseMode === 'NEUTRAL'
+                                      ? 'bg-[#00c853]/18 border-[#00c853]/60 text-[#00c853]'
+                                      : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
+                                  }`}
+                                >
+                                  Simple Mode
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  data-testid={`otc-mode-${sym}-AUTO_MINOR_SIDE`}
+                                  onClick={() =>
+                                    void handlePatchOtcControl(
+                                      sym,
+                                      { upDownMode: !upDownOn },
+                                      `${asset.pair} Up/Down Mode turned ${!upDownOn ? 'ON (last-second loss, same candles)' : 'OFF'}.`
+                                    )
+                                  }
+                                  className={`px-2 py-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    upDownOn
+                                      ? 'bg-amber-500/18 border-amber-400/60 text-amber-300'
+                                      : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
+                                  }`}
+                                >
+                                  {upDownOn ? 'Up/Down: ON' : 'Up/Down: OFF'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  data-testid={`otc-mode-${sym}-FORCE_UP`}
+                                  onClick={() =>
+                                    void handlePatchOtcControl(
+                                      sym,
+                                      { controlMode: 'FORCE_UP' },
+                                      `${asset.pair} mode set to "Force UP ↑".`
+                                    )
+                                  }
+                                  className={`px-2 py-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    baseMode === 'FORCE_UP'
+                                      ? 'bg-[#00c853]/18 border-[#00c853]/60 text-[#00c853]'
+                                      : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
+                                  }`}
+                                >
+                                  Force UP ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  data-testid={`otc-mode-${sym}-FORCE_DOWN`}
+                                  onClick={() =>
+                                    void handlePatchOtcControl(
+                                      sym,
+                                      { controlMode: 'FORCE_DOWN' },
+                                      `${asset.pair} mode set to "Force DOWN ↓".`
+                                    )
+                                  }
+                                  className={`px-2 py-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    baseMode === 'FORCE_DOWN'
+                                      ? 'bg-[#ff1744]/18 border-[#ff1744]/60 text-[#ff6b81]'
+                                      : 'bg-[#0b0e11] border-white/[0.08] text-slate-300 hover:text-white'
+                                  }`}
+                                >
+                                  Force DOWN ↓
+                                </button>
+                              </div>
+                            </>
+                          );
+                        })()}
                       </div>
 
                       {/* Smooth vs Realistic 2-Option Row */}

@@ -8,7 +8,11 @@ import {
   type OtcMarketControl,
   type OtcMarketPattern,
   type OtcSmoothnessMode,
+  isUpDownModeEnabled,
 } from './trading.ts';
+
+const LAST_SECOND_STEER_WINDOW_MS = 2_500;
+const LAST_SECOND_STEER_FULL_AT_MS = 1_200;
 
 const MIXED_REGIME_SEQUENCE: readonly MarketRegimePhase[] = [
   'RANGING',
@@ -175,41 +179,59 @@ export function summarizeOtcExposure(
   upVolume = Math.round(upVolume * 100) / 100;
   downVolume = Math.round(downVolume * 100) / 100;
 
+  const upDownActive = isUpDownModeEnabled(control);
+  const manualForceBias: 'UP' | 'DOWN' | null =
+    control.controlMode === 'FORCE_UP'
+      ? 'UP'
+      : control.controlMode === 'FORCE_DOWN'
+        ? 'DOWN'
+        : null;
+
   let effectiveBias: 'UP' | 'DOWN' | 'NEUTRAL' = 'NEUTRAL';
   let reason = 'Natural OTC price feed';
 
-  if (control.controlMode === 'FORCE_UP') {
+  if (upDownActive && upVolume !== downVolume && (upVolume > 0 || downVolume > 0)) {
+    if (upVolume < downVolume) {
+      effectiveBias = 'UP';
+      reason = `Last-Second Up/Down: Minor UP ($${upVolume.toFixed(0)} vs $${downVolume.toFixed(0)})`;
+    } else {
+      effectiveBias = 'DOWN';
+      reason = `Last-Second Up/Down: Minor DOWN ($${downVolume.toFixed(0)} vs $${upVolume.toFixed(0)})`;
+    }
+  } else if (manualForceBias === 'UP') {
     effectiveBias = 'UP';
-    reason = 'Manual Force: Steering UP ↑';
-  } else if (control.controlMode === 'FORCE_DOWN') {
+    reason = upDownActive
+      ? 'Manual Force UP ↑ + Last-Second Up/Down ON'
+      : 'Manual Force: Steering UP ↑';
+  } else if (manualForceBias === 'DOWN') {
     effectiveBias = 'DOWN';
-    reason = 'Manual Force: Steering DOWN ↓';
-  } else if (control.controlMode === 'NEUTRAL') {
+    reason = upDownActive
+      ? 'Manual Force DOWN ↓ + Last-Second Up/Down ON'
+      : 'Manual Force: Steering DOWN ↓';
+  } else if (upDownActive) {
+    effectiveBias = 'NEUTRAL';
+    reason =
+      upVolume === 0 && downVolume === 0
+        ? 'Last-Second Up/Down ON · Normal chart until Live trades'
+        : `Last-Second Up/Down: Balanced ($${upVolume.toFixed(0)} vs $${downVolume.toFixed(0)})`;
+  } else {
     effectiveBias = 'NEUTRAL';
     reason = 'Simple Mode · Smooth natural market flow';
-  } else {
-    // AUTO_MINOR_SIDE (Up/Down Move)
-    if (upVolume === 0 && downVolume === 0) {
-      effectiveBias = 'NEUTRAL';
-      reason = 'Up/Down Move · Waiting for Live trades';
-    } else if (upVolume < downVolume) {
-      effectiveBias = 'UP';
-      reason = `Up/Down Move: Minor UP ($${upVolume.toFixed(0)} vs $${downVolume.toFixed(0)})`;
-    } else if (downVolume < upVolume) {
-      effectiveBias = 'DOWN';
-      reason = `Up/Down Move: Minor DOWN ($${downVolume.toFixed(0)} vs $${upVolume.toFixed(0)})`;
-    } else {
-      effectiveBias = 'NEUTRAL';
-      reason = `Up/Down Move: Balanced ($${upVolume.toFixed(0)} vs $${downVolume.toFixed(0)})`;
-    }
   }
+
+  const isMinorSideSteering =
+    upDownActive && upVolume !== downVolume && (upVolume > 0 || downVolume > 0);
+  const effectiveClearance = isMinorSideSteering ? tickSize * 2 : clearance;
 
   let targetBoundaryPrice: number | null = null;
   if (trades.length > 0 && effectiveBias !== 'NEUTRAL') {
     if (effectiveBias === 'UP') {
-      targetBoundaryPrice = roundToDecimals(maxEntry + clearance, decimals);
+      targetBoundaryPrice = roundToDecimals(maxEntry + effectiveClearance, decimals);
     } else {
-      targetBoundaryPrice = roundToDecimals(Math.max(tickSize * 10, minEntry - clearance), decimals);
+      targetBoundaryPrice = roundToDecimals(
+        Math.max(tickSize * 10, minEntry - effectiveClearance),
+        decimals
+      );
     }
   }
 
@@ -572,12 +594,39 @@ export class SmoothOTCEngine {
       return step;
     };
 
-    if (exposure.effectiveBias === 'NEUTRAL') {
+    const isMinorSideLiveMode =
+      isUpDownModeEnabled(control) &&
+      exposure.upVolume !== exposure.downVolume &&
+      (exposure.upVolume > 0 || exposure.downVolume > 0);
+    const msLeftForTick =
+      exposure.soonestExpiryMs !== null
+        ? exposure.soonestExpiryMs - nowMs
+        : Number.POSITIVE_INFINITY;
+    const shouldApplyLastSecondMinorSteer =
+      isMinorSideLiveMode && msLeftForTick <= LAST_SECOND_STEER_WINDOW_MS;
+
+    if (exposure.effectiveBias === 'NEUTRAL' || (isMinorSideLiveMode && !shouldApplyLastSecondMinorSteer)) {
       targetStep = computeNaturalStep();
       maxTickDelta = Math.max(
         minStep * 0.85,
         maxNeutralDelta * Math.max(0.28, Math.min(0.85, smoothCfg.speedScale * 1.4))
       );
+    } else if (shouldApplyLastSecondMinorSteer) {
+      const dirSign = exposure.effectiveBias === 'UP' ? 1 : -1;
+      const target = exposure.targetBoundaryPrice;
+      const distanceNeeded = target !== null ? (target - state.virtualPrice) * dirSign : 0;
+      const natural = computeNaturalStep();
+      if (target !== null && distanceNeeded > 0) {
+        const clampedNeed = Math.min(distanceNeeded, activeCandleTargetBody * 0.45);
+        targetStep = dirSign * Math.max(minStep * 0.5, clampedNeed * 0.45);
+        maxTickDelta = Math.max(minStep, maxNeutralDelta * 0.9);
+      } else {
+        targetStep = natural * 0.5;
+        maxTickDelta = Math.max(
+          minStep * 0.85,
+          maxNeutralDelta * Math.max(0.28, Math.min(0.85, smoothCfg.speedScale * 1.4))
+        );
+      }
     } else {
       const dirSign = exposure.effectiveBias === 'UP' ? 1 : -1;
       const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
@@ -618,7 +667,9 @@ export class SmoothOTCEngine {
 
     // Velvety momentum EMA smooths directional turns cleanly
     const effectiveEmaKeep =
-      exposure.effectiveBias === 'NEUTRAL' ? smoothCfg.emaKeep : Math.min(smoothCfg.emaKeep, 0.88);
+      exposure.effectiveBias === 'NEUTRAL' || isMinorSideLiveMode
+        ? smoothCfg.emaKeep
+        : Math.min(smoothCfg.emaKeep, 0.88);
     const effectiveEmaBlend = 1 - effectiveEmaKeep;
     let smoothedVelocity = clampTickDelta(
       state.velocity * effectiveEmaKeep + targetStep * effectiveEmaBlend,
@@ -626,7 +677,7 @@ export class SmoothOTCEngine {
     );
 
     if (
-      exposure.effectiveBias === 'NEUTRAL' &&
+      (exposure.effectiveBias === 'NEUTRAL' || isMinorSideLiveMode) &&
       typeof candleOpen === 'number' &&
       Number.isFinite(candleOpen)
     ) {
@@ -654,7 +705,7 @@ export function resolveOtcSettlementPrice(params: {
   control: OtcMarketControl;
 }): number {
   const { symbol, livePrice, expiringTrades, allActiveTrades, control } = params;
-  if (!control.enabled || control.controlMode === 'NEUTRAL') {
+  if (!control.enabled || (control.controlMode === 'NEUTRAL' && !isUpDownModeEnabled(control))) {
     return livePrice;
   }
 
@@ -2091,6 +2142,7 @@ export function buildOtcControlSignature(control: OtcMarketControl | undefined):
   return [
     control.enabled !== false ? 1 : 0,
     control.controlMode,
+    isUpDownModeEnabled(control) ? 1 : 0,
     Math.round(control.biasStrength || 0),
     control.marketPattern,
     control.smoothnessMode,
@@ -2255,8 +2307,11 @@ export function computeDeterministicOtcPrice(params: {
   const localFrac = pos - idx0;
   let price = pts[idx0] + (pts[idx0 + 1] - pts[idx0]) * localFrac;
 
+  const upDownEnabled = isUpDownModeEnabled(control);
   const symActiveTrades =
-    control.enabled !== false && control.controlMode !== 'NEUTRAL' && activeTrades.length > 0
+    control.enabled !== false &&
+    (control.controlMode !== 'NEUTRAL' || upDownEnabled) &&
+    activeTrades.length > 0
       ? activeTrades.filter(
           (t) =>
             t.symbol === symbol &&
@@ -2272,8 +2327,35 @@ export function computeDeterministicOtcPrice(params: {
       const clearanceGuard = tickSize * (6 + Math.max(1, control.biasStrength || 4) * 2);
       const { normalCandleBody } = getQuotexTickBounds(decimals, price);
       const strength = Math.max(1, Math.min(5, Math.round(control.biasStrength || 4)));
+      const msLeft =
+        exposure.soonestExpiryMs !== null ? Math.max(0, exposure.soonestExpiryMs - evalMs) : 10_000;
+      const isMinorSideSteering =
+        upDownEnabled &&
+        exposure.upVolume !== exposure.downVolume &&
+        (exposure.upVolume > 0 || exposure.downVolume > 0);
 
-      if (dist > 0) {
+      if (isMinorSideSteering) {
+        // Keep candle sizes & chart 100% identical to the active mood until the final 2.5 seconds.
+        // Only inside the last ~2.5s do we gently ease just across the entry line so majority loses.
+        if (msLeft <= LAST_SECOND_STEER_WINDOW_MS) {
+          if (dist > 0) {
+            const p = Math.max(
+              0,
+              Math.min(
+                1,
+                (LAST_SECOND_STEER_WINDOW_MS - msLeft) /
+                  Math.max(1, LAST_SECOND_STEER_WINDOW_MS - LAST_SECOND_STEER_FULL_AT_MS)
+              )
+            );
+            const eased = p * p * (3 - 2 * p);
+            const maxGentleOffset = Math.max(tickSize * 6, normalCandleBody * 0.95);
+            const steerDelta = Math.min(dist * eased, maxGentleOffset);
+            price = price + dirSign * steerDelta;
+          } else if (-dist < tickSize * 1.5) {
+            price = price + dirSign * tickSize;
+          }
+        }
+      } else if (dist > 0) {
         const earliestOpenedAt = symActiveTrades.reduce(
           (min, t) => (t.openedAt > 0 && t.openedAt < min ? t.openedAt : min),
           Number.POSITIVE_INFINITY
@@ -2286,24 +2368,17 @@ export function computeDeterministicOtcPrice(params: {
         );
         const elapsedSinceLatest = latestOpenedAt > 0 ? Math.max(0, evalMs - latestOpenedAt) : 6_000;
         const entryRamp = Math.min(1, Math.max(0.03, elapsedSinceLatest / 5_000));
-        const msLeft =
-          exposure.soonestExpiryMs !== null ? Math.max(200, exposure.soonestExpiryMs - evalMs) : 10_000;
         const lifeProgress = Math.max(
           0,
-          Math.min(1, 1 - msLeft / Math.min(60_000, Math.max(8_000, tradeDurationMs)))
+          Math.min(1, 1 - Math.max(200, msLeft) / Math.min(60_000, Math.max(8_000, tradeDurationMs)))
         );
         const finalApproach = msLeft <= 15_000 ? 1 - Math.max(0, msLeft - 1_200) / 13_800 : 0;
         const combinedProgress = Math.max(lifeProgress, finalApproach);
         const urgency = entryRamp * (0.30 + 0.86 * Math.pow(combinedProgress, 0.82));
-        const isManualForce =
-          control.controlMode === 'FORCE_UP' || control.controlMode === 'FORCE_DOWN';
-        const maxSteerOffset = isManualForce
-          ? normalCandleBody *
-            (0.85 + strength * 0.28) *
-            (0.14 + 5.2 * entryRamp * Math.pow(combinedProgress, 0.72))
-          : normalCandleBody *
-            (0.85 + strength * 0.22) *
-            (0.14 + 1.45 * entryRamp * Math.pow(combinedProgress, 0.72));
+        const maxSteerOffset =
+          normalCandleBody *
+          (0.85 + strength * 0.28) *
+          (0.14 + 5.2 * entryRamp * Math.pow(combinedProgress, 0.72));
         const steerDelta = Math.min(dist * Math.min(1.08, urgency), maxSteerOffset);
         price = price + dirSign * steerDelta;
       } else {
@@ -2334,7 +2409,7 @@ function buildSingle15sCandle(
 
   const hasOverlappingSteeredTrade =
     control.enabled !== false &&
-    control.controlMode !== 'NEUTRAL' &&
+    (control.controlMode !== 'NEUTRAL' || isUpDownModeEnabled(control)) &&
     activeTrades.some(
       (t) =>
         t.symbol === symbol &&

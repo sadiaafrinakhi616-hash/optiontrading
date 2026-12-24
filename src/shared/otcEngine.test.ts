@@ -1592,6 +1592,95 @@ test('AUTO_MIXED cycles through all 11 Reversal and Continuation chart patterns 
   }
 });
 
+test('independent upDownMode works with ANY mood, keeps candles 100% identical until final 2.5s, and loses cleanly at last second', () => {
+  const startMs = 1_776_050_000_000;
+  const expiryMs = startMs + 60_000;
+  const combos: Array<{ controlMode: 'NEUTRAL' | 'FORCE_UP' | 'FORCE_DOWN'; marketPattern: 'AUTO_MIXED' | 'UPTREND' | 'DOWNTREND' | 'RANGING' }> = [
+    { controlMode: 'NEUTRAL', marketPattern: 'AUTO_MIXED' },
+    { controlMode: 'NEUTRAL', marketPattern: 'UPTREND' },
+    { controlMode: 'NEUTRAL', marketPattern: 'DOWNTREND' },
+    { controlMode: 'NEUTRAL', marketPattern: 'RANGING' },
+    { controlMode: 'FORCE_UP', marketPattern: 'UPTREND' },
+    { controlMode: 'FORCE_DOWN', marketPattern: 'DOWNTREND' },
+  ];
+
+  for (const combo of combos) {
+    const baseCtrl = {
+      ...DEFAULT_OTC_CONTROLS.EURUSD_OTC,
+      controlMode: combo.controlMode,
+      marketPattern: combo.marketPattern,
+      upDownMode: false,
+      controlUpdatedAt: startMs - 60_000,
+    };
+    const upDownCtrl = {
+      ...baseCtrl,
+      upDownMode: true,
+    };
+    const entry = computeDeterministicOtcPrice({
+      symbol: 'EURUSD_OTC',
+      nowMs: startMs,
+      control: baseCtrl,
+    });
+    const trades: ActiveTrade[] = [
+      makeOtcTrade({
+        id: `big-up-${combo.controlMode}-${combo.marketPattern}`,
+        direction: 'UP',
+        amount: 500,
+        entryPrice: entry,
+        openedAt: startMs,
+        expiresAt: expiryMs,
+        durationSeconds: 60,
+      }),
+      makeOtcTrade({
+        id: `small-down-${combo.controlMode}-${combo.marketPattern}`,
+        direction: 'DOWN',
+        amount: 100,
+        entryPrice: entry,
+        openedAt: startMs,
+        expiresAt: expiryMs,
+        durationSeconds: 60,
+      }),
+    ];
+
+    for (const msLeft of [50_000, 30_000, 10_000, 3_000]) {
+      const t = expiryMs - msLeft;
+      const pNormal = computeDeterministicOtcPrice({
+        symbol: 'EURUSD_OTC',
+        nowMs: t,
+        control: baseCtrl,
+      });
+      const pWithUpDown = computeDeterministicOtcPrice({
+        symbol: 'EURUSD_OTC',
+        nowMs: t,
+        control: upDownCtrl,
+        activeTrades: trades,
+      });
+      assert.equal(
+        pWithUpDown,
+        pNormal,
+        `Expected zero candle distortion at ${msLeft}ms left for ${combo.controlMode}/${combo.marketPattern}`
+      );
+    }
+
+    const expSummary = summarizeOtcExposure('EURUSD_OTC', trades, upDownCtrl, expiryMs);
+    assert.equal(expSummary.effectiveBias, 'DOWN');
+    assert.ok(
+      expSummary.targetBoundaryPrice !== null &&
+        Math.abs(expSummary.targetBoundaryPrice - (entry - 0.00002)) < 1e-8,
+      `Expected tight 2-tick clearance for ${combo.controlMode}/${combo.marketPattern}, got ${expSummary.targetBoundaryPrice} vs entry ${entry}`
+    );
+    const settled = resolveLedgerSettlementPrice({
+      accountMode: 'LIVE',
+      symbol: 'EURUSD_OTC',
+      livePrice: entry + 0.00005,
+      expiringTrades: trades,
+      allLiveActiveTrades: trades,
+      control: upDownCtrl,
+    });
+    assert.ok(settled < entry, `Expected LIVE majority UP side to lose for ${combo.controlMode}/${combo.marketPattern}`);
+  }
+});
+
 
 
 

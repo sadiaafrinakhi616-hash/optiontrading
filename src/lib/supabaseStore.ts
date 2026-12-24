@@ -2475,6 +2475,10 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
                   ...DEFAULT_OTC_CONTROLS[sym],
                   ...entry,
                   symbol: sym,
+                  upDownMode:
+                    typeof entry.upDownMode === 'boolean'
+                      ? entry.upDownMode
+                      : entry.controlMode === 'AUTO_MINOR_SIDE',
                   srtrMode: typeof entry.srtrMode === 'boolean' ? entry.srtrMode : false,
                 },
               ];
@@ -2608,14 +2612,19 @@ export async function savePlatformSettingsToSupabase(
   try {
     const existing = await client
       .from('platform_settings')
-      .select('id, settings_updated_at')
+      .select('id, settings_updated_at, otc_controls')
       .eq('id', 'default')
       .maybeSingle();
 
-    const existingUpdatedAt = toNum(
-      (existing.data as { settings_updated_at?: unknown } | null)?.settings_updated_at,
-      0
-    );
+    if (existing.error) {
+      return null;
+    }
+
+    const existingRow = existing.data as {
+      settings_updated_at?: unknown;
+      otc_controls?: unknown;
+    } | null;
+    const existingUpdatedAt = toNum(existingRow?.settings_updated_at, 0);
     const requestedAt = Math.floor(settingsUpdatedAt ?? Date.now());
     if (!options?.force && existingUpdatedAt > 0 && requestedAt > 0 && existingUpdatedAt > requestedAt) {
       return existingUpdatedAt;
@@ -2623,28 +2632,45 @@ export async function savePlatformSettingsToSupabase(
     const nextUpdatedAt = options?.force
       ? Math.max(requestedAt, existingUpdatedAt + 1)
       : requestedAt;
+    const existingOtcObj =
+      existingRow?.otc_controls && typeof existingRow.otc_controls === 'object'
+        ? (existingRow.otc_controls as Record<string, unknown>)
+        : null;
+    const preservedAdminHash =
+      existingOtcObj && typeof existingOtcObj._adminPasscodeHash === 'string'
+        ? existingOtcObj._adminPasscodeHash
+        : undefined;
+    const otcControlsPayload = preservedAdminHash
+      ? { ...otcControls, _adminPasscodeHash: preservedAdminHash }
+      : otcControls;
 
     if (existing.data) {
-      await client
+      const { error: updateErr } = await client
         .from('platform_settings')
         .update({
           payouts,
-          otc_controls: otcControls,
+          otc_controls: otcControlsPayload,
           settings_updated_at: nextUpdatedAt,
           updated_at: new Date().toISOString(),
         })
         .eq('id', 'default');
+      if (updateErr) {
+        return null;
+      }
     } else {
-      await client.from('platform_settings').upsert(
+      const { error: upsertErr } = await client.from('platform_settings').upsert(
         {
           id: 'default',
           payouts,
-          otc_controls: otcControls,
+          otc_controls: otcControlsPayload,
           settings_updated_at: nextUpdatedAt,
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'id' }
       );
+      if (upsertErr) {
+        return null;
+      }
     }
     if (options?.leaderboardSettings) {
       await saveLeaderboardSettingsToSupabase(options.leaderboardSettings, nextUpdatedAt, {

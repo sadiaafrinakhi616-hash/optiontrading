@@ -868,6 +868,10 @@ export async function fetchPlatformSettingsFromSupabaseRest(): Promise<{
                   ...DEFAULT_OTC_CONTROLS[sym],
                   ...entry,
                   symbol: sym,
+                  upDownMode:
+                    typeof entry.upDownMode === 'boolean'
+                      ? entry.upDownMode
+                      : entry.controlMode === 'AUTO_MINOR_SIDE',
                   srtrMode: typeof entry.srtrMode === 'boolean' ? entry.srtrMode : false,
                 },
               ];
@@ -978,7 +982,7 @@ export async function savePlatformSettingsToSupabaseRest(
   if (!isServerSupabaseConfigured()) return null;
   try {
     const checkRes = await supabaseRestFetch(
-      'platform_settings?id=eq.default&select=id,settings_updated_at'
+      'platform_settings?id=eq.default&select=id,settings_updated_at,otc_controls'
     );
     const existingRows =
       checkRes && checkRes.ok
@@ -993,6 +997,17 @@ export async function savePlatformSettingsToSupabaseRest(
     const nextUpdatedAt = options?.force
       ? Math.max(requestedAt, existingUpdatedAt + 1)
       : requestedAt;
+    const existingOtcObj =
+      existingRow?.otc_controls && typeof existingRow.otc_controls === 'object'
+        ? (existingRow.otc_controls as Record<string, unknown>)
+        : null;
+    const preservedAdminHash =
+      existingOtcObj && typeof existingOtcObj._adminPasscodeHash === 'string'
+        ? existingOtcObj._adminPasscodeHash
+        : undefined;
+    const otcControlsPayload = preservedAdminHash
+      ? { ...otcControls, _adminPasscodeHash: preservedAdminHash }
+      : otcControls;
     const nowIso = new Date().toISOString();
     let savedOk = false;
     if (existingRow) {
@@ -1001,7 +1016,7 @@ export async function savePlatformSettingsToSupabaseRest(
         headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({
           payouts,
-          otc_controls: otcControls,
+          otc_controls: otcControlsPayload,
           settings_updated_at: nextUpdatedAt,
           updated_at: nowIso,
         }),

@@ -15,6 +15,7 @@ import {
   isForexMarketOpenUtc,
   isOtcSymbol,
   isRealMarketSymbol,
+  isUpDownModeEnabled,
   isValidAccountMode,
   isValidAssetSymbol,
   isValidExpiration,
@@ -595,7 +596,7 @@ export async function createBrokerApp(
   function hasAnySteeredOtcControl(): boolean {
     const controls = getOtcControls();
     return Object.values(controls).some(
-      (c) => c.enabled !== false && c.controlMode !== 'NEUTRAL'
+      (c) => c.enabled !== false && (c.controlMode !== 'NEUTRAL' || isUpDownModeEnabled(c))
     );
   }
 
@@ -945,7 +946,9 @@ export async function createBrokerApp(
           const clientHint = clientPrices?.[sym];
           const control = getOtcControl(sym);
           if (
-            (isServerless || control.controlMode === 'NEUTRAL' || !control.enabled) &&
+            (isServerless ||
+              (control.controlMode === 'NEUTRAL' && !isUpDownModeEnabled(control)) ||
+              !control.enabled) &&
             getOtcExternalFeedStatus().mode !== 'EXTERNAL_API_LIVE' &&
             typeof clientHint === 'number' &&
             Number.isFinite(clientHint) &&
@@ -992,7 +995,7 @@ export async function createBrokerApp(
           const roundedHint = roundToDecimals(hintedClose, decimals);
           if (isValidAssetSymbol(trade.symbol) && isOtcSymbol(trade.symbol)) {
             const control = getOtcControl(trade.symbol);
-            if (control.enabled && control.controlMode !== 'NEUTRAL') {
+            if (control.enabled && (control.controlMode !== 'NEUTRAL' || isUpDownModeEnabled(control))) {
               closePrice = roundToDecimals(
                 resolveLedgerSettlementPrice({
                   accountMode,
@@ -1093,7 +1096,7 @@ export async function createBrokerApp(
         let finalClosePrice = roundedHint;
         if (isValidAssetSymbol(closed.symbol) && isOtcSymbol(closed.symbol)) {
           const control = getOtcControl(closed.symbol);
-          if (control.enabled && control.controlMode !== 'NEUTRAL') {
+          if (control.enabled && (control.controlMode !== 'NEUTRAL' || isUpDownModeEnabled(control))) {
             finalClosePrice = roundToDecimals(
               resolveLedgerSettlementPrice({
                 accountMode,
@@ -1270,7 +1273,9 @@ export async function createBrokerApp(
       const userId = verifySessionToken(token);
       if (userId) {
         const matched = findUserById(userId) ?? null;
-        return { user: matched, viaRememberCookie: false, hasValidSessionCookie: Boolean(matched) };
+        if (matched) {
+          return { user: matched, viaRememberCookie: false, hasValidSessionCookie: true };
+        }
       }
     }
 
@@ -1280,7 +1285,9 @@ export async function createBrokerApp(
       const userId = verifySessionToken(token);
       if (userId) {
         const matched = findUserById(userId) ?? null;
-        return { user: matched, viaRememberCookie: false, hasValidSessionCookie: Boolean(matched) };
+        if (matched) {
+          return { user: matched, viaRememberCookie: false, hasValidSessionCookie: true };
+        }
       }
     }
 
@@ -5403,6 +5410,7 @@ export async function createBrokerApp(
       control: result.control,
       otcControls: result.otcControls,
       settingsUpdatedAt: savedAt && savedAt > result.settingsUpdatedAt ? savedAt : result.settingsUpdatedAt,
+      cloudSynced: Boolean(savedAt && savedAt > 0),
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
     });
   });
@@ -5430,6 +5438,7 @@ export async function createBrokerApp(
     res.json({
       otcControls: result.otcControls,
       settingsUpdatedAt: savedAt && savedAt > result.settingsUpdatedAt ? savedAt : result.settingsUpdatedAt,
+      cloudSynced: Boolean(savedAt && savedAt > 0),
       otcExposures: getAdminOtcExposures(getAllPlatformLiveActiveTrades()),
     });
   });

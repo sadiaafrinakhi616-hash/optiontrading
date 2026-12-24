@@ -435,6 +435,7 @@ export interface OtcMarketControl {
   symbol: OtcSymbol;
   enabled: boolean;
   controlMode: OtcControlMode;
+  upDownMode?: boolean; // Independent last-second minor-side loss overlay compatible with ANY mood/mode
   biasStrength: number; // 1 to 5
   marketPattern: OtcMarketPattern;
   smoothnessMode: OtcSmoothnessMode;
@@ -442,6 +443,13 @@ export interface OtcMarketControl {
   srtrMode?: boolean;
   controlUpdatedAt?: number;
   carryOffset?: number;
+}
+
+export function isUpDownModeEnabled(
+  control: Pick<OtcMarketControl, 'controlMode' | 'upDownMode'> | null | undefined
+): boolean {
+  if (!control) return false;
+  return control.upDownMode === true || control.controlMode === 'AUTO_MINOR_SIDE';
 }
 
 export type OtcControlMap = Record<OtcSymbol, OtcMarketControl>;
@@ -453,6 +461,7 @@ export const DEFAULT_OTC_CONTROLS: OtcControlMap = Object.fromEntries(
       symbol: sym,
       enabled: true,
       controlMode: 'NEUTRAL',
+      upDownMode: false,
       biasStrength: 4,
       marketPattern: 'AUTO_MIXED',
       smoothnessMode: 'SMOOTH',
