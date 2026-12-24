@@ -287,6 +287,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const suppressRangeEventsRef = useRef(false);
   const rangeSuppressTokenRef = useRef(0);
   const prevAutoScrollingRef = useRef(autoScrolling);
+  const lastHoveredKeyRef = useRef<string | null>(null);
+  const swingExtremesCacheRef = useRef<{
+    key: string;
+    extremes: ReturnType<typeof findVisibleSwingExtremes>;
+  } | null>(null);
 
   const [seriesVersion, setSeriesVersion] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
@@ -579,7 +584,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     chartApiRef.current = chart;
 
     const persistZoomState = (barSpacing: number, rightOffset: number) => {
-      const mobileNow = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
+      const mobileNow = lastIsMobile;
       const clampedSpacing = clampBarSpacing(barSpacing, mobileNow);
       const clampedOffset = clampRightOffset(rightOffset, mobileNow);
       savedZoomRef.current = {
@@ -600,7 +605,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         } catch {
           // Ignore storage quota errors
         }
-      }, 120);
+      }, 250);
     };
 
     const triggerPrimitiveSync = () => {
@@ -612,25 +617,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (suppressRangeEventsRef.current) {
         return;
       }
-      if (candlesRef.current.length === 0 || effectiveLoadingRef.current) {
+      const candleLen = candlesRef.current.length;
+      if (candleLen === 0 || effectiveLoadingRef.current) {
         return;
       }
-      const atLiveEdge = shouldAutoScrollToLiveCandle(
-        logicalRange?.to,
-        candlesRef.current.length
-      );
+      const atLiveEdge = shouldAutoScrollToLiveCandle(logicalRange?.to, candleLen);
       autoScrollRef.current = autoScrollEnabledRef.current && atLiveEdge;
       setIsScrolledBack((prev) => (prev === !atLiveEdge ? prev : !atLiveEdge));
 
       // Capture wheel/pinch zoom changes so reload preserves the user's exact zoom
       const tsOpts = chart.timeScale().options();
-      const mobileNow = (chartContainerRef.current?.clientWidth ?? 1024) < 768;
-      const nextSpacing = clampBarSpacing(tsOpts.barSpacing, mobileNow);
+      const nextSpacing = clampBarSpacing(tsOpts.barSpacing, lastIsMobile);
       const nextOffset = clampRightOffset(
-        atLiveEdge && logicalRange && candlesRef.current.length > 0
-          ? logicalRange.to - (candlesRef.current.length - 1)
+        atLiveEdge && logicalRange && candleLen > 0
+          ? logicalRange.to - (candleLen - 1)
           : tsOpts.rightOffset,
-        mobileNow
+        lastIsMobile
       );
       if (
         Math.abs(nextSpacing - savedZoomRef.current.barSpacing) >= 0.05 ||
@@ -638,39 +640,55 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       ) {
         persistZoomState(nextSpacing, nextOffset);
       }
-
-      triggerPrimitiveSync();
+      // Note: lightweight-charts already invalidates & redraws attached series primitives
+      // natively on pan/zoom; avoid calling triggerPrimitiveSync() here to prevent double redraws.
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleRangeChange);
 
     const handleCrosshairMove = (param: MouseEventParams<Time>) => {
       if (!param || !param.time) {
-        setHoveredBar(null);
+        if (lastHoveredKeyRef.current !== null) {
+          lastHoveredKeyRef.current = null;
+          setHoveredBar(null);
+        }
         return;
       }
       const timeSec = Number(param.time);
       const rawMatch = rawCandleMapRef.current.get(timeSec);
       if (rawMatch) {
-        setHoveredBar(rawMatch);
+        const key = `${rawMatch.time}:${rawMatch.close}`;
+        if (lastHoveredKeyRef.current !== key) {
+          lastHoveredKeyRef.current = key;
+          setHoveredBar(rawMatch);
+        }
         return;
       }
       const activeSeries = seriesRef.current;
       if (!activeSeries) {
-        setHoveredBar(null);
+        if (lastHoveredKeyRef.current !== null) {
+          lastHoveredKeyRef.current = null;
+          setHoveredBar(null);
+        }
         return;
       }
       const data = param.seriesData.get(activeSeries) as
         | { time: UTCTimestamp; open?: number; high?: number; low?: number; close?: number; value?: number }
         | undefined;
       if (data && typeof data.open === 'number') {
-        setHoveredBar({
+        const nextBar: Candle = {
           time: Number(data.time),
           open: data.open,
           high: data.high ?? data.open,
           low: data.low ?? data.open,
           close: data.close ?? data.open,
-        });
-      } else {
+        };
+        const key = `${nextBar.time}:${nextBar.close}`;
+        if (lastHoveredKeyRef.current !== key) {
+          lastHoveredKeyRef.current = key;
+          setHoveredBar(nextBar);
+        }
+      } else if (lastHoveredKeyRef.current !== null) {
+        lastHoveredKeyRef.current = null;
         setHoveredBar(null);
       }
     };
@@ -1919,8 +1937,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const series = seriesRef.current;
       if (!container || !chart || !series) return;
 
-      const width = container.clientWidth || snapshot.paneWidth;
-      const height = container.clientHeight || snapshot.paneHeight;
+      const width = snapshot.paneWidth;
+      const height = snapshot.paneHeight;
       if (width <= 0 || height <= 0) return;
 
       geometryRef.current = {
@@ -2030,7 +2048,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       let showSwingLow = false;
 
       if (!effectiveLoadingRef.current && logicalRange && candles.length >= 6) {
-        const extremes = findVisibleSwingExtremes(candles, logicalRange.from, logicalRange.to);
+        const lastBarNow = candles[candles.length - 1];
+        const fromIdx = Math.max(0, Math.floor(logicalRange.from));
+        const toIdx = Math.min(candles.length - 1, Math.ceil(logicalRange.to));
+        const swingKey = `${candles.length}:${lastBarNow.time}:${lastBarNow.high}:${lastBarNow.low}:${fromIdx}:${toIdx}`;
+        let extremes: ReturnType<typeof findVisibleSwingExtremes>;
+        if (swingExtremesCacheRef.current?.key === swingKey) {
+          extremes = swingExtremesCacheRef.current.extremes;
+        } else {
+          extremes = findVisibleSwingExtremes(candles, logicalRange.from, logicalRange.to);
+          swingExtremesCacheRef.current = { key: swingKey, extremes };
+        }
         if (extremes.high) {
           const hx = chart.timeScale().timeToCoordinate(extremes.high.time as UTCTimestamp);
           const hy = series.priceToCoordinate(extremes.high.price);

@@ -55,6 +55,7 @@ interface ComputedTradeRenderItem {
   badgeRightX: number;
   badgeLeftX: number;
   badgeY: number;
+  pillW: number;
   showDotStart: boolean;
   showDotEnd: boolean;
 }
@@ -69,9 +70,229 @@ interface PrimitiveDrawFrame {
   entries: ComputedTradeRenderItem[];
 }
 
+const PILL_HEIGHT = 22;
+const PILL_PAD_X = 2;
+const PILL_PAD_TOP = 1;
+const PILL_PAD_BOTTOM = 3;
+const MAX_PILL_SPRITES = 64;
+
+interface PillSpriteEntry {
+  canvas: HTMLCanvasElement;
+  logicalW: number;
+  logicalH: number;
+}
+
+const pillSpriteCache = new Map<string, PillSpriteEntry>();
+
+function quantizeDpr(dpr: number): number {
+  if (!Number.isFinite(dpr) || dpr <= 0) return 1;
+  return Math.min(3, Math.max(1, Math.round(dpr * 4) / 4));
+}
+
+function getOrCreatePillSprite(
+  direction: 'UP' | 'DOWN',
+  color: string,
+  label: string,
+  pillW: number,
+  isLightTheme: boolean,
+  hpr: number,
+  vpr: number
+): PillSpriteEntry | null {
+  if (typeof document === 'undefined') return null;
+
+  const wInt = Math.max(44, Math.round(pillW));
+  const qHpr = quantizeDpr(hpr);
+  const qVpr = quantizeDpr(vpr);
+  const key = `${direction}|${label}|${wInt}|${isLightTheme ? 'L' : 'D'}|${qHpr}|${qVpr}`;
+  const cached = pillSpriteCache.get(key);
+  if (cached) return cached;
+
+  if (pillSpriteCache.size >= MAX_PILL_SPRITES) {
+    const oldestKey = pillSpriteCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      pillSpriteCache.delete(oldestKey);
+    }
+  }
+
+  const logicalW = wInt + PILL_PAD_X * 2;
+  const logicalH = PILL_HEIGHT + PILL_PAD_TOP + PILL_PAD_BOTTOM;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(logicalW * qHpr));
+  canvas.height = Math.max(1, Math.round(logicalH * qVpr));
+  const sctx = canvas.getContext('2d');
+  if (!sctx) return null;
+
+  sctx.scale(qHpr, qVpr);
+
+  const x = PILL_PAD_X;
+  const y = PILL_PAD_TOP;
+  const radius = PILL_HEIGHT / 2;
+  const centerY = y + radius;
+
+  // Lightweight crisp drop shadow (zero GPU/CPU Gaussian shadowBlur)
+  sctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+  sctx.beginPath();
+  sctx.roundRect(x, y + 1.5, wInt, PILL_HEIGHT, radius);
+  sctx.fill();
+
+  // Main pill body + subtle separation border
+  sctx.fillStyle = color;
+  sctx.beginPath();
+  sctx.roundRect(x, y, wInt, PILL_HEIGHT, radius);
+  sctx.fill();
+  sctx.strokeStyle = isLightTheme ? 'rgba(255,255,255,0.65)' : 'rgba(9,13,18,0.55)';
+  sctx.lineWidth = 1;
+  sctx.stroke();
+
+  // White circular arrow badge inside pill
+  const iconCenterX = x + 11;
+  sctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  sctx.beginPath();
+  sctx.arc(iconCenterX, centerY, 7, 0, Math.PI * 2);
+  sctx.fill();
+
+  // Directional arrow inside circle
+  sctx.strokeStyle = color;
+  sctx.lineWidth = 1.6;
+  sctx.lineCap = 'round';
+  sctx.lineJoin = 'round';
+  sctx.beginPath();
+  if (direction === 'UP') {
+    sctx.moveTo(iconCenterX, centerY + 3);
+    sctx.lineTo(iconCenterX, centerY - 3);
+    sctx.moveTo(iconCenterX - 2.6, centerY - 0.5);
+    sctx.lineTo(iconCenterX, centerY - 3.1);
+    sctx.lineTo(iconCenterX + 2.6, centerY - 0.5);
+  } else {
+    sctx.moveTo(iconCenterX, centerY - 3);
+    sctx.lineTo(iconCenterX, centerY + 3);
+    sctx.moveTo(iconCenterX - 2.6, centerY + 0.5);
+    sctx.lineTo(iconCenterX, centerY + 3.1);
+    sctx.lineTo(iconCenterX + 2.6, centerY + 0.5);
+  }
+  sctx.stroke();
+
+  // Amount text
+  sctx.fillStyle = '#ffffff';
+  sctx.font = '700 11px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+  sctx.textBaseline = 'middle';
+  sctx.textAlign = 'left';
+  sctx.fillText(label, x + 21, centerY + 0.5);
+
+  const entry: PillSpriteEntry = { canvas, logicalW, logicalH };
+  pillSpriteCache.set(key, entry);
+  return entry;
+}
+
 function snapBitmapLineCoord(cssCoord: number, pixelRatio: number, lineWidthPx: number): number {
   const scaled = Math.round(cssCoord * pixelRatio);
   return lineWidthPx % 2 === 1 ? scaled + 0.5 : scaled;
+}
+
+function drawBatchedEntryDots(
+  ctx: CanvasRenderingContext2D,
+  entries: readonly ComputedTradeRenderItem[],
+  direction: 'UP' | 'DOWN',
+  color: string,
+  hpr: number,
+  vpr: number,
+  plotRightLimit: number
+): void {
+  const rX = 3.8 * hpr;
+  const rY = 3.8 * vpr;
+  const avgRatio = (hpr + vpr) * 0.5;
+  let hasAny = false;
+
+  ctx.beginPath();
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i];
+    if (item.direction !== direction) continue;
+    if (item.showDotStart && item.entryX <= plotRightLimit) {
+      const cx = item.entryX * hpr;
+      const cy = item.entryY * vpr;
+      ctx.moveTo(cx + rX, cy);
+      if (Math.abs(hpr - vpr) < 0.01) {
+        ctx.arc(cx, cy, rX, 0, Math.PI * 2);
+      } else {
+        ctx.ellipse(cx, cy, rX, rY, 0, 0, Math.PI * 2);
+      }
+      hasAny = true;
+    }
+    if (item.showDotEnd && item.endX <= plotRightLimit) {
+      const cx = item.endX * hpr;
+      const cy = item.entryY * vpr;
+      ctx.moveTo(cx + rX, cy);
+      if (Math.abs(hpr - vpr) < 0.01) {
+        ctx.arc(cx, cy, rX, 0, Math.PI * 2);
+      } else {
+        ctx.ellipse(cx, cy, rX, rY, 0, 0, Math.PI * 2);
+      }
+      hasAny = true;
+    }
+  }
+
+  if (!hasAny) return;
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1.5, 1.75 * avgRatio);
+  ctx.stroke();
+}
+
+function drawBatchedConnectorLines(
+  ctx: CanvasRenderingContext2D,
+  entries: readonly ComputedTradeRenderItem[],
+  direction: 'UP' | 'DOWN',
+  color: string,
+  hpr: number,
+  vpr: number
+): void {
+  const hLineWidthPx = Math.max(1, Math.round(1.25 * vpr));
+  const vLineWidthPx = Math.max(1, Math.round(1.25 * hpr));
+  let hasHorz = false;
+  let hasVert = false;
+
+  ctx.strokeStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i];
+    if (item.direction !== direction) continue;
+
+    // Horizontal connector from pill to entry
+    const syBadge = snapBitmapLineCoord(item.badgeY, vpr, hLineWidthPx);
+    ctx.moveTo(Math.round(item.badgeLeftX * hpr), syBadge);
+    ctx.lineTo(Math.round(item.entryX * hpr), syBadge);
+
+    // Horizontal connector from entry to expiry
+    const syEntry = snapBitmapLineCoord(item.entryY, vpr, hLineWidthPx);
+    ctx.moveTo(Math.round(item.entryX * hpr), syEntry);
+    ctx.lineTo(Math.round(item.endX * hpr), syEntry);
+    hasHorz = true;
+
+    if (Math.abs(item.badgeY - item.entryY) > 1) {
+      hasVert = true;
+    }
+  }
+
+  if (hasHorz) {
+    ctx.lineWidth = hLineWidthPx;
+    ctx.stroke();
+  }
+
+  if (hasVert) {
+    ctx.beginPath();
+    for (let i = 0; i < entries.length; i += 1) {
+      const item = entries[i];
+      if (item.direction !== direction) continue;
+      if (Math.abs(item.badgeY - item.entryY) > 1) {
+        const sxEntry = snapBitmapLineCoord(item.entryX, hpr, vLineWidthPx);
+        ctx.moveTo(sxEntry, Math.round(item.badgeY * vpr));
+        ctx.lineTo(sxEntry, Math.round(item.entryY * vpr));
+      }
+    }
+    ctx.lineWidth = vLineWidthPx;
+    ctx.stroke();
+  }
 }
 
 class TradeEntriesPaneRenderer implements IPrimitivePaneRenderer {
@@ -98,180 +319,112 @@ class TradeEntriesPaneRenderer implements IPrimitivePaneRenderer {
       ctx.rect(0, 0, bitmapSize.width, bitmapSize.height);
       ctx.clip();
 
-      const drawCrispLine = (
-        x1: number,
-        y1: number,
-        x2: number,
-        y2: number,
+      const drawCrispVerticalDashedLine = (
+        x: number,
         color: string,
-        widthCss: number,
-        dashCss?: number[]
+        widthCss: number
       ) => {
-        const isVertical = Math.abs(x1 - x2) < 0.01;
-        const isHorizontal = Math.abs(y1 - y2) < 0.01;
-        const ratio = isVertical ? hpr : vpr;
-        const lineWidthPx = Math.max(1, Math.round(widthCss * ratio));
-
+        const lineWidthPx = Math.max(1, Math.round(widthCss * hpr));
+        const sx = snapBitmapLineCoord(x, hpr, lineWidthPx);
         ctx.strokeStyle = color;
         ctx.lineWidth = lineWidthPx;
-        if (dashCss && dashCss.length > 0) {
-          ctx.setLineDash(dashCss.map((d) => Math.max(1, d * ratio)));
-        } else {
-          ctx.setLineDash([]);
-        }
-
+        ctx.setLineDash([Math.max(1, 3 * hpr), Math.max(1, 3 * hpr)]);
         ctx.beginPath();
-        if (isVertical) {
-          const sx = snapBitmapLineCoord(x1, hpr, lineWidthPx);
-          ctx.moveTo(sx, Math.round(y1 * vpr));
-          ctx.lineTo(sx, Math.round(y2 * vpr));
-        } else if (isHorizontal) {
-          const sy = snapBitmapLineCoord(y1, vpr, lineWidthPx);
-          ctx.moveTo(Math.round(x1 * hpr), sy);
-          ctx.lineTo(Math.round(x2 * hpr), sy);
-        } else {
-          ctx.moveTo(x1 * hpr, y1 * vpr);
-          ctx.lineTo(x2 * hpr, y2 * vpr);
-        }
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, bitmapSize.height);
         ctx.stroke();
       };
 
       // 1. Vertical dashed guide through live candle column
       if (frame.showCandleGuide && frame.latestBarX !== null) {
-        drawCrispLine(
+        drawCrispVerticalDashedLine(
           frame.latestBarX,
-          0,
-          frame.latestBarX,
-          frame.paneHeight,
           frame.isLightTheme ? 'rgba(100, 116, 139, 0.42)' : 'rgba(226, 232, 240, 0.36)',
-          1.15,
-          [3, 3]
+          1.15
         );
       }
 
       // 2. Vertical dashed line at End of trade when active trade exists
       if (frame.maxEndX !== null) {
-        drawCrispLine(
+        drawCrispVerticalDashedLine(
           frame.maxEndX,
-          0,
-          frame.maxEndX,
-          frame.paneHeight,
           frame.isLightTheme ? 'rgba(100, 116, 139, 0.32)' : 'rgba(148, 163, 184, 0.25)',
-          1,
-          [3, 3]
+          1
         );
       }
 
-      // 3. Entry connector lines in bitmap pixel space
-      for (const item of frame.entries) {
-        drawCrispLine(item.badgeLeftX, item.badgeY, item.entryX, item.badgeY, item.color, 1.25);
-        if (Math.abs(item.badgeY - item.entryY) > 1) {
-          drawCrispLine(item.entryX, item.badgeY, item.entryX, item.entryY, item.color, 1.25);
-        }
-        drawCrispLine(item.entryX, item.entryY, item.endX, item.entryY, item.color, 1.35);
-      }
-
-      ctx.setLineDash([]);
-      ctx.restore();
-
-      // 4. Entry pills & anchor dots in media CSS coordinate space scaled by DPR
       if (frame.entries.length > 0) {
-        ctx.save();
-        ctx.scale(hpr, vpr);
-        ctx.beginPath();
-        ctx.rect(0, 0, frame.paneWidth, frame.paneHeight);
-        ctx.clip();
+        ctx.setLineDash([]);
 
-        for (const item of frame.entries) {
-          // Pill badge
-          const pillW = Math.max(44, item.badgeRightX - item.badgeLeftX);
-          const pillH = 22;
+        // 3. Batched entry connector lines (2 stroke passes per direction max)
+        drawBatchedConnectorLines(ctx, frame.entries, 'UP', '#00c853', hpr, vpr);
+        drawBatchedConnectorLines(ctx, frame.entries, 'DOWN', '#ff4757', hpr, vpr);
+
+        // 4. Pill badges via DPR-aware offscreen sprite blit (zero shadowBlur / zero save-restore)
+        const paneRight = frame.paneWidth + 8;
+        const entryCount = frame.entries.length;
+        for (let i = 0; i < entryCount; i += 1) {
+          const item = frame.entries[i];
+          const pillW = item.pillW;
           const pillX = item.badgeRightX - pillW;
-          const pillY = item.badgeY - pillH / 2;
-          const pillRadius = pillH / 2;
+          const pillY = item.badgeY - PILL_HEIGHT / 2;
 
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
-          ctx.shadowBlur = 6;
-          ctx.shadowOffsetX = 0;
-          ctx.shadowOffsetY = 2;
-          ctx.fillStyle = item.color;
-          ctx.beginPath();
-          ctx.roundRect(pillX, pillY, pillW, pillH, pillRadius);
-          ctx.fill();
-          ctx.strokeStyle = frame.isLightTheme ? 'rgba(255,255,255,0.65)' : 'rgba(9,13,18,0.55)';
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.restore();
+          // Cull horizontally offscreen pills
+          if (item.badgeRightX < -4 || pillX > paneRight) continue;
 
-          // White circular arrow badge inside pill
-          const iconCenterX = pillX + 11;
-          const iconCenterY = item.badgeY;
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-          ctx.beginPath();
-          ctx.arc(iconCenterX, iconCenterY, 7, 0, Math.PI * 2);
-          ctx.fill();
+          // Skip pills completely occluded by a newer pill at the exact same spot
+          if (i + 1 < entryCount) {
+            const next = frame.entries[i + 1];
+            if (
+              Math.abs(next.badgeLeftX - item.badgeLeftX) < 1 &&
+              Math.abs(next.badgeY - item.badgeY) < 1 &&
+              next.pillW >= pillW
+            ) {
+              continue;
+            }
+          }
 
-          // Directional arrow inside circle
-          ctx.strokeStyle = item.color;
-          ctx.lineWidth = 1.6;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.beginPath();
-          if (item.direction === 'UP') {
-            ctx.moveTo(iconCenterX, iconCenterY + 3);
-            ctx.lineTo(iconCenterX, iconCenterY - 3);
-            ctx.moveTo(iconCenterX - 2.6, iconCenterY - 0.5);
-            ctx.lineTo(iconCenterX, iconCenterY - 3.1);
-            ctx.lineTo(iconCenterX + 2.6, iconCenterY - 0.5);
+          const sprite = getOrCreatePillSprite(
+            item.direction,
+            item.color,
+            item.label,
+            pillW,
+            frame.isLightTheme,
+            hpr,
+            vpr
+          );
+          if (sprite) {
+            ctx.drawImage(
+              sprite.canvas,
+              Math.round((pillX - PILL_PAD_X) * hpr),
+              Math.round((pillY - PILL_PAD_TOP) * vpr),
+              Math.round(sprite.logicalW * hpr),
+              Math.round(sprite.logicalH * vpr)
+            );
           } else {
-            ctx.moveTo(iconCenterX, iconCenterY - 3);
-            ctx.lineTo(iconCenterX, iconCenterY + 3);
-            ctx.moveTo(iconCenterX - 2.6, iconCenterY + 0.5);
-            ctx.lineTo(iconCenterX, iconCenterY + 3.1);
-            ctx.lineTo(iconCenterX + 2.6, iconCenterY + 0.5);
-          }
-          ctx.stroke();
-
-          // Amount text
-          ctx.fillStyle = '#ffffff';
-          ctx.font = '700 11px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.textBaseline = 'middle';
-          ctx.textAlign = 'left';
-          ctx.fillText(item.label, pillX + 21, item.badgeY + 0.5);
-
-          // Entry & Expiration anchor dots
-          if (item.showDotStart) {
-            ctx.save();
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.25)';
-            ctx.shadowBlur = 3;
-            ctx.fillStyle = '#ffffff';
-            ctx.strokeStyle = item.color;
-            ctx.lineWidth = 1.75;
+            // SSR / non-DOM fallback (unblurred crisp vector pill)
+            const radius = (PILL_HEIGHT / 2) * vpr;
+            const bx = pillX * hpr;
+            const by = pillY * vpr;
+            const bw = pillW * hpr;
+            const bh = PILL_HEIGHT * vpr;
+            ctx.fillStyle = item.color;
             ctx.beginPath();
-            ctx.arc(item.entryX, item.entryY, 3.8, 0, Math.PI * 2);
+            ctx.roundRect(bx, by, bw, bh, radius);
             ctx.fill();
+            ctx.strokeStyle = frame.isLightTheme ? 'rgba(255,255,255,0.65)' : 'rgba(9,13,18,0.55)';
+            ctx.lineWidth = Math.max(1, vpr);
             ctx.stroke();
-            ctx.restore();
-          }
-
-          if (item.showDotEnd) {
-            ctx.save();
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.25)';
-            ctx.shadowBlur = 3;
-            ctx.fillStyle = '#ffffff';
-            ctx.strokeStyle = item.color;
-            ctx.lineWidth = 1.75;
-            ctx.beginPath();
-            ctx.arc(item.endX, item.entryY, 3.8, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-            ctx.restore();
           }
         }
 
-        ctx.restore();
+        // 5. Batched anchor dots in bitmap space (2 draw calls total, zero shadowBlur)
+        const plotRightLimit = Math.max(80, frame.paneWidth - 2);
+        drawBatchedEntryDots(ctx, frame.entries, 'UP', '#00c853', hpr, vpr, plotRightLimit);
+        drawBatchedEntryDots(ctx, frame.entries, 'DOWN', '#ff4757', hpr, vpr, plotRightLimit);
       }
+
+      ctx.restore();
     });
   }
 }
@@ -356,19 +509,27 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
     if (paneWidth <= 0 || paneHeight <= 0) return;
 
     const { trades, candles, intervalSeconds, isLoading, isLightTheme, onFrameSync } = this._props;
+    const timeScale = chart.timeScale();
     const lastBar = candles.length > 0 ? candles[candles.length - 1] : null;
-    const rawLatestX = lastBar
-      ? chart.timeScale().timeToCoordinate(lastBar.time as UTCTimestamp)
-      : null;
-    const latestBarX =
-      typeof rawLatestX === 'number' && Number.isFinite(rawLatestX) ? rawLatestX : null;
+    const coordCache = new Map<number, number | null>();
+
+    const timeToCoord = (timeSec: number): number | null => {
+      const hit = coordCache.get(timeSec);
+      if (hit !== undefined) return hit;
+      const coord = timeScale.timeToCoordinate(timeSec as UTCTimestamp);
+      const val = typeof coord === 'number' && Number.isFinite(coord) ? coord : null;
+      coordCache.set(timeSec, val);
+      return val;
+    };
+
+    const latestBarX = lastBar ? timeToCoord(lastBar.time) : null;
     const rawLivePriceY =
       lastBar && lastBar.close > 0 ? series.priceToCoordinate(lastBar.close) : null;
     const livePriceY =
       typeof rawLivePriceY === 'number' && Number.isFinite(rawLivePriceY) ? rawLivePriceY : null;
 
     const isMobile = paneWidth < 700;
-    const barSpacing = clampBarSpacing(chart.timeScale().options().barSpacing, isMobile);
+    const barSpacing = clampBarSpacing(timeScale.options().barSpacing, isMobile);
     const plotRightLimit = Math.max(80, paneWidth - 2);
     const plotBottomLimit = Math.max(80, paneHeight);
 
@@ -378,11 +539,6 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
       livePriceY !== null &&
       latestBarX >= 12 &&
       latestBarX <= plotRightLimit;
-
-    const timeToCoord = (timeSec: number): number | null => {
-      const coord = chart.timeScale().timeToCoordinate(timeSec as UTCTimestamp);
-      return typeof coord === 'number' && Number.isFinite(coord) ? coord : null;
-    };
 
     interface IntermediateEntry {
       trade: ActiveTrade;
@@ -397,8 +553,9 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
     }
 
     const intermediate: IntermediateEntry[] = [];
-    if (lastBar && !isLoading) {
-      for (const trade of trades) {
+    if (lastBar && !isLoading && trades.length > 0) {
+      for (let i = 0; i < trades.length; i += 1) {
+        const trade = trades[i];
         const rawEntryY = series.priceToCoordinate(trade.entryPrice);
         if (typeof rawEntryY !== 'number' || !Number.isFinite(rawEntryY)) continue;
 
@@ -485,7 +642,8 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
     const collisionBoxes: OverlayBox[] = [];
     const renderItems: ComputedTradeRenderItem[] = [];
 
-    for (const item of intermediate) {
+    for (let i = 0; i < intermediate.length; i += 1) {
+      const item = intermediate[i];
       if (maxEndX === null || item.endX > maxEndX) {
         maxEndX = item.endX;
       }
@@ -499,6 +657,7 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
         badgeRightX: item.badgeRightX,
         badgeLeftX: item.badgeLeftX,
         badgeY: item.badgeY,
+        pillW: Math.max(44, item.badgeRightX - item.badgeLeftX),
         showDotStart: item.entryX >= 4 && item.entryX <= plotRightLimit,
         showDotEnd: item.endX >= 4 && item.endX <= plotRightLimit,
       });
@@ -511,7 +670,9 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
     }
 
     // Render left-to-right so rightmost (newest) pills sit cleanly on top on crowded single rows
-    renderItems.sort((a, b) => a.badgeLeftX - b.badgeLeftX);
+    if (renderItems.length > 1) {
+      renderItems.sort((a, b) => a.badgeLeftX - b.badgeLeftX);
+    }
 
     this._paneView.setFrame({
       paneWidth,
