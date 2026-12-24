@@ -44,8 +44,11 @@ const PROFILE_CORE_COLUMNS =
   'id,email,display_name,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,is_public_leaderboard,ledger_updated_at,created_at,updated_at';
 const PROFILE_LIGHT_COLUMNS =
   'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,opened_trade_ids,applied_wallet_keys,is_public_leaderboard,ledger_updated_at,last_seen_at,created_at,updated_at';
-const PROFILE_AUTH_COLUMNS = `${PROFILE_LIGHT_COLUMNS},kyc_submission`;
-const PROFILE_AUTH_CORE_COLUMNS = `${PROFILE_CORE_COLUMNS},kyc_submission`;
+const PROFILE_PASSWORD_COLUMNS = `${PROFILE_LIGHT_COLUMNS},password_hash`;
+const PROFILE_PASSWORD_CORE_COLUMNS = `${PROFILE_CORE_COLUMNS},password_hash`;
+const PROFILE_AUTH_COLUMNS = `${PROFILE_LIGHT_COLUMNS},password_hash,kyc_submission`;
+const PROFILE_AUTH_CORE_COLUMNS = `${PROFILE_CORE_COLUMNS},password_hash,kyc_submission`;
+const PROFILE_AUTH_LEGACY_COLUMNS = `${PROFILE_CORE_COLUMNS},kyc_submission`;
 const TRADE_COLUMNS =
   'id,user_id,email,symbol,pair,direction,amount,payout_percent,entry_price,exit_price,result,pnl,balance_after,opened_at,expires_at,settled_at,created_at';
 const WALLET_REQUEST_COLUMNS =
@@ -55,24 +58,68 @@ const PLATFORM_SETTINGS_COLUMNS =
 const PAYMENT_METHOD_COLUMNS =
   'id,label,network_name,address,min_amount,confirmations,enabled,allow_deposit,allow_withdraw,kind,has_custom_scanner,scanner_updated_at,scanner_data_url,category,popular,icon_key,sort_order,updated_at';
 
+type ProfileSelectMode = 'light' | 'password' | 'auth';
+
 let useCoreProfileColumnsOnlyRest = false;
-function activeLightProfileCols(): string {
+let useLegacyNoPasswordHashColRest = false;
+
+function buildProfileColsForMode(mode: ProfileSelectMode): string {
+  if (mode === 'auth') {
+    if (useLegacyNoPasswordHashColRest) return PROFILE_AUTH_LEGACY_COLUMNS;
+    return useCoreProfileColumnsOnlyRest ? PROFILE_AUTH_CORE_COLUMNS : PROFILE_AUTH_COLUMNS;
+  }
+  if (mode === 'password') {
+    if (useLegacyNoPasswordHashColRest) return PROFILE_CORE_COLUMNS;
+    return useCoreProfileColumnsOnlyRest ? PROFILE_PASSWORD_CORE_COLUMNS : PROFILE_PASSWORD_COLUMNS;
+  }
   return useCoreProfileColumnsOnlyRest ? PROFILE_CORE_COLUMNS : PROFILE_LIGHT_COLUMNS;
 }
-function activeAuthProfileCols(): string {
-  return useCoreProfileColumnsOnlyRest ? PROFILE_AUTH_CORE_COLUMNS : PROFILE_AUTH_COLUMNS;
+
+async function isMissingColumnRestError(res: Response): Promise<boolean> {
+  if (res.status !== 400) return false;
+  try {
+    const reader = typeof res.clone === 'function' ? res.clone() : res;
+    const text = (await reader.text()).toLowerCase();
+    return (
+      text.includes('42703') ||
+      text.includes('pgrst204') ||
+      text.includes('does not exist') ||
+      text.includes('could not find')
+    );
+  } catch {
+    return false;
+  }
 }
+
 async function supabaseProfileGetWithFallback(
   pathBuilder: (selectCols: string) => string,
-  withAuth = false
+  withAuth: boolean | ProfileSelectMode = false
 ): Promise<Response | null> {
-  const cols = withAuth ? activeAuthProfileCols() : activeLightProfileCols();
+  const mode: ProfileSelectMode =
+    withAuth === true ? 'auth' : withAuth === false ? 'light' : withAuth;
+  const cols = buildProfileColsForMode(mode);
   const res = await supabaseRestFetch(pathBuilder(cols));
-  if (res && !res.ok && res.status === 400 && !useCoreProfileColumnsOnlyRest) {
-    useCoreProfileColumnsOnlyRest = true;
-    const fallbackCols = withAuth ? PROFILE_AUTH_CORE_COLUMNS : PROFILE_CORE_COLUMNS;
-    return supabaseRestFetch(pathBuilder(fallbackCols));
+  if (!res || res.ok || !(await isMissingColumnRestError(res))) {
+    return res;
   }
+
+  // First downgrade optional ALTER TABLE columns while preserving password_hash when requested.
+  if (!useCoreProfileColumnsOnlyRest) {
+    useCoreProfileColumnsOnlyRest = true;
+    const coreCols = buildProfileColsForMode(mode);
+    const coreRes = await supabaseRestFetch(pathBuilder(coreCols));
+    if (!coreRes || coreRes.ok || !(await isMissingColumnRestError(coreRes))) {
+      return coreRes;
+    }
+  }
+
+  // Final fallback for very old Supabase schemas that have not added profiles.password_hash yet.
+  if ((mode === 'auth' || mode === 'password') && !useLegacyNoPasswordHashColRest) {
+    useLegacyNoPasswordHashColRest = true;
+    const legacyCols = mode === 'auth' ? PROFILE_AUTH_LEGACY_COLUMNS : PROFILE_CORE_COLUMNS;
+    return supabaseRestFetch(pathBuilder(legacyCols));
+  }
+
   return res;
 }
 
@@ -1020,7 +1067,8 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
     if (cleanId) {
       queries.push(
         supabaseProfileGetWithFallback(
-          (cols) => `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=5`
+          (cols) => `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=5`,
+          'password'
         )
       );
     }
@@ -1029,7 +1077,8 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
       queries.push(
         supabaseProfileGetWithFallback(
           (cols) =>
-            `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${cols}&limit=10`
+            `profiles?email=in.(${encodeURIComponent(encodeInFilter(candidates))})&select=${cols}&limit=10`,
+          'password'
         )
       );
     }
@@ -1066,7 +1115,8 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
           if (extraIds.length > 0) {
             const extraRes = await supabaseProfileGetWithFallback(
               (cols) =>
-                `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${cols}&limit=10`
+                `profiles?id=in.(${encodeURIComponent(encodeInFilter(extraIds))})&select=${cols}&limit=10`,
+              'password'
             );
             if (extraRes && extraRes.ok) {
               const extraRows = (await extraRes.json().catch(() => null)) as

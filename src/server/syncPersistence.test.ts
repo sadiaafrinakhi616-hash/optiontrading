@@ -6,6 +6,8 @@ import path from 'node:path';
 import {
   ensureUserProfileInSupabaseRest,
   extractPasswordHashFromProfileRow,
+  fetchSingleProfileFromSupabaseRest,
+  fetchUserProfileAndTradesFromSupabaseRest,
   getPublicSupabaseClientConfigServer,
   pickAuthoritativeProfileRowRest,
 } from './supabaseRest';
@@ -235,3 +237,78 @@ test('ensureUserProfileInSupabaseRest falls back to minimal schema insert and pr
     else process.env.SUPABASE_ANON_KEY = prevAnon;
   }
 });
+
+test('fetchSingleProfileFromSupabaseRest and fetchUserProfileAndTradesFromSupabaseRest request and preserve password_hash', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  const sampleHash = `${'c'.repeat(32)}:${'d'.repeat(128)}`;
+
+  try {
+    process.env.SUPABASE_URL = 'https://mock-proj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'public-anon-key-0123456789abcdef';
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const urlStr = String(url);
+      seenUrls.push(urlStr);
+      if (urlStr.includes('/rest/v1/profiles?')) {
+        const selectMatch = urlStr.match(/select=([^&]+)/);
+        const selectCols = selectMatch ? decodeURIComponent(selectMatch[1]) : '';
+        const row: Record<string, unknown> = {
+          id: 'usr-login-hash-1',
+          email: 'trader@example.com',
+          display_name: 'Trader One',
+          country: 'BD',
+          active_mode: 'DEMO',
+          demo_balance: 10000,
+          live_balance: 0,
+          wins: 0,
+          losses: 0,
+          total_turnover: 0,
+          ledger_updated_at: 1000,
+        };
+        if (selectCols.split(',').includes('password_hash')) {
+          row.password_hash = sampleHash;
+        }
+        return new Response(JSON.stringify([row]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const single = await fetchSingleProfileFromSupabaseRest(undefined, 'trader@example.com');
+    assert.ok(single);
+    assert.equal(extractPasswordHashFromProfileRow(single), sampleHash);
+    const singleProfileUrl = seenUrls.find((u) => u.includes('/rest/v1/profiles?'));
+    assert.ok(singleProfileUrl);
+    assert.match(decodeURIComponent(singleProfileUrl), /select=[^&]*\bpassword_hash\b/);
+    assert.match(decodeURIComponent(singleProfileUrl), /select=[^&]*\bkyc_submission\b/);
+
+    seenUrls.length = 0;
+    const snap = await fetchUserProfileAndTradesFromSupabaseRest(
+      'usr-login-hash-1',
+      'trader@example.com'
+    );
+    assert.ok(snap);
+    assert.equal(snap.passwordHash, sampleHash);
+    const snapProfileUrls = seenUrls.filter((u) => u.includes('/rest/v1/profiles?'));
+    assert.ok(snapProfileUrls.length > 0);
+    for (const u of snapProfileUrls) {
+      assert.match(decodeURIComponent(u), /select=[^&]*\bpassword_hash\b/);
+      assert.doesNotMatch(decodeURIComponent(u), /select=[^&]*\bkyc_submission\b/);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+  }
+});
+

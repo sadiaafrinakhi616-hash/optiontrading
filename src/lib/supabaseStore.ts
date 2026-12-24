@@ -3671,7 +3671,7 @@ export async function syncAdminUsersToSupabase(
           : null;
 
       const shouldIncludeKyc = Boolean(
-        (prevRow && 'kyc_submission' in prevRow) || trader.kycSubmission
+        (prevRow && 'kyc_submission' in prevRow) || (!prevRow && trader.kycSubmission)
       );
       const nextPayload: Record<string, unknown> = {
         id: targetId,
