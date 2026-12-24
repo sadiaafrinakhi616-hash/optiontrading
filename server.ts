@@ -44,7 +44,7 @@ async function startServer() {
       return envUrl.replace(/\/+$/, '');
     }
     const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
-    const host = (req.get('x-forwarded-host') || req.get('host') || 'optiontrading-ly9p.vercel.app')
+    const host = (req.get('x-forwarded-host') || req.get('host') || 'zentramarket.vercel.app')
       .split(',')[0]
       .trim();
     return `${proto}://${host}`.replace(/\/+$/, '');

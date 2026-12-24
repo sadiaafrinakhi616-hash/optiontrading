@@ -3,4 +3,4 @@ Allow: /
 Disallow: /api/
 Disallow: /admin
 
-Sitemap: https://optiontrading-ly9p.vercel.app/sitemap.xml
+Sitemap: https://zentramarket.vercel.app/sitemap.xml
