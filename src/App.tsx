@@ -85,9 +85,7 @@ import {
   subscribeAdminAffiliateAttributionsFromSupabase,
   subscribeAdminAffiliatePayoutsFromSupabase,
   subscribeAdminAffiliatesFromSupabase,
-  subscribeAdminQuotexUsersRealtimeFromSupabase,
-  subscribeAdminUserAccountsFromSupabase,
-  subscribeAdminUsersFromSupabase,
+  subscribeAdminProfilesBundleFromSupabase,
   subscribeAffiliateProgramConfigFromSupabase,
   subscribeBonusCodesFromSupabase,
   subscribeDailyLeaderboardFromSupabase,
@@ -3198,100 +3196,101 @@ export default function App() {
     if (!effectiveIsCloudAdmin) return;
     let active = true;
 
-    const unsubAdminUsers = subscribeAdminUsersFromSupabase((cloudUsers) => {
-      if (!active || cloudUsers.length === 0) return;
-      setAdminTraders((prev) =>
-        mergeTraderFromCloudEmail(
-          prev,
-          cloudUsers.map((u) => ({
-            id: u.id,
-            email: u.email,
-            fullName: u.fullName,
-            country: u.country,
-            phone: u.phone,
-            dateOfBirth: u.dateOfBirth,
-            deviceName: u.deviceName || '',
-            ipAddress: u.ipAddress || '',
-            createdAt: u.createdAt,
-            kycStatus: u.kycStatus,
-            kycSubmission: u.kycSubmission,
-            demoBalance: u.demoBalance,
-            liveBalance: u.liveBalance,
-            activeMode: u.activeMode,
-            liveTradesCount: u.liveTradesCount,
-            totalTradesCount: u.liveTradesCount,
-            ledgerUpdatedAt: u.ledgerUpdatedAt,
-          }))
-        )
-      );
-    });
-
-    const unsubUserAccounts = subscribeAdminUserAccountsFromSupabase((cloudAccounts) => {
-      if (!active || cloudAccounts.length === 0) return;
-      setAdminTraders((prev) =>
-        mergeTraderFromCloudEmail(
-          prev,
-          cloudAccounts.map((acc) => ({
-            id: acc.uid,
-            email: acc.email,
-            fullName: acc.fullName,
-            demoBalance: acc.demoBalance,
-            liveBalance: acc.liveBalance,
-            activeMode: acc.activeMode,
-            liveTradesCount: acc.liveTradesCount,
-            totalTradesCount: acc.liveTradesCount,
-            ledgerUpdatedAt: acc.ledgerUpdatedAt,
-          }))
-        )
-      );
-    });
-
-    const unsubQuotexUsers = subscribeAdminQuotexUsersRealtimeFromSupabase((qUsers: QuotexUserDoc[]) => {
-      if (!active || qUsers.length === 0) return;
-      let tradesDelta = 0;
-      let turnoverDelta = 0;
-      for (const qu of qUsers) {
-        const key = qu.email ? canonicalizeEmail(qu.email) : qu.uid;
-        if (!key) continue;
-        const trades = qu.wins + qu.losses;
-        const prev = lastQuotexCloudTotalsRef.current.get(key);
-        if (prev) {
-          if (trades > prev.trades) tradesDelta += trades - prev.trades;
-          if (qu.totalTurnover > prev.turnover) turnoverDelta += qu.totalTurnover - prev.turnover;
+    // Single consolidated admin Realtime channel for `profiles` (replaces 3 duplicate channels & 3x fetches)
+    const unsubAdminProfiles = subscribeAdminProfilesBundleFromSupabase(
+      ({ traders: cloudUsers, userAccounts: cloudAccounts, quotexUsers: qUsers }) => {
+        if (!active) return;
+        if (qUsers.length > 0) {
+          let tradesDelta = 0;
+          let turnoverDelta = 0;
+          for (const qu of qUsers) {
+            const key = qu.email ? canonicalizeEmail(qu.email) : qu.uid;
+            if (!key) continue;
+            const trades = qu.wins + qu.losses;
+            const prev = lastQuotexCloudTotalsRef.current.get(key);
+            if (prev) {
+              if (trades > prev.trades) tradesDelta += trades - prev.trades;
+              if (qu.totalTurnover > prev.turnover) turnoverDelta += qu.totalTurnover - prev.turnover;
+            }
+            lastQuotexCloudTotalsRef.current.set(key, {
+              trades: Math.max(prev?.trades ?? 0, trades),
+              turnover: Math.max(prev?.turnover ?? 0, qu.totalTurnover),
+            });
+          }
+          if (tradesDelta > 0 || turnoverDelta > 0) {
+            setAdminStats((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    liveTradingVolume: roundUsd(prev.liveTradingVolume + turnoverDelta),
+                    totalPlatformVolume: roundUsd(prev.totalPlatformVolume + turnoverDelta),
+                    totalTradesCount: prev.totalTradesCount + tradesDelta,
+                  }
+                : prev
+            );
+          }
         }
-        lastQuotexCloudTotalsRef.current.set(key, {
-          trades: Math.max(prev?.trades ?? 0, trades),
-          turnover: Math.max(prev?.turnover ?? 0, qu.totalTurnover),
+        setAdminTraders((prev) => {
+          let next = prev;
+          if (cloudUsers.length > 0) {
+            next = mergeTraderFromCloudEmail(
+              next,
+              cloudUsers.map((u) => ({
+                id: u.id,
+                email: u.email,
+                fullName: u.fullName,
+                country: u.country,
+                phone: u.phone,
+                dateOfBirth: u.dateOfBirth,
+                deviceName: u.deviceName || '',
+                ipAddress: u.ipAddress || '',
+                createdAt: u.createdAt,
+                kycStatus: u.kycStatus,
+                kycSubmission: u.kycSubmission,
+                demoBalance: u.demoBalance,
+                liveBalance: u.liveBalance,
+                activeMode: u.activeMode,
+                liveTradesCount: u.liveTradesCount,
+                totalTradesCount: u.liveTradesCount,
+                ledgerUpdatedAt: u.ledgerUpdatedAt,
+              }))
+            );
+          }
+          if (cloudAccounts.length > 0) {
+            next = mergeTraderFromCloudEmail(
+              next,
+              cloudAccounts.map((acc) => ({
+                id: acc.uid,
+                email: acc.email,
+                fullName: acc.fullName,
+                demoBalance: acc.demoBalance,
+                liveBalance: acc.liveBalance,
+                activeMode: acc.activeMode,
+                liveTradesCount: acc.liveTradesCount,
+                totalTradesCount: acc.liveTradesCount,
+                ledgerUpdatedAt: acc.ledgerUpdatedAt,
+              }))
+            );
+          }
+          if (qUsers.length > 0) {
+            next = mergeTraderFromCloudEmail(
+              next,
+              qUsers.map((qu) => ({
+                id: qu.uid,
+                email: qu.email,
+                fullName: qu.displayName,
+                country: qu.country,
+                liveBalance: qu.balance,
+                liveTradesCount: qu.wins + qu.losses,
+                totalTradesCount: qu.wins + qu.losses,
+                ledgerUpdatedAt: qu.updatedAtMs,
+              }))
+            );
+          }
+          return next;
         });
       }
-      if (tradesDelta > 0 || turnoverDelta > 0) {
-        setAdminStats((prev) =>
-          prev
-            ? {
-                ...prev,
-                liveTradingVolume: roundUsd(prev.liveTradingVolume + turnoverDelta),
-                totalPlatformVolume: roundUsd(prev.totalPlatformVolume + turnoverDelta),
-                totalTradesCount: prev.totalTradesCount + tradesDelta,
-              }
-            : prev
-        );
-      }
-      setAdminTraders((prev) =>
-        mergeTraderFromCloudEmail(
-          prev,
-          qUsers.map((qu) => ({
-            id: qu.uid,
-            email: qu.email,
-            fullName: qu.displayName,
-            country: qu.country,
-            liveBalance: qu.balance,
-            liveTradesCount: qu.wins + qu.losses,
-            totalTradesCount: qu.wins + qu.losses,
-            ledgerUpdatedAt: qu.updatedAtMs,
-          }))
-        )
-      );
-    });
+    );
 
     const unsubWallets = subscribeWalletRequestsFromSupabase((items) => {
       if (!active || items.length === 0) return;
@@ -3431,9 +3430,7 @@ export default function App() {
 
     return () => {
       active = false;
-      unsubAdminUsers();
-      unsubUserAccounts();
-      unsubQuotexUsers();
+      unsubAdminProfiles();
       unsubWallets();
       unsubAffPartners();
       unsubAffPayouts();
@@ -3787,7 +3784,7 @@ export default function App() {
       accountRef.current = updated;
       return updated;
     });
-  }, [account.liveBalance, firebaseActiveUser?.uid, quotexTrades, quotexUser, recentWithdrawals, user?.country, user?.email, user?.fullName, user?.id]);
+  }, [firebaseActiveUser?.uid, quotexTrades, quotexUser, recentWithdrawals, user?.country, user?.email, user?.fullName, user?.id]);
 
   useEffect(() => {
     if (!leaderboardOpen || activeTab !== 'trade') return;
@@ -3884,7 +3881,7 @@ export default function App() {
 
   useRealtimePersistence({
     enabled: Boolean(user && authChecked && !hasExplicitlyLoggedOutRef.current),
-    intervalMs: 30000,
+    intervalMs: 60000,
     getSnapshot: buildPersistenceSnapshot,
     onSyncSessionState: syncSessionStateAtomicallyInSupabase,
     onSyncDeposits: async (uid, deps) => {

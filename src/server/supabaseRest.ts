@@ -1722,6 +1722,7 @@ export async function applyWalletDeltaInSupabaseRest(params: {
   const cleanEmail = normalizeEmail(params.email) ?? null;
 
   let rpcErrorDetail: string | undefined;
+  const cleanKey = params.idempotencyKey?.trim() || null;
   try {
     const rpcBody: Record<string, unknown> = {
       p_user_id: cleanId,
@@ -1729,14 +1730,14 @@ export async function applyWalletDeltaInSupabaseRest(params: {
       p_email: cleanEmail,
       p_display_name: (params.displayName || 'Trader').trim().slice(0, 80),
       p_country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
-      p_idempotency_key: params.idempotencyKey ?? null,
+      p_idempotency_key: cleanKey,
     };
     let res = await supabaseRestFetch('rpc/apply_wallet_delta_atomic', {
       method: 'POST',
       body: JSON.stringify(rpcBody),
     });
-    if (res && !res.ok && res.status === 404) {
-      // Fallback for older 5-argument SQL signature before script re-run
+    // NEVER drop p_idempotency_key when calling an older 5-arg RPC (would risk double-credit/refund)
+    if (!cleanKey && res && !res.ok && res.status === 404) {
       delete rpcBody.p_idempotency_key;
       res = await supabaseRestFetch('rpc/apply_wallet_delta_atomic', {
         method: 'POST',
@@ -1762,140 +1763,146 @@ export async function applyWalletDeltaInSupabaseRest(params: {
       rpcErrorDetail = await formatSupabaseRestError(res, 'apply_wallet_delta_atomic RPC failed');
     }
 
-    // Direct-table fallback when RPC is missing or fails on older schemas
-    const existingRes = await supabaseProfileGetWithFallback(
-      (cols) =>
-        `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=1`
-    );
-    let existingRow: Record<string, unknown> | null = null;
-    if (existingRes && existingRes.ok) {
-      const rows = (await existingRes.json().catch(() => [])) as Record<string, unknown>[];
-      if (Array.isArray(rows) && rows.length > 0) existingRow = rows[0];
-    } else if (existingRes && !existingRes.ok) {
-      const lookupErr = await formatSupabaseRestError(existingRes, 'profiles lookup failed');
-      return { ok: false, error: lookupErr };
-    }
-    if (!existingRow && cleanEmail) {
-      const byEmailRes = await supabaseProfileGetWithFallback(
+    // Direct-table fallback with optimistic concurrency lock (up to 4 retries)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const existingRes = await supabaseProfileGetWithFallback(
         (cols) =>
-          `profiles?email=eq.${encodeURIComponent(cleanEmail)}&select=${cols}&limit=5`
+          `profiles?id=eq.${encodeURIComponent(cleanId)}&select=${cols}&limit=1`
       );
-      if (byEmailRes && byEmailRes.ok) {
-        const rows = (await byEmailRes.json().catch(() => [])) as Record<string, unknown>[];
-        if (Array.isArray(rows) && rows.length > 0) {
-          existingRow = pickAuthoritativeProfileRowRest(rows);
-        }
+      let existingRow: Record<string, unknown> | null = null;
+      if (existingRes && existingRes.ok) {
+        const rows = (await existingRes.json().catch(() => [])) as Record<string, unknown>[];
+        if (Array.isArray(rows) && rows.length > 0) existingRow = rows[0];
+      } else if (existingRes && !existingRes.ok) {
+        const lookupErr = await formatSupabaseRestError(existingRes, 'profiles lookup failed');
+        return { ok: false, error: lookupErr };
       }
-      if (!existingRow) {
-        const byIlikeRes = await supabaseProfileGetWithFallback(
+      if (!existingRow && cleanEmail) {
+        const byEmailRes = await supabaseProfileGetWithFallback(
           (cols) =>
-            `profiles?email=ilike.${encodeURIComponent(cleanEmail)}&select=${cols}&limit=5`
+            `profiles?email=eq.${encodeURIComponent(cleanEmail)}&select=${cols}&limit=5`
         );
-        if (byIlikeRes && byIlikeRes.ok) {
-          const rows = (await byIlikeRes.json().catch(() => [])) as Record<string, unknown>[];
+        if (byEmailRes && byEmailRes.ok) {
+          const rows = (await byEmailRes.json().catch(() => [])) as Record<string, unknown>[];
           if (Array.isArray(rows) && rows.length > 0) {
             existingRow = pickAuthoritativeProfileRowRest(rows);
           }
         }
+        if (!existingRow) {
+          const byIlikeRes = await supabaseProfileGetWithFallback(
+            (cols) =>
+              `profiles?email=ilike.${encodeURIComponent(cleanEmail)}&select=${cols}&limit=5`
+          );
+          if (byIlikeRes && byIlikeRes.ok) {
+            const rows = (await byIlikeRes.json().catch(() => [])) as Record<string, unknown>[];
+            if (Array.isArray(rows) && rows.length > 0) {
+              existingRow = pickAuthoritativeProfileRowRest(rows);
+            }
+          }
+        }
       }
-    }
 
-    const nowMs = Date.now();
-    const cleanKey = params.idempotencyKey?.trim() || null;
+      const nowMs = Date.now();
 
-    if (!existingRow) {
-      if (roundedDelta <= 0) {
-        return { ok: false, error: rpcErrorDetail || 'User profile not found in Supabase' };
-      }
-      const initialBal = roundUsd(Math.max(0, roundedDelta));
-      const insertPayload: Record<string, unknown> = {
-        id: cleanId,
-        email: cleanEmail,
-        display_name: (params.displayName || 'Trader').trim().slice(0, 80),
-        country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
-        active_mode: 'LIVE',
-        live_balance: initialBal,
-        ledger_updated_at: nowMs,
-        updated_at: new Date().toISOString(),
-      };
-      if (cleanKey && !useCoreProfileColumnsOnlyRest) {
-        insertPayload.applied_wallet_keys = [cleanKey];
-      }
-      let insRes = await supabaseRestFetch('profiles?on_conflict=id', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
-        body: JSON.stringify(insertPayload),
-      });
-      if (insRes && !insRes.ok && insRes.status === 400 && insertPayload.applied_wallet_keys) {
-        useCoreProfileColumnsOnlyRest = true;
-        delete insertPayload.applied_wallet_keys;
-        insRes = await supabaseRestFetch('profiles?on_conflict=id', {
+      if (!existingRow) {
+        if (roundedDelta <= 0) {
+          return { ok: false, error: rpcErrorDetail || 'User profile not found in Supabase' };
+        }
+        const initialBal = roundUsd(Math.max(0, roundedDelta));
+        const insertPayload: Record<string, unknown> = {
+          id: cleanId,
+          email: cleanEmail,
+          display_name: (params.displayName || 'Trader').trim().slice(0, 80),
+          country: (params.country || 'BD').trim().toUpperCase().slice(0, 8),
+          active_mode: 'LIVE',
+          live_balance: initialBal,
+          ledger_updated_at: nowMs,
+          updated_at: new Date().toISOString(),
+        };
+        if (cleanKey && !useCoreProfileColumnsOnlyRest) {
+          insertPayload.applied_wallet_keys = [cleanKey];
+        }
+        let insRes = await supabaseRestFetch('profiles?on_conflict=id', {
           method: 'POST',
           headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
           body: JSON.stringify(insertPayload),
         });
+        if (insRes && !insRes.ok && insRes.status === 400 && insertPayload.applied_wallet_keys) {
+          useCoreProfileColumnsOnlyRest = true;
+          delete insertPayload.applied_wallet_keys;
+          insRes = await supabaseRestFetch('profiles?on_conflict=id', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+            body: JSON.stringify(insertPayload),
+          });
+        }
+        if (insRes && insRes.ok) {
+          const insRows = (await insRes.json().catch(() => [])) as Record<string, unknown>[];
+          const newBal =
+            Array.isArray(insRows) && insRows[0]
+              ? roundUsd(Math.max(0, toNum(insRows[0].live_balance, initialBal)))
+              : initialBal;
+          return { ok: true, alreadyApplied: false, newBalance: newBal };
+        }
+        return { ok: false, error: await formatSupabaseRestError(insRes, 'profiles insert failed') };
       }
-      if (insRes && insRes.ok) {
-        const insRows = (await insRes.json().catch(() => [])) as Record<string, unknown>[];
-        const newBal =
-          Array.isArray(insRows) && insRows[0]
-            ? roundUsd(Math.max(0, toNum(insRows[0].live_balance, initialBal)))
-            : initialBal;
-        return { ok: true, alreadyApplied: false, newBalance: newBal };
-      }
-      return { ok: false, error: await formatSupabaseRestError(insRes, 'profiles insert failed') };
-    }
 
-    const targetId = typeof existingRow.id === 'string' && existingRow.id.trim()
-      ? existingRow.id.trim()
-      : cleanId;
-    const existingKeys = Array.isArray(existingRow.applied_wallet_keys)
-      ? existingRow.applied_wallet_keys.filter((k): k is string => typeof k === 'string')
-      : [];
-    const baseBal = roundUsd(Math.max(0, toNum(existingRow.live_balance, 0)));
-    if (cleanKey && existingKeys.includes(cleanKey)) {
-      return { ok: true, alreadyApplied: true, newBalance: baseBal };
-    }
-    const nextBal = roundUsd(Math.max(0, baseBal + roundedDelta));
-    const patchBody: Record<string, unknown> = {
-      live_balance: nextBal,
-      ledger_updated_at: Math.max(toNum(existingRow.ledger_updated_at, 0), nowMs),
-      updated_at: new Date().toISOString(),
-    };
-    if (cleanKey && !useCoreProfileColumnsOnlyRest) {
-      patchBody.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
-    }
-    let patchRes = await supabaseRestFetch(
-      `profiles?id=eq.${encodeURIComponent(targetId)}`,
-      {
+      const targetId = typeof existingRow.id === 'string' && existingRow.id.trim()
+        ? existingRow.id.trim()
+        : cleanId;
+      const existingKeys = Array.isArray(existingRow.applied_wallet_keys)
+        ? existingRow.applied_wallet_keys.filter((k): k is string => typeof k === 'string')
+        : [];
+      const rawPrevLiveVal = existingRow.live_balance;
+      const baseBal = roundUsd(Math.max(0, toNum(rawPrevLiveVal, 0)));
+      if (cleanKey && existingKeys.includes(cleanKey)) {
+        return { ok: true, alreadyApplied: true, newBalance: baseBal };
+      }
+      const nextBal = roundUsd(Math.max(0, baseBal + roundedDelta));
+      const patchBody: Record<string, unknown> = {
+        live_balance: nextBal,
+        ledger_updated_at: Math.max(toNum(existingRow.ledger_updated_at, 0), nowMs),
+        updated_at: new Date().toISOString(),
+      };
+      if (cleanKey && !useCoreProfileColumnsOnlyRest) {
+        patchBody.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
+      }
+      const liveGuard =
+        rawPrevLiveVal === null || rawPrevLiveVal === undefined
+          ? '&live_balance=is.null'
+          : `&live_balance=eq.${encodeURIComponent(String(rawPrevLiveVal))}`;
+      const patchPath = `profiles?id=eq.${encodeURIComponent(targetId)}${liveGuard}`;
+      let patchRes = await supabaseRestFetch(patchPath, {
         method: 'PATCH',
         headers: { Prefer: 'return=representation' },
         body: JSON.stringify(patchBody),
-      }
-    );
-    if (patchRes && !patchRes.ok && patchRes.status === 400 && patchBody.applied_wallet_keys) {
-      useCoreProfileColumnsOnlyRest = true;
-      delete patchBody.applied_wallet_keys;
-      patchRes = await supabaseRestFetch(
-        `profiles?id=eq.${encodeURIComponent(targetId)}`,
-        {
+      });
+      if (patchRes && !patchRes.ok && patchRes.status === 400 && patchBody.applied_wallet_keys) {
+        useCoreProfileColumnsOnlyRest = true;
+        delete patchBody.applied_wallet_keys;
+        patchRes = await supabaseRestFetch(patchPath, {
           method: 'PATCH',
           headers: { Prefer: 'return=representation' },
           body: JSON.stringify(patchBody),
+        });
+      }
+      if (patchRes && patchRes.ok) {
+        const rows = (await patchRes.json().catch(() => [])) as Record<string, unknown>[];
+        if (Array.isArray(rows) && rows.length > 0) {
+          const confirmed = roundUsd(Math.max(0, toNum(rows[0].live_balance, nextBal)));
+          return { ok: true, alreadyApplied: false, newBalance: confirmed };
         }
-      );
-    }
-    if (patchRes && patchRes.ok) {
-      const rows = (await patchRes.json().catch(() => [])) as Record<string, unknown>[];
-      const confirmed =
-        Array.isArray(rows) && rows[0]
-          ? roundUsd(Math.max(0, toNum(rows[0].live_balance, nextBal)))
-          : nextBal;
-      return { ok: true, alreadyApplied: false, newBalance: confirmed };
+        // 0 rows matched live_balance guard — concurrent mutation occurred; re-read and retry
+        continue;
+      }
+      return {
+        ok: false,
+        error: await formatSupabaseRestError(patchRes, rpcErrorDetail || 'profiles balance update failed'),
+      };
     }
     return {
       ok: false,
-      error: await formatSupabaseRestError(patchRes, rpcErrorDetail || 'profiles balance update failed'),
+      error: rpcErrorDetail || 'Concurrent balance conflict in Supabase. Please retry.',
     };
   } catch (err) {
     return {
@@ -2014,9 +2021,9 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
   try {
     const [profilesRes, walletsRes] = await Promise.all([
       supabaseProfileGetWithFallback(
-        (cols) => `profiles?select=${cols}&order=updated_at.desc&limit=500`
+        (cols) => `profiles?select=${cols}&order=updated_at.desc&limit=200`
       ),
-      supabaseRestFetch(`wallet_requests?select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=500`),
+      supabaseRestFetch(`wallet_requests?select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=200`),
     ]);
     if ((!profilesRes || !profilesRes.ok) && (!walletsRes || !walletsRes.ok)) {
       return null;
@@ -2843,7 +2850,7 @@ export async function fetchActivePendingTradesFromSupabaseRest(
   if (!isServerSupabaseConfigured()) return null;
   try {
     const res = await supabaseRestFetch(
-      'profiles?select=id,pending_live_trades&pending_live_trades=not.is.null&limit=500'
+      'profiles?select=id,pending_live_trades&pending_live_trades=not.is.null&limit=50'
     );
     if (!res || !res.ok) return null;
     const rows = (await res.json().catch(() => null)) as Array<Record<string, unknown>> | null;

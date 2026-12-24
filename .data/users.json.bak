@@ -2101,9 +2101,7 @@
             "network": "TRC20"
           }
         ]
-      },
-      "cloudLiveTradesCount": 616,
-      "cloudTotalTurnover": 514305
+      }
     },
     "deviceName": "Windows PC · Chrome",
     "ipAddress": "169.254.169.126"

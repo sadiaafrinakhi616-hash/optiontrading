@@ -165,6 +165,9 @@ const PROFILE_CORE_COLUMNS =
   'id,email,display_name,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,is_public_leaderboard,ledger_updated_at,created_at,updated_at';
 const PROFILE_COLUMNS =
   'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,opened_trade_ids,applied_wallet_keys,is_public_leaderboard,ledger_updated_at,last_seen_at,created_at,updated_at';
+// Lightweight projection for admin list views (omits opened_trade_ids, applied_wallet_keys, and last_seen_at)
+const PROFILE_BULK_COLUMNS =
+  'id,email,display_name,role,country,phone,date_of_birth,kyc_status,active_mode,demo_balance,live_balance,total_profit,total_turnover,wins,losses,pending_live_trades,deposited_method_ids,is_public_leaderboard,ledger_updated_at,created_at,updated_at';
 const LEADERBOARD_PROFILE_COLUMNS =
   'id,display_name,country,total_profit,total_turnover,wins,losses,is_public_leaderboard,updated_at';
 const TRADE_COLUMNS =
@@ -175,6 +178,9 @@ const LEADERBOARD_DAILY_COLUMNS =
   'id,day_key,user_id,display_name,country,net_profit_usd,trades_count,win_count,turnover_usd,is_public_leaderboard,updated_at';
 const PLATFORM_SETTINGS_COLUMNS =
   'id,payouts,otc_controls,otp_settings,leaderboard_settings,admin_passcode_hash,settings_updated_at,updated_at';
+// Public settings read omits otp_settings (which may hold base64 _paymentScanners) and admin_passcode_hash
+const PLATFORM_SETTINGS_PUBLIC_COLUMNS =
+  'id,payouts,otc_controls,leaderboard_settings,settings_updated_at,updated_at';
 const PAYMENT_METHOD_COLUMNS =
   'id,label,network_name,address,min_amount,confirmations,enabled,allow_deposit,allow_withdraw,kind,has_custom_scanner,scanner_updated_at,scanner_data_url,category,popular,icon_key,sort_order,updated_at';
 const WALLET_REQUEST_COLUMNS =
@@ -200,6 +206,13 @@ let useCoreProfileColumnsOnly = false;
 function activeProfileColumns(): string {
   return useCoreProfileColumnsOnly ? PROFILE_CORE_COLUMNS : PROFILE_COLUMNS;
 }
+function activeBulkProfileColumns(): string {
+  return useCoreProfileColumnsOnly ? PROFILE_CORE_COLUMNS : PROFILE_BULK_COLUMNS;
+}
+
+function isSafeRealtimeFilterValue(val: string): boolean {
+  return /^[A-Za-z0-9_.:@-]{1,128}$/.test(val);
+}
 
 function subscribeTableChanges(
   client: SupabaseClient,
@@ -209,10 +222,24 @@ function subscribeTableChanges(
   shouldTrigger?: (payload: {
     new?: Record<string, unknown>;
     old?: Record<string, unknown>;
-  }) => boolean
+  }) => boolean,
+  debounceMs = 2000
 ): () => void {
   let active = true;
   let timer: number | null = null;
+  let pendingWhileHidden = false;
+
+  const flush = () => {
+    timer = null;
+    if (!active) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      pendingWhileHidden = true;
+      return;
+    }
+    pendingWhileHidden = false;
+    onChange();
+  };
+
   const trigger = (payload?: unknown) => {
     if (!active) return;
     if (shouldTrigger && payload && typeof payload === 'object') {
@@ -224,12 +251,25 @@ function subscribeTableChanges(
         return;
       }
     }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      pendingWhileHidden = true;
+      return;
+    }
     if (timer !== null) window.clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      timer = null;
-      if (active) onChange();
-    }, 500);
+    timer = window.setTimeout(flush, debounceMs);
   };
+
+  const onVisibilityChange = () => {
+    if (!active || !pendingWhileHidden) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
+      pendingWhileHidden = false;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(flush, 400);
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 
   const channel: RealtimeChannel = client
     .channel(nextChannelName(`rt_${table}`))
@@ -250,6 +290,9 @@ function subscribeTableChanges(
     if (timer !== null) {
       window.clearTimeout(timer);
       timer = null;
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     }
     void client.removeChannel(channel);
   };
@@ -1208,6 +1251,7 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
   const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
 
   let lastError: string | undefined;
+  const cleanKey = params.idempotencyKey?.trim() || null;
   try {
     const baseArgs = {
       p_user_id: params.uid.trim(),
@@ -1219,9 +1263,11 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
     // Prefer atomic SQL RPC when deployed so concurrent trades/withdrawals cannot race
     let { data: rpcData, error: rpcErr } = await client.rpc('apply_wallet_delta_atomic', {
       ...baseArgs,
-      p_idempotency_key: params.idempotencyKey?.trim() || null,
+      p_idempotency_key: cleanKey,
     });
+    // NEVER drop p_idempotency_key when calling an older 5-arg RPC (would allow double credit/refund on retry)
     if (
+      !cleanKey &&
       rpcErr &&
       (rpcErr.code === 'PGRST202' ||
         rpcErr.code === '42883' ||
@@ -1245,8 +1291,7 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
   }
 
   try {
-    const cleanKey = params.idempotencyKey?.trim() || null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       const existing = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
       const nowMs = Date.now();
 
@@ -1310,7 +1355,8 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
       if (cleanKey && existingKeys.includes(cleanKey)) {
         return { ok: true, newBalance: roundUsd(Math.max(0, toNum(existing.live_balance, 0))) };
       }
-      const rawPrevLive = toNum(existing.live_balance, 0);
+      const rawPrevLiveValue = existing.live_balance;
+      const rawPrevLive = toNum(rawPrevLiveValue, 0);
       const baseBalance = roundUsd(Math.max(0, rawPrevLive));
       const nextBalance = roundUsd(Math.max(0, baseBalance + delta));
       const updatePayload: Record<string, unknown> = {
@@ -1322,22 +1368,22 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
         updatePayload.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
       }
 
-      let { data: updated, error } = await client
-        .from('profiles')
-        .update(updatePayload)
-        .eq('id', targetId)
-        .select('live_balance')
-        .maybeSingle();
+      // Optimistic concurrency guard prevents concurrent deposit/withdraw/trade updates from overwriting each other
+      const buildUpdate = (body: Record<string, unknown>) => {
+        const base = client.from('profiles').update(body).eq('id', targetId);
+        const guarded =
+          rawPrevLiveValue === null || rawPrevLiveValue === undefined
+            ? base.is('live_balance', null)
+            : base.eq('live_balance', rawPrevLiveValue);
+        return guarded.select('live_balance').maybeSingle();
+      };
+
+      let { data: updated, error } = await buildUpdate(updatePayload);
 
       if (error && isMissingColumnError(error)) {
         useCoreProfileColumnsOnly = true;
         delete updatePayload.applied_wallet_keys;
-        const retry = await client
-          .from('profiles')
-          .update(updatePayload)
-          .eq('id', targetId)
-          .select('live_balance')
-          .maybeSingle();
+        const retry = await buildUpdate(updatePayload);
         updated = retry.data;
         error = retry.error;
       }
@@ -1350,6 +1396,8 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
       }
       if (error) {
         lastError = `${error.code ? `[${error.code}] ` : ''}${error.message}`;
+      } else {
+        lastError = 'Concurrent balance update detected, retrying...';
       }
     }
     if (lastError) {
@@ -2393,11 +2441,22 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
   if (!client) return null;
 
   try {
-    const { data, error } = await client
+    // Omit otp_settings (base64 _paymentScanners) and admin_passcode_hash from routine public settings reads
+    let { data, error } = await client
       .from('platform_settings')
-      .select(PLATFORM_SETTINGS_COLUMNS)
+      .select(PLATFORM_SETTINGS_PUBLIC_COLUMNS)
       .eq('id', 'default')
       .maybeSingle();
+
+    if (error && isMissingColumnError(error)) {
+      const retry = await client
+        .from('platform_settings')
+        .select(PLATFORM_SETTINGS_COLUMNS)
+        .eq('id', 'default')
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !data) return null;
     const raw = data as Record<string, unknown>;
@@ -3299,9 +3358,9 @@ export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]>
   try {
     const initial = await client
       .from('profiles')
-      .select(activeProfileColumns())
+      .select(activeBulkProfileColumns())
       .order('updated_at', { ascending: false })
-      .limit(250);
+      .limit(150);
     let data: unknown = initial.data;
     let error: unknown = initial.error;
     if (error && isMissingColumnError(error)) {
@@ -3310,7 +3369,7 @@ export async function loadAdminUsersFromSupabase(): Promise<CloudRestoredUser[]>
         .from('profiles')
         .select(PROFILE_CORE_COLUMNS)
         .order('updated_at', { ascending: false })
-        .limit(250);
+        .limit(150);
       data = retry.data;
       error = retry.error;
     }
@@ -3335,9 +3394,9 @@ export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserA
   try {
     const initial = await client
       .from('profiles')
-      .select(activeProfileColumns())
+      .select(activeBulkProfileColumns())
       .order('updated_at', { ascending: false })
-      .limit(250);
+      .limit(150);
     let data: unknown = initial.data;
     let error: unknown = initial.error;
     if (error && isMissingColumnError(error)) {
@@ -3346,7 +3405,7 @@ export async function loadUserAccountsFromSupabase(): Promise<CloudRestoredUserA
         .from('profiles')
         .select(PROFILE_CORE_COLUMNS)
         .order('updated_at', { ascending: false })
-        .limit(250);
+        .limit(150);
       data = retry.data;
       error = retry.error;
     }
@@ -3378,9 +3437,9 @@ export async function loadAdminProfilesBundleFromSupabase(): Promise<{
   try {
     const initial = await client
       .from('profiles')
-      .select(activeProfileColumns())
+      .select(activeBulkProfileColumns())
       .order('updated_at', { ascending: false })
-      .limit(250);
+      .limit(150);
     let data: unknown = initial.data;
     let error: unknown = initial.error;
     if (error && isMissingColumnError(error)) {
@@ -3389,7 +3448,7 @@ export async function loadAdminProfilesBundleFromSupabase(): Promise<{
         .from('profiles')
         .select(PROFILE_CORE_COLUMNS)
         .order('updated_at', { ascending: false })
-        .limit(250);
+        .limit(150);
       data = retry.data;
       error = retry.error;
     }
@@ -3431,27 +3490,40 @@ export async function syncAdminUsersToSupabase(
   try {
     let rawProfileRows = options?.existingRawRows;
     if (!Array.isArray(rawProfileRows)) {
-      const initial = await client
-        .from('profiles')
-        .select(activeProfileColumns())
-        .order('updated_at', { ascending: false })
-        .limit(250);
-      let data: unknown = initial.data;
-      let rawLoadError: unknown = initial.error;
-      if (rawLoadError && isMissingColumnError(rawLoadError)) {
-        useCoreProfileColumnsOnly = true;
-        const retry = await client
+      // Targeted lookup when syncing a small batch (e.g. single deposit/withdraw approval) avoids downloading 150-250 full profiles
+      if (traders.length <= 5) {
+        const fetchedRows: Record<string, unknown>[] = [];
+        for (const t of traders) {
+          const { allRows } = await resolveProfileRows(client, {
+            uid: t.id,
+            email: t.email,
+          });
+          for (const r of allRows) fetchedRows.push(r);
+        }
+        rawProfileRows = fetchedRows;
+      } else {
+        const initial = await client
           .from('profiles')
-          .select(PROFILE_CORE_COLUMNS)
+          .select(activeBulkProfileColumns())
           .order('updated_at', { ascending: false })
-          .limit(250);
-        data = retry.data;
-        rawLoadError = retry.error;
+          .limit(150);
+        let data: unknown = initial.data;
+        let rawLoadError: unknown = initial.error;
+        if (rawLoadError && isMissingColumnError(rawLoadError)) {
+          useCoreProfileColumnsOnly = true;
+          const retry = await client
+            .from('profiles')
+            .select(PROFILE_CORE_COLUMNS)
+            .order('updated_at', { ascending: false })
+            .limit(150);
+          data = retry.data;
+          rawLoadError = retry.error;
+        }
+        if (rawLoadError && !Array.isArray(data)) {
+          return { syncedCount: 0 };
+        }
+        rawProfileRows = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
       }
-      if (rawLoadError && !Array.isArray(data)) {
-        return { syncedCount: 0 };
-      }
-      rawProfileRows = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
     }
     const consolidatedRows = consolidateProfileRowsByEmail(rawProfileRows);
     const byId = new Map<string, CloudRestoredUserAccount>();
@@ -3794,7 +3866,7 @@ export async function loadWalletRequestsFromSupabase(): Promise<CloudRestoredWal
       .from('wallet_requests')
       .select(WALLET_REQUEST_COLUMNS)
       .order('created_at_ms', { ascending: false })
-      .limit(250);
+      .limit(150);
 
     if (error || !Array.isArray(data)) return [];
     const out: CloudRestoredWalletRequest[] = [];
@@ -4291,14 +4363,17 @@ export function subscribeSupabaseUserRealtime(
   };
 
   void refresh();
+  const serverFilter =
+    cleanUid && isSafeRealtimeFilterValue(cleanUid) ? `id=eq.${cleanUid}` : undefined;
   return subscribeTableChanges(
     client,
     'profiles',
     () => {
       void refresh();
     },
-    undefined,
-    (payload) => sigFilter.shouldTrigger(payload)
+    serverFilter,
+    (payload) => sigFilter.shouldTrigger(payload),
+    1200
   );
 }
 
@@ -4332,7 +4407,7 @@ export function subscribeSupabaseTradesRealtime(
         .or(filters.join(','))
         .order('created_at', { ascending: false })
         .order('settled_at', { ascending: false })
-        .limit(500);
+        .limit(100);
       if (error || !Array.isArray(data)) return;
 
       const out: QuotexTradeDoc[] = [];
@@ -4348,14 +4423,17 @@ export function subscribeSupabaseTradesRealtime(
   };
 
   void refresh();
+  const serverFilter =
+    cleanUid && isSafeRealtimeFilterValue(cleanUid) ? `user_id=eq.${cleanUid}` : undefined;
   return subscribeTableChanges(
     client,
     'trades',
     () => {
       void refresh();
     },
-    undefined,
-    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail)
+    serverFilter,
+    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail),
+    2500
   );
 }
 
@@ -4382,7 +4460,7 @@ export function subscribeSupabaseDailyBalancesRealtime(
         .select(DAILY_BALANCE_COLUMNS)
         .in('user_id', allIds)
         .order('date_key', { ascending: false })
-        .limit(60);
+        .limit(30);
       if (error || !Array.isArray(data)) return;
 
       const out: DailyBalanceDoc[] = [];
@@ -4397,14 +4475,17 @@ export function subscribeSupabaseDailyBalancesRealtime(
   };
 
   void refresh();
+  const serverFilter =
+    cleanUid && isSafeRealtimeFilterValue(cleanUid) ? `user_id=eq.${cleanUid}` : undefined;
   return subscribeTableChanges(
     client,
     'daily_balances',
     () => {
       void refresh();
     },
-    undefined,
-    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail)
+    serverFilter,
+    (payload) => matchesRealtimeRow(payload, knownIds, canonEmail),
+    4000
   );
 }
 
@@ -4425,9 +4506,17 @@ export function subscribeDailyLeaderboardFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'leaderboard_daily', () => {
-    void refresh();
-  });
+  const serverFilter = isSafeRealtimeFilterValue(dayKey) ? `day_key=eq.${dayKey}` : undefined;
+  return subscribeTableChanges(
+    client,
+    'leaderboard_daily',
+    () => {
+      void refresh();
+    },
+    serverFilter,
+    undefined,
+    10_000
+  );
 }
 
 export function subscribeSupabaseLeaderboardUsersRealtime(
@@ -4466,8 +4555,9 @@ export function subscribeSupabaseLeaderboardUsersRealtime(
     () => {
       void refresh();
     },
-    undefined,
-    (payload) => sigFilter.shouldTrigger(payload)
+    'is_public_leaderboard=eq.true',
+    (payload) => sigFilter.shouldTrigger(payload),
+    15_000
   );
 }
 
@@ -4492,9 +4582,16 @@ export function subscribePlatformSettingsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'platform_settings', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'platform_settings',
+    () => {
+      void refresh();
+    },
+    'id=eq.default',
+    undefined,
+    5_000
+  );
 }
 
 export function subscribePaymentMethodsFromSupabase(
@@ -4513,9 +4610,16 @@ export function subscribePaymentMethodsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'payment_methods', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'payment_methods',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    5_000
+  );
 }
 
 export function subscribeNotificationsFromSupabase(
@@ -4534,9 +4638,16 @@ export function subscribeNotificationsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'notifications', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'notifications',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    5_000
+  );
 }
 
 export function subscribeBonusCodesFromSupabase(
@@ -4555,9 +4666,16 @@ export function subscribeBonusCodesFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'bonus_codes', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'bonus_codes',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    5_000
+  );
 }
 
 export function subscribeAffiliateProgramConfigFromSupabase(
@@ -4576,9 +4694,61 @@ export function subscribeAffiliateProgramConfigFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'affiliates', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'affiliates',
+    () => {
+      void refresh();
+    },
+    `id=eq.${AFFILIATE_PROGRAM_ROW_ID}`,
+    undefined,
+    10_000
+  );
+}
+
+/**
+ * Single consolidated admin Realtime subscription for `profiles` — replaces 3 duplicate
+ * channels and 3 redundant full-table fetches (cutting admin egress by ~3x).
+ */
+export function subscribeAdminProfilesBundleFromSupabase(
+  onBundle: (bundle: {
+    traders: CloudRestoredUser[];
+    userAccounts: CloudRestoredUserAccount[];
+    quotexUsers: QuotexUserDoc[];
+  }) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const sigFilter = createProfileMeaningfulFilter();
+
+  const refresh = async () => {
+    try {
+      const bundle = await loadAdminProfilesBundleFromSupabase();
+      if (bundle.rawRows.length > 0) {
+        sigFilter.seed(bundle.rawRows);
+        onBundle({
+          traders: bundle.traders,
+          userAccounts: bundle.userAccounts,
+          quotexUsers: bundle.quotexUsers,
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  void refresh();
+  return subscribeTableChanges(
+    client,
+    'profiles',
+    () => {
+      void refresh();
+    },
+    undefined,
+    (payload) => sigFilter.shouldTrigger(payload),
+    5_000
+  );
 }
 
 export function subscribeAdminUsersFromSupabase(
@@ -4606,7 +4776,8 @@ export function subscribeAdminUsersFromSupabase(
       void refresh();
     },
     undefined,
-    (payload) => sigFilter.shouldTrigger(payload)
+    (payload) => sigFilter.shouldTrigger(payload),
+    5_000
   );
 }
 
@@ -4635,7 +4806,8 @@ export function subscribeAdminUserAccountsFromSupabase(
       void refresh();
     },
     undefined,
-    (payload) => sigFilter.shouldTrigger(payload)
+    (payload) => sigFilter.shouldTrigger(payload),
+    5_000
   );
 }
 
@@ -4664,7 +4836,8 @@ export function subscribeAdminQuotexUsersRealtimeFromSupabase(
       void refresh();
     },
     undefined,
-    (payload) => sigFilter.shouldTrigger(payload)
+    (payload) => sigFilter.shouldTrigger(payload),
+    5_000
   );
 }
 
@@ -4684,9 +4857,16 @@ export function subscribeWalletRequestsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'wallet_requests', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'wallet_requests',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    3_000
+  );
 }
 
 export function subscribeAdminAffiliatesFromSupabase(
@@ -4705,9 +4885,16 @@ export function subscribeAdminAffiliatesFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'affiliates', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'affiliates',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    10_000
+  );
 }
 
 export function subscribeAdminAffiliatePayoutsFromSupabase(
@@ -4726,9 +4913,16 @@ export function subscribeAdminAffiliatePayoutsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'affiliate_payouts', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'affiliate_payouts',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    10_000
+  );
 }
 
 export function subscribeAdminAffiliateAttributionsFromSupabase(
@@ -4747,7 +4941,14 @@ export function subscribeAdminAffiliateAttributionsFromSupabase(
   };
 
   void refresh();
-  return subscribeTableChanges(client, 'affiliate_attributions', () => {
-    void refresh();
-  });
+  return subscribeTableChanges(
+    client,
+    'affiliate_attributions',
+    () => {
+      void refresh();
+    },
+    undefined,
+    undefined,
+    10_000
+  );
 }

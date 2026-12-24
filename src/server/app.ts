@@ -564,7 +564,8 @@ export async function createBrokerApp(
   async function refreshCloudLivePendingTrades(force = false): Promise<void> {
     if (!isServerSupabaseConfigured()) return;
     const now = Date.now();
-    if (!force && now - cloudLivePendingFetchedAt < 1200) return;
+    // Poll pending live trades at most once every 15s (instead of 1.2s) to protect Supabase egress quota
+    if (!force && now - cloudLivePendingFetchedAt < 15_000) return;
     if (cloudLivePendingInFlight) {
       await cloudLivePendingInFlight;
       return;
@@ -1855,12 +1856,12 @@ export async function createBrokerApp(
     const adminMaxAge =
       typeof options?.adminMaxAgeMs === 'number' && options.adminMaxAgeMs >= 0
         ? options.adminMaxAgeMs
-        : 600_000;
+        : 900_000;
     const publicFresh =
       !force &&
       (cloudHydratedOnce
-        ? now - lastCloudHydrationAt < 600_000
-        : lastCloudHydrationAt > 0 && now - lastCloudHydrationAt < 120_000);
+        ? now - lastCloudHydrationAt < 900_000
+        : lastCloudHydrationAt > 0 && now - lastCloudHydrationAt < 180_000);
     const adminFresh =
       !force &&
       (cloudAdminHydratedOnce
@@ -3881,7 +3882,13 @@ export async function createBrokerApp(
           res.status(400).json({ error: 'Insufficient Live balance for this trade.' });
           return;
         }
-        if (sbOpen.ok && typeof sbOpen.newBalance === 'number') {
+        if (!sbOpen.ok) {
+          res.status(503).json({
+            error: 'Could not lock live trade balance in database. Please try again.',
+          });
+          return;
+        }
+        if (typeof sbOpen.newBalance === 'number') {
           openFallbackBalance = sbOpen.newBalance;
         }
       }
@@ -4360,11 +4367,16 @@ export async function createBrokerApp(
       }
     }
 
+    const availableForWithdraw = computeAvailableLiveBalance(
+      authoritativeLiveBalance,
+      ctx.account.live.activeTrades
+    );
+
     const validation = validateWithdrawalForMethod({
       method,
       amount: parsedAmount,
       destinationAddress,
-      liveBalance: authoritativeLiveBalance,
+      liveBalance: availableForWithdraw,
     });
 
     if (!validation.valid) {
@@ -4392,7 +4404,7 @@ export async function createBrokerApp(
       userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) ||
       ctx.user.id;
     let confirmedSupabaseBalance: number | undefined;
-    const withdrawIdempotencyKey = `withdraw_debit:${crypto.randomUUID()}`;
+    const withdrawIdempotencyKey = `withdraw_debit:${ctx.user.id}:${method.id}:${validation.normalizedAmount}:${typeof otpChallengeToken === 'string' && otpChallengeToken ? otpChallengeToken.slice(0, 24) : crypto.randomUUID()}`;
 
     if (isServerSupabaseConfigured()) {
       userCloudHydrationCache.delete(targetWithdrawUid);
@@ -5602,7 +5614,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/deposits/:id/approve', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 120_000 });
     let pendingDep = getAllAdminRequests().deposits.find((d) => d.id === req.params.id);
     if (!pendingDep && isServerSupabaseConfigured()) {
       await hydratePlatformFromCloud(true);
@@ -5707,6 +5719,11 @@ export async function createBrokerApp(
           supabaseBalance = Math.max(0, Math.round(deltaRes.newBalance * 100) / 100);
           if (targetUser) {
             targetUser.account.live.balance = supabaseBalance;
+            for (const tx of targetUser.account.live.transactions) {
+              if (tx.requestId === result.request.id && tx.type === 'DEPOSIT') {
+                tx.balanceAfter = supabaseBalance;
+              }
+            }
             touchUserLedger(targetUser.account);
             saveUsersToDisk();
           }
@@ -5736,7 +5753,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/deposits/:id/reject', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 120_000 });
     if (!getAllAdminRequests().deposits.some((d) => d.id === req.params.id) && isServerSupabaseConfigured()) {
       await hydratePlatformFromCloud(true);
     }
@@ -5783,7 +5800,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/withdrawals/:id/approve', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 120_000 });
     if (!getAllAdminRequests().withdrawals.some((w) => w.id === req.params.id) && isServerSupabaseConfigured()) {
       await hydratePlatformFromCloud(true);
     }
@@ -5843,7 +5860,7 @@ export async function createBrokerApp(
   });
 
   app.post('/api/admin/withdrawals/:id/reject', requireAdmin, async (req, res) => {
-    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 15_000 });
+    await hydratePlatformFromCloud(false, { adminMaxAgeMs: 120_000 });
     let pendingWd = getAllAdminRequests().withdrawals.find((w) => w.id === req.params.id);
     if (!pendingWd && isServerSupabaseConfigured()) {
       await hydratePlatformFromCloud(true);
@@ -5929,6 +5946,11 @@ export async function createBrokerApp(
           supabaseBalance = Math.max(0, Math.round(deltaRes.newBalance * 100) / 100);
           if (targetRejectWdUser) {
             targetRejectWdUser.account.live.balance = supabaseBalance;
+            for (const tx of targetRejectWdUser.account.live.transactions) {
+              if (tx.requestId === result.request.id && tx.type === 'WITHDRAWAL') {
+                tx.balanceAfter = supabaseBalance;
+              }
+            }
             touchUserLedger(targetRejectWdUser.account);
             saveUsersToDisk();
           }

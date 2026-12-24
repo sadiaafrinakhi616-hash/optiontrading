@@ -370,8 +370,8 @@
     },
     "kycFiles": null,
     "account": {
-      "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1797942788665,
+      "activeMode": "DEMO",
+      "ledgerUpdatedAt": 1798116296098,
       "demo": {
         "balance": 10000,
         "activeTrades": [],
@@ -2103,7 +2103,7 @@
         ]
       }
     },
-    "deviceName": "Infinix X6887 (Android 10) · Chrome",
+    "deviceName": "Windows PC · Chrome",
     "ipAddress": "169.254.169.126"
   },
   {

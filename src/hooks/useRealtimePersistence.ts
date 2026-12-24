@@ -145,8 +145,12 @@ export function createRealtimeSyncQueue(deps: RealtimeSyncQueueDeps) {
       snap.ledgerUpdatedAt,
     ].join('|');
 
+    const isTabHidden =
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    // Keep idle last_seen_at heartbeats sparse (5 min) and pause while hidden so Postgres WAL
+    // doesn't broadcast profiles updates every 30s to every open user/admin tab.
     const heartbeatDue =
-      lastHeartbeatSentAt === 0 || nowMs - lastHeartbeatSentAt >= Math.max(15000, intervalMs);
+      !isTabHidden && (lastHeartbeatSentAt === 0 || nowMs - lastHeartbeatSentAt >= 300_000);
     if (sessionSig !== lastSessionSig || heartbeatDue) {
       const payload: SyncSessionStateInput = {
         uid: snap.uid,

@@ -3334,7 +3334,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             );
           }
         }
-        if (data.exportTrader) {
+        if (data.exportTrader && !data.supabaseRefundOk) {
           cloudTasks.push(
             syncAdminUsersToSupabase([data.exportTrader], { skipLiveBalanceOverwrite: true })
           );
