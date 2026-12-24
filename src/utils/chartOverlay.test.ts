@@ -100,6 +100,25 @@ test('layoutHorizontalEntryPills chains close entry pills horizontally to the le
   assert.equal(separated[1].badgeY, 310);
   assert.equal(separated[0].badgeRightX, 530);
   assert.equal(separated[1].badgeRightX, 530);
+
+  // Many overflowing pills (e.g. 18) MUST stay on one single horizontal row, never wrap into 2 rows
+  const crowded = Array.from({ length: 18 }, (_, idx) => ({
+    id: `c-${idx}`,
+    entryX: 540,
+    entryY: 220 + (idx % 2) * 8,
+    openedAt: 1000 + idx * 100,
+    widthPx: 60,
+  }));
+  const crowdedOut = layoutHorizontalEntryPills(crowded, { minLeftPx: 12, maxY: 460 });
+  assert.equal(crowdedOut.length, 18);
+  for (const pos of crowdedOut) {
+    assert.equal(pos.badgeY, 220);
+    assert.ok(pos.badgeLeftX >= 12);
+  }
+  const newestCrowded = crowdedOut.find((p) => p.id === 'c-17')!;
+  const oldestCrowded = crowdedOut.find((p) => p.id === 'c-0')!;
+  assert.equal(newestCrowded.badgeRightX, 530);
+  assert.equal(oldestCrowded.badgeLeftX, 12);
 });
 
 test('findVisibleSwingExtremes locates peak high and trough low inside visible range and formatUtcClock formats UTC HH:MM:SS', () => {

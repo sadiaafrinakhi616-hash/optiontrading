@@ -5751,6 +5751,10 @@ export default function App() {
         });
       }
 
+      // Release button lock immediately for 0ms instant placement; cloud opens stay serialized in tradeSubmitQueueRef
+      isSubmittingTradeRef.current = false;
+      setIsSubmittingTrade(false);
+
       const task = tradeSubmitQueueRef.current
         .catch(() => undefined)
         .then(async () => {
@@ -6064,14 +6068,10 @@ export default function App() {
           }
 
           await mirrorToBackend();
-        })
-        .finally(() => {
-          isSubmittingTradeRef.current = false;
-          setIsSubmittingTrade(false);
         });
 
       tradeSubmitQueueRef.current = task;
-      return task;
+      return Promise.resolve();
     },
     [
       apiFetch,

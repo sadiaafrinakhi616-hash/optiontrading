@@ -199,6 +199,9 @@ class TradeEntriesPaneRenderer implements IPrimitivePaneRenderer {
           ctx.beginPath();
           ctx.roundRect(pillX, pillY, pillW, pillH, pillRadius);
           ctx.fill();
+          ctx.strokeStyle = frame.isLightTheme ? 'rgba(255,255,255,0.65)' : 'rgba(9,13,18,0.55)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
           ctx.restore();
 
           // White circular arrow badge inside pill
@@ -506,6 +509,9 @@ export class TradeEntriesPrimitive implements ISeriesPrimitive<Time> {
         bottom: Math.max(item.badgeY, item.entryY) + 16,
       });
     }
+
+    // Render left-to-right so rightmost (newest) pills sit cleanly on top on crowded single rows
+    renderItems.sort((a, b) => a.badgeLeftX - b.badgeLeftX);
 
     this._paneView.setFrame({
       paneWidth,

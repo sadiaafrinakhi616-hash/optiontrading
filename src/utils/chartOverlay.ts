@@ -207,44 +207,76 @@ export function layoutHorizontalEntryPills(
     }
 
     const ordered = [...cluster.items].sort((a, b) => b.openedAt - a.openedAt);
-    let rowIndex = 0;
-    let cursorRightX: number | null = null;
-    let currentRowY = clampY(baseRowY);
+    const currentRowY = clampY(baseRowY);
     usedRowYs.push(currentRowY);
+
+    let cursorRightX: number | null = null;
+    const tentative: EntryPillLayoutResult[] = [];
+    let overflowedLeft = false;
 
     for (const item of ordered) {
       const idealRight: number = item.entryX - anchorOffsetPx;
-      let candidateRight: number =
+      const candidateRight: number =
         cursorRightX !== null
           ? Math.min(idealRight, cursorRightX - horizontalGapPx)
           : idealRight;
-      let candidateLeft: number = candidateRight - item.widthPx;
+      const candidateLeft: number = candidateRight - item.widthPx;
 
-      if (candidateLeft < minLeftPx && cursorRightX !== null) {
-        rowIndex += 1;
-        currentRowY = clampY(baseRowY + rowIndex * rowStepPx);
-        while (usedRowYs.some((uy) => Math.abs(uy - currentRowY) < rowStepPx - 2)) {
-          if (currentRowY + rowStepPx <= maxY) {
-            currentRowY += rowStepPx;
-          } else {
-            break;
-          }
-        }
-        usedRowYs.push(currentRowY);
-        candidateRight = Math.max(minLeftPx + item.widthPx, idealRight);
-        candidateLeft = candidateRight - item.widthPx;
-      } else if (candidateLeft < minLeftPx) {
-        candidateLeft = minLeftPx;
-        candidateRight = minLeftPx + item.widthPx;
+      if (candidateLeft < minLeftPx) {
+        overflowedLeft = true;
       }
 
-      placedById.set(item.id, {
+      tentative.push({
         id: item.id,
         badgeRightX: candidateRight,
         badgeLeftX: candidateLeft,
         badgeY: currentRowY,
       });
       cursorRightX = candidateLeft;
+    }
+
+    if (overflowedLeft) {
+      const count = ordered.length;
+      if (count === 1) {
+        const only = ordered[0];
+        const clampedRight = Math.max(minLeftPx + only.widthPx, only.entryX - anchorOffsetPx);
+        placedById.set(only.id, {
+          id: only.id,
+          badgeRightX: clampedRight,
+          badgeLeftX: clampedRight - only.widthPx,
+          badgeY: currentRowY,
+        });
+      } else {
+        const newest = ordered[0];
+        const oldest = ordered[count - 1];
+        const maxRight = Math.max(minLeftPx + newest.widthPx, newest.entryX - anchorOffsetPx);
+        const startLeft = maxRight - newest.widthPx;
+        const endLeft = minLeftPx;
+        const span = Math.max(0, startLeft - endLeft);
+        for (let i = 0; i < count; i += 1) {
+          const item = ordered[i];
+          const t = i / (count - 1);
+          const left =
+            i === count - 1
+              ? endLeft
+              : i === 0
+                ? startLeft
+                : startLeft - span * t;
+          const clampedLeft = Math.max(minLeftPx, left);
+          const finalRight =
+            item.id === oldest.id ? minLeftPx + item.widthPx : clampedLeft + item.widthPx;
+          placedById.set(item.id, {
+            id: item.id,
+            badgeRightX: finalRight,
+            badgeLeftX: finalRight - item.widthPx,
+            badgeY: currentRowY,
+          });
+        }
+      }
+    } else {
+      for (const res of tentative) {
+        placedById.set(res.id, res);
+      }
     }
   }
 
