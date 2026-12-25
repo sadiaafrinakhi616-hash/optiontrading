@@ -344,8 +344,9 @@ export function buildTradingViewWidgetUrl(
     hide_top_toolbar: false,
     hide_volume: true,
     withdateranges: true,
-    backgroundColor: '#131722',
-    gridColor: 'rgba(255, 255, 255, 0.06)',
+    backgroundColor: '#05080d',
+    gridColor: 'rgba(255, 255, 255, 0.045)',
+    toolbar_bg: '#06090e',
     support_host: 'https://www.tradingview.com',
   };
   return `https://www.tradingview-widget.com/embed-widget/advanced-chart/?locale=en#${encodeURIComponent(JSON.stringify(settings))}`;

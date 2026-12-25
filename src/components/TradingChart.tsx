@@ -785,8 +785,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       minMove: Number(Math.pow(10, -decimals).toFixed(decimals)),
     };
     const palette = getChartThemePalette(themeTemplate, gridOpacity);
-    const upColor = isRealPair ? '#089981' : '#00c853';
-    const downColor = isRealPair ? '#f23645' : '#ff1744';
+    const upColor = '#00c853';
+    const downColor = '#ff1744';
 
     let nextSeries: ActiveChartSeries;
     if (chartStyle === 'area') {
@@ -820,8 +820,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         borderUpColor: upColor,
         borderDownColor: downColor,
         borderVisible: true,
-        wickUpColor: isRealPair ? '#089981' : 'rgba(0, 200, 83, 0.85)',
-        wickDownColor: isRealPair ? '#f23645' : 'rgba(255, 23, 68, 0.85)',
+        wickUpColor: 'rgba(0, 200, 83, 0.85)',
+        wickDownColor: 'rgba(255, 23, 68, 0.85)',
         priceLineVisible: true,
         lastValueVisible: true,
         priceLineColor: 'rgba(226, 232, 240, 0.5)',
@@ -1018,8 +1018,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     if (!series || !chart) return;
 
     const palette = getChartThemePalette(themeTemplate, gridOpacity);
-    const upColor = isRealPair ? '#089981' : '#00c853';
-    const downColor = isRealPair ? '#f23645' : '#ff1744';
+    const upColor = '#00c853';
+    const downColor = '#ff1744';
 
     chart.applyOptions({
       layout: {
@@ -1066,8 +1066,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         downColor,
         borderUpColor: upColor,
         borderDownColor: downColor,
-        wickUpColor: isRealPair ? '#089981' : 'rgba(0, 200, 83, 0.85)',
-        wickDownColor: isRealPair ? '#f23645' : 'rgba(255, 23, 68, 0.85)',
+        wickUpColor: 'rgba(0, 200, 83, 0.85)',
+        wickDownColor: 'rgba(255, 23, 68, 0.85)',
         priceLineColor: palette.guideLineColor,
       });
     }
@@ -2998,18 +2998,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         {showOfficialTvWidget && isRealMarketSymbol(selectedSymbol) && (
           <div
             data-testid="tradingview-widget-container"
-            className="absolute inset-0 z-[6] bg-[#040609] flex flex-col"
+            className="absolute inset-0 z-[6] bg-[#05080d] flex flex-col"
           >
-            <div className="px-3 py-1.5 bg-[#1b202d] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="px-3 py-1.5 bg-[#06090e] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="font-semibold text-slate-200">
-                Official TradingView Live Chart ·{' '}
-                <span className="font-mono text-[#2dd4bf]">{tvSymbol}</span>{' '}
-                ({timeframe === '15s' ? '1m TradingView sync' : timeframe})
+                TradingView Live Sync ·{' '}
+                <span className="font-mono text-[#00e676]">{tvSymbol}</span>{' '}
+                <span className="text-slate-400">
+                  ({timeframe === '15s' ? '1m sync' : timeframe})
+                </span>
               </span>
               <button
                 type="button"
                 onClick={() => setChartViewMode('interactive')}
-                className="px-2 py-0.5 rounded bg-[#089981]/20 hover:bg-[#089981]/35 text-[#2dd4bf] font-semibold cursor-pointer"
+                className="px-2.5 py-0.5 rounded-md bg-[#00c853]/15 hover:bg-[#00c853]/25 border border-[#00c853]/35 text-[#00e676] font-semibold cursor-pointer transition-colors"
               >
                 Back to Trade Overlay Chart
               </button>
@@ -3019,7 +3021,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               title={`TradingView Live Chart ${tvSymbol ?? selectedSymbol}`}
               data-testid="tradingview-widget-iframe"
               src={buildTradingViewWidgetUrl(selectedSymbol, timeframe)}
-              className="w-full flex-1 border-0 bg-[#131722]"
+              className="w-full flex-1 border-0 bg-[#05080d]"
               referrerPolicy="no-referrer-when-downgrade"
             />
           </div>
@@ -3534,6 +3536,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         )}
 
         {/* Bottom-Left Floating Controls (Desktop Only — on mobile moved inside top-left 3-dot menu for clean chart bottom) */}
+        {!showOfficialTvWidget && (
         <div className="hidden lg:flex absolute left-3 bottom-7 2xl:left-3.5 2xl:bottom-8 z-[15] flex-col gap-1 2xl:gap-1.5">
           <div className="relative">
             <button
@@ -3742,9 +3745,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             )}
           </button>
         </div>
+        )}
 
         {/* Bottom-Left Stacked OHLC Readout (Desktop Only — clean chart bottom on mobile) */}
-        {displayBar && (
+        {!showOfficialTvWidget && displayBar && (
           <div
             data-testid="chart-ohlc-stack"
             className={`hidden lg:block pointer-events-none select-none absolute left-14 bottom-7 2xl:left-16 2xl:bottom-8 z-[4] text-[10px] 2xl:text-[10.5px] font-mono tabular-nums leading-[1.3] space-y-0.5 transition-opacity duration-100 ${
