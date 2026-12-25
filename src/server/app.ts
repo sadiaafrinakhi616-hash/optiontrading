@@ -1857,9 +1857,10 @@ export async function createBrokerApp(
 
   async function hydratePlatformFromCloud(
     force = false,
-    options?: { adminMaxAgeMs?: number }
+    options?: { adminMaxAgeMs?: number; skipAdmin?: boolean }
   ): Promise<void> {
     const now = Date.now();
+    const skipAdmin = Boolean(options?.skipAdmin);
     const adminMaxAge =
       typeof options?.adminMaxAgeMs === 'number' && options.adminMaxAgeMs >= 0
         ? options.adminMaxAgeMs
@@ -1870,10 +1871,11 @@ export async function createBrokerApp(
         ? now - lastCloudHydrationAt < 900_000
         : lastCloudHydrationAt > 0 && now - lastCloudHydrationAt < 180_000);
     const adminFresh =
-      !force &&
-      (cloudAdminHydratedOnce
-        ? now - lastCloudAdminHydrationAt < adminMaxAge
-        : lastCloudAdminHydrationAt > 0 && now - lastCloudAdminHydrationAt < adminMaxAge);
+      skipAdmin ||
+      (!force &&
+        (cloudAdminHydratedOnce
+          ? now - lastCloudAdminHydrationAt < adminMaxAge
+          : lastCloudAdminHydrationAt > 0 && now - lastCloudAdminHydrationAt < adminMaxAge));
     if (publicFresh && adminFresh) {
       return;
     }
@@ -3728,6 +3730,9 @@ export async function createBrokerApp(
       return;
     }
 
+    // Ensure cold instances hydrate real Supabase otc_controls before returning OTC candles,
+    // preventing the chart from rendering with defaults and changing shape right after refresh.
+    await hydratePlatformFromCloud(false, { skipAdmin: true }).catch(() => {});
     const otcControl = getOtcControl(symbolParam);
     const candles = getEngineCandles(symbolParam, interval, getAllPlatformLiveActiveTrades());
     res.json({

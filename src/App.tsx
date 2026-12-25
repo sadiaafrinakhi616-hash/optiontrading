@@ -1698,12 +1698,13 @@ export default function App() {
               });
             }
           }
+          const pendingOpenSnap = new Set(pendingCloudOpenIdsRef.current);
           const pendingIdsFromCloud = new Set(pendingLive.map((t) => t.id));
           const localUncommittedOpens =
             accountRef.current.accountMode === 'LIVE'
               ? accountRef.current.activeTrades.filter(
                   (t) =>
-                    pendingCloudOpenIdsRef.current.has(t.id) &&
+                    pendingOpenSnap.has(t.id) &&
                     !pendingIdsFromCloud.has(t.id) &&
                     !closedIds.has(t.id)
                 )
@@ -1714,7 +1715,7 @@ export default function App() {
           const availableLive = computeAvailableLiveBalance(
             cloudAccount.liveBalance,
             nextLiveActive,
-            pendingCloudOpenIdsRef.current
+            pendingOpenSnap
           );
 
           if (
@@ -2277,11 +2278,22 @@ export default function App() {
           }
         }
 
-        if (cloudQuotexUser) {
-          lastConfirmedCloudUpdatedAtMsRef.current = cloudQuotexUser.updatedAtMs ?? 0;
+        const pendingOpenSnapAtHydrate = new Set(pendingCloudOpenIdsRef.current);
+        const hasInFlightLiveMutationsAtHydrate =
+          pendingOpenSnapAtHydrate.size > 0 ||
+          pendingCloudSettlementIdsRef.current.size > 0 ||
+          settlingRef.current ||
+          lastLocalLiveOpenAtRef.current > 0 ||
+          lastLocalLiveSettleAtRef.current > 0;
+
+        if (cloudQuotexUser && !hasInFlightLiveMutationsAtHydrate) {
+          lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+            lastConfirmedCloudUpdatedAtMsRef.current,
+            cloudQuotexUser.updatedAtMs ?? 0
+          );
           quotexUserRef.current = cloudQuotexUser;
           setQuotexUser(cloudQuotexUser);
-        } else {
+        } else if (!cloudQuotexUser && !hasInFlightLiveMutationsAtHydrate) {
           lastConfirmedCloudUpdatedAtMsRef.current = 0;
         }
 
@@ -2291,16 +2303,20 @@ export default function App() {
           const preferredMode = readPreferredAccountMode(profile.id);
           const hintMode = seedHint?.accountMode;
           const effectiveAccountMode: AccountMode =
-            cloudAccount.activeMode === 'LIVE'
+            hasInFlightLiveMutationsAtHydrate && accountRef.current.accountMode === 'LIVE'
               ? 'LIVE'
-              : (hintMode === 'LIVE' || preferredMode === 'LIVE') && cloudLedgerAt <= 1
+              : cloudAccount.activeMode === 'LIVE'
                 ? 'LIVE'
-                : cloudAccount.activeMode;
+                : (hintMode === 'LIVE' || preferredMode === 'LIVE') && cloudLedgerAt <= 1
+                  ? 'LIVE'
+                  : cloudAccount.activeMode;
           quotexAccountModeRef.current = effectiveAccountMode;
           writePreferredAccountMode(profile.id, effectiveAccountMode);
           accountStateOwnerRef.current = profile.id;
-          lastLocalLiveOpenAtRef.current = 0;
-          lastLocalLiveSettleAtRef.current = 0;
+          if (!hasInFlightLiveMutationsAtHydrate) {
+            lastLocalLiveOpenAtRef.current = 0;
+            lastLocalLiveSettleAtRef.current = 0;
+          }
           const pendingLive = decodePendingTradesJson(cloudAccount.pendingLiveTradesJson).map((t) => {
             deductedLiveTradeIdsRef.current.add(t.id);
             return { ...t, stakeDeducted: true };
@@ -2315,11 +2331,29 @@ export default function App() {
                 )
               : cloudSubs?.liveClosedTrades ?? [];
           const cloudClosedIds = new Set(cloudClosed.map((t) => t.id));
-          const nextLiveActive = pendingLive.filter((t) => !cloudClosedIds.has(t.id));
-          const cloudAvailableLive = computeAvailableLiveBalance(
-            cloudAccount.liveBalance,
-            nextLiveActive
+          for (const sid of settledTradeIdsRef.current) cloudClosedIds.add(sid);
+          const pendingCloudIds = new Set(pendingLive.map((t) => t.id));
+          const preservedLocalOpens =
+            accountRef.current.accountMode === 'LIVE'
+              ? accountRef.current.activeTrades.filter(
+                  (t) =>
+                    !pendingCloudIds.has(t.id) &&
+                    !cloudClosedIds.has(t.id) &&
+                    (pendingOpenSnapAtHydrate.has(t.id) ||
+                      uncloudedOpenTradeIdsRef.current.has(t.id) ||
+                      deductedLiveTradeIdsRef.current.has(t.id))
+                )
+              : [];
+          const nextLiveActive = [...preservedLocalOpens, ...pendingLive].filter(
+            (t) => !cloudClosedIds.has(t.id)
           );
+          const cloudAvailableLive = hasInFlightLiveMutationsAtHydrate
+            ? accountRef.current.liveBalance
+            : computeAvailableLiveBalance(
+                cloudAccount.liveBalance,
+                nextLiveActive,
+                pendingOpenSnapAtHydrate
+              );
 
           if (
             (!hadSessionDemoLedger || demoLedgerRef.current.activeTrades.length === 0) &&
@@ -2344,7 +2378,28 @@ export default function App() {
 
           setAccount((prev) => {
             const isLive = effectiveAccountMode === 'LIVE';
-            const nextActive = isLive ? nextLiveActive : demoLedgerRef.current.activeTrades;
+            const mergedIds = new Set(nextLiveActive.map((t) => t.id));
+            const brandNewLocalOpens =
+              isLive && prev.accountMode === 'LIVE'
+                ? prev.activeTrades.filter(
+                    (t) =>
+                      !mergedIds.has(t.id) &&
+                      !cloudClosedIds.has(t.id) &&
+                      (pendingCloudOpenIdsRef.current.has(t.id) ||
+                        uncloudedOpenTradeIdsRef.current.has(t.id) ||
+                        deductedLiveTradeIdsRef.current.has(t.id))
+                  )
+                : [];
+            const finalLiveActive =
+              brandNewLocalOpens.length > 0
+                ? [...brandNewLocalOpens, ...nextLiveActive]
+                : nextLiveActive;
+            const keepOptimisticBalance =
+              hasInFlightLiveMutationsAtHydrate || brandNewLocalOpens.length > 0;
+            const effectiveLiveBalance = keepOptimisticBalance
+              ? prev.liveBalance
+              : cloudAvailableLive;
+            const nextActive = isLive ? finalLiveActive : demoLedgerRef.current.activeTrades;
             const nextClosed = isLive ? cloudClosed : demoLedgerRef.current.closedTrades;
             const nextTransactions = isLive
               ? mergeWalletTransactionsById(
@@ -2356,24 +2411,26 @@ export default function App() {
               : demoLedgerRef.current.transactions;
             const nextDemoBalance = demoLedgerRef.current.demoBalance;
             liveLedgerRef.current = {
-              liveBalance: cloudAvailableLive,
-              activeTrades: nextLiveActive,
+              liveBalance: effectiveLiveBalance,
+              activeTrades: finalLiveActive,
               closedTrades: cloudClosed,
               transactions: isLive ? nextTransactions : liveLedgerRef.current.transactions,
             };
-            const liveActiveSig = nextLiveActive.map((t) => t.id).join(',');
-            lastCloudSyncSigsRef.current.liveState = `${effectiveAccountMode}:${cloudAvailableLive}:${liveActiveSig}:${cloudClosed.length}`;
+            const liveActiveSig = finalLiveActive.map((t) => t.id).join(',');
+            if (!keepOptimisticBalance) {
+              lastCloudSyncSigsRef.current.liveState = `${effectiveAccountMode}:${effectiveLiveBalance}:${liveActiveSig}:${cloudClosed.length}`;
+            }
 
             const updated: AccountState = {
               ...prev,
               accountMode: effectiveAccountMode,
               demoBalance: nextDemoBalance,
-              liveBalance: cloudAvailableLive,
-              balance: isLive ? cloudAvailableLive : nextDemoBalance,
+              liveBalance: effectiveLiveBalance,
+              balance: isLive ? effectiveLiveBalance : nextDemoBalance,
               activeTrades: nextActive,
               closedTrades: nextClosed,
               transactions: nextTransactions,
-              ledgerUpdatedAt: cloudLedgerAt,
+              ledgerUpdatedAt: Math.max(prev.ledgerUpdatedAt ?? 0, cloudLedgerAt),
             };
             accountRef.current = updated;
             return updated;
@@ -5921,6 +5978,34 @@ export default function App() {
                         activeTrades: nextActive,
                         closedTrades: nextClosed,
                         transactions: prev.transactions,
+                      };
+                    }
+                    return nextState;
+                  });
+                } else if (
+                  !alreadySettled &&
+                  !accountRef.current.activeTrades.some((t) => t.id === localTrade.id)
+                ) {
+                  setAccount((prev) => {
+                    if (
+                      settledTradeIdsRef.current.has(localTrade.id) ||
+                      prev.activeTrades.some((t) => t.id === localTrade.id)
+                    ) {
+                      return prev;
+                    }
+                    const nextActive = [
+                      { ...localTrade, stakeDeducted: true },
+                      ...prev.activeTrades,
+                    ];
+                    const nextState: AccountState = {
+                      ...prev,
+                      activeTrades: nextActive,
+                    };
+                    accountRef.current = nextState;
+                    if (prev.accountMode === 'LIVE') {
+                      liveLedgerRef.current = {
+                        ...liveLedgerRef.current,
+                        activeTrades: nextActive,
                       };
                     }
                     return nextState;

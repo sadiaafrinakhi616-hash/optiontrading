@@ -18,25 +18,27 @@ async function startServer() {
     refreshFxAnchors,
   } = await createBrokerApp({ serverless: false });
 
-  setInterval(() => {
-    try {
-      stepMarketsOnly();
-    } catch (err) {
-      console.error('stepMarketsOnly error:', err);
-    }
-  }, 240);
-  setInterval(() => {
-    void pollExternalOtc().catch(() => {});
-  }, 1500);
-  setInterval(() => {
-    void pollRealForex().catch(() => {});
-  }, 2000);
-  setInterval(() => {
-    void settleTradesOnly().catch(() => {});
-  }, 1000);
-  setInterval(() => {
-    void refreshFxAnchors().catch(() => {});
-  }, 5 * 60_000);
+  const timers = [
+    setInterval(() => {
+      try {
+        stepMarketsOnly();
+      } catch (err) {
+        console.error('stepMarketsOnly error:', err);
+      }
+    }, 240),
+    setInterval(() => {
+      void pollExternalOtc().catch(() => {});
+    }, 1500),
+    setInterval(() => {
+      void pollRealForex().catch(() => {});
+    }, 2000),
+    setInterval(() => {
+      void settleTradesOnly().catch(() => {});
+    }, 1000),
+    setInterval(() => {
+      void refreshFxAnchors().catch(() => {});
+    }, 5 * 60_000),
+  ];
 
   const resolveSiteBaseUrl = (req: express.Request): string => {
     const envUrl = process.env.APP_URL?.trim();
@@ -105,7 +107,9 @@ async function startServer() {
   });
 
   const handleShutdown = () => {
+    for (const timer of timers) clearInterval(timer);
     flushOtcMarketsToDisk();
+    server.closeAllConnections?.();
     server.close(() => process.exit(0));
   };
   process.once('SIGINT', handleShutdown);
@@ -116,4 +120,7 @@ process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection:', reason);
 });
 
-void startServer();
+startServer().catch((err) => {
+  console.error('Failed to start Zentra Market server:', err);
+  process.exit(1);
+});
