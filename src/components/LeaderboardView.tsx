@@ -340,14 +340,36 @@ function extractTraderInitials(name: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
-const TraderAvatar: React.FC<{ name: string; isCurrentUser?: boolean }> = ({
-  name,
-  isCurrentUser,
-}) => {
+const TraderAvatar: React.FC<{
+  name: string;
+  isCurrentUser?: boolean;
+  avatarUrl?: string | null;
+}> = ({ name, isCurrentUser, avatarUrl }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+
   const style = AVATAR_STYLES[name];
   const palette = ORB_PALETTES[hashString(name) % ORB_PALETTES.length];
   const orbShadow =
     'shadow-[0_4px_10px_rgba(0,0,0,0.85),inset_0_2px_3px_rgba(255,255,255,0.45),inset_0_-3px_5px_rgba(0,0,0,0.45)]';
+
+  if (avatarUrl && !imgFailed) {
+    return (
+      <div
+        className={`relative w-7 h-7 rounded-full ring-2 ring-[#07090e] bg-[#0b0e14] flex items-center justify-center shrink-0 overflow-hidden ${orbShadow}`}
+      >
+        <img
+          src={avatarUrl}
+          alt={name}
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover rounded-full"
+        />
+      </div>
+    );
+  }
 
   if (isCurrentUser && !style) {
     const initials = extractTraderInitials(name);
@@ -580,7 +602,18 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 
           <div className="flex items-center justify-between gap-2.5">
             <div className="flex items-center gap-3 min-w-0">
-              <CountryFlagCircle code={userCountry} className="w-8 h-8" />
+              <div className="relative shrink-0">
+                <div className="[&>div]:w-9 [&>div]:h-9 [&>div]:text-[11px] [&>div]:ring-1 [&>div]:ring-white/[0.16]">
+                  <TraderAvatar
+                    name={userCode}
+                    isCurrentUser
+                    avatarUrl={user?.avatarUrl ?? null}
+                  />
+                </div>
+                <span className="absolute -bottom-0.5 -right-0.5 rounded-full ring-[1.5px] ring-[#0c1118]">
+                  <CountryFlagCircle code={userCountry} className="w-3.5 h-3.5" />
+                </span>
+              </div>
               <div className="min-w-0">
                 <div className="text-[14px] font-bold text-[#f8fafc] tracking-tight truncate">
                   {userCode}
@@ -684,7 +717,15 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 
                     <div className="relative shrink-0">
                       <div className="[&>div]:w-9 [&>div]:h-9 [&>div]:text-[11px] [&>div]:ring-1 [&>div]:ring-white/[0.14]">
-                        <TraderAvatar name={entry.traderName} isCurrentUser={entry.isCurrentUser} />
+                        <TraderAvatar
+                          name={entry.traderName}
+                          isCurrentUser={entry.isCurrentUser}
+                          avatarUrl={
+                            entry.isCurrentUser && user?.avatarUrl
+                              ? user.avatarUrl
+                              : entry.avatarUrl
+                          }
+                        />
                       </div>
                       <span className="absolute -bottom-0.5 -right-0.5 rounded-full ring-[1.5px] ring-[#080b0e]">
                         <CountryFlagCircle code={entry.country} className="w-3.5 h-3.5" />

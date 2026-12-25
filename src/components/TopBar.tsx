@@ -383,8 +383,16 @@ export const TopBar: React.FC<TopBarProps> = ({
             data-testid="topbar-profile-btn"
             className="btn-3d-black inline-flex items-center justify-center gap-2 w-8 h-8 sm:w-auto sm:h-auto sm:px-3 sm:py-1.5 rounded-lg text-xs font-semibold text-white transition-all cursor-pointer whitespace-nowrap shrink-0"
           >
-            <span className="w-5 h-5 rounded-md bg-[#00c853]/15 text-[#00c853] text-[10px] font-bold flex items-center justify-center shrink-0">
-              {initials || <User className="w-3.5 h-3.5" />}
+            <span className="w-5 h-5 rounded-md bg-[#00c853]/15 text-[#00c853] text-[10px] font-bold flex items-center justify-center shrink-0 overflow-hidden">
+              {user.avatarUrl ? (
+                <img
+                  src={user.avatarUrl}
+                  alt={user.fullName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                initials || <User className="w-3.5 h-3.5" />
+              )}
             </span>
             <span className="hidden sm:inline max-w-[96px] truncate">{firstName}</span>
             <span className="hidden sm:inline-flex">

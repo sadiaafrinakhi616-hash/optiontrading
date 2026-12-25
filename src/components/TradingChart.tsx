@@ -98,6 +98,8 @@ import {
   formatTimeWithOffset,
   formatUtcOffsetTag,
   getChartThemePalette,
+  hexToRgba,
+  isValidChartBgImage,
   type ThemeTemplate,
 } from '../utils/platformSettings';
 import {
@@ -136,6 +138,10 @@ interface TradingChartProps {
   gridOpacity?: number;
   autoScrolling?: boolean;
   timezoneOffsetMinutes?: number;
+  upCandleColor?: string;
+  downCandleColor?: string;
+  chartBgImage?: string | null;
+  chartBgOpacity?: number;
 }
 
 interface ChartGeometryState {
@@ -208,7 +214,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   gridOpacity = 8,
   autoScrolling = true,
   timezoneOffsetMinutes = 0,
+  upCandleColor = '#00a84c',
+  downCandleColor = '#ff6247',
+  chartBgImage = null,
+  chartBgOpacity = 0.38,
 }) => {
+  const upCandleColorRef = useRef(upCandleColor);
+  upCandleColorRef.current = upCandleColor;
+  const downCandleColorRef = useRef(downCandleColor);
+  downCandleColorRef.current = downCandleColor;
+  const safeChartBgImage = chartBgImage && isValidChartBgImage(chartBgImage) ? chartBgImage : null;
   const [uncontrolledChartStyle, setUncontrolledChartStyle] = useState<ChartStyle>('candles');
   const chartStyle = controlledChartStyle ?? uncontrolledChartStyle;
   const handleSelectChartStyle = useCallback(
@@ -785,8 +800,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       minMove: Number(Math.pow(10, -decimals).toFixed(decimals)),
     };
     const palette = getChartThemePalette(themeTemplate, gridOpacity);
-    const upColor = '#00c853';
-    const downColor = '#ff1744';
+    const upColor = upCandleColorRef.current || '#00a84c';
+    const downColor = downCandleColorRef.current || '#ff6247';
 
     let nextSeries: ActiveChartSeries;
     if (chartStyle === 'area') {
@@ -820,8 +835,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         borderUpColor: upColor,
         borderDownColor: downColor,
         borderVisible: true,
-        wickUpColor: 'rgba(0, 200, 83, 0.85)',
-        wickDownColor: 'rgba(255, 23, 68, 0.85)',
+        wickUpColor: hexToRgba(upColor, 0.85),
+        wickDownColor: hexToRgba(downColor, 0.85),
         priceLineVisible: true,
         lastValueVisible: true,
         priceLineColor: 'rgba(226, 232, 240, 0.5)',
@@ -1018,8 +1033,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     if (!series || !chart) return;
 
     const palette = getChartThemePalette(themeTemplate, gridOpacity);
-    const upColor = '#00c853';
-    const downColor = '#ff1744';
+    const upColor = upCandleColor || '#00a84c';
+    const downColor = downCandleColor || '#ff6247';
 
     chart.applyOptions({
       layout: {
@@ -1066,12 +1081,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         downColor,
         borderUpColor: upColor,
         borderDownColor: downColor,
-        wickUpColor: 'rgba(0, 200, 83, 0.85)',
-        wickDownColor: 'rgba(255, 23, 68, 0.85)',
+        wickUpColor: hexToRgba(upColor, 0.85),
+        wickDownColor: hexToRgba(downColor, 0.85),
         priceLineColor: palette.guideLineColor,
       });
     }
-  }, [isRealPair, themeTemplate, gridOpacity, seriesVersion]);
+  }, [isRealPair, themeTemplate, gridOpacity, seriesVersion, upCandleColor, downCandleColor]);
 
   // Load historical candles (Real FX or OTC) and connect real-time SSE stream
   useEffect(() => {
@@ -2919,8 +2934,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       <div
         className={`relative flex-1 min-h-[240px] md:min-h-[280px] overflow-hidden ${chartCanvasBg}`}
       >
-        {/* Sleek Black 3D HD Studio Backdrop (default dark theme only) */}
-        {!isLightTheme && themeTemplate !== 'twilight' && (
+        {/* User-uploaded Chart Background Image */}
+        {safeChartBgImage && (
+          <img
+            src={safeChartBgImage}
+            alt=""
+            aria-hidden="true"
+            data-testid="trading-chart-bg-image"
+            className="pointer-events-none select-none absolute inset-0 w-full h-full object-cover object-center z-0 transition-opacity duration-300"
+            style={{ opacity: Math.max(0.1, Math.min(1, chartBgOpacity)) }}
+          />
+        )}
+
+        {/* Sleek Black 3D HD Studio Backdrop (default dark theme only when no custom photo is active) */}
+        {!safeChartBgImage && !isLightTheme && themeTemplate !== 'twilight' && (
           <>
             <div
               aria-hidden="true"

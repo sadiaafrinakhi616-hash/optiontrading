@@ -24,6 +24,27 @@ export interface UserProfile {
   createdAt: number;
   kycStatus: KycStatus;
   kycSubmission: KycSubmissionSummary | null;
+  avatarUrl?: string | null;
+}
+
+const SAFE_AVATAR_DATA_URL_REGEX = /^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+export const MAX_AVATAR_DECODED_BYTES = 512 * 1024; // 512 KB hard cap
+
+export function validateAvatarDataUrl(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!SAFE_AVATAR_DATA_URL_REGEX.test(trimmed)) return undefined;
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx < 0) return undefined;
+  const b64 = trimmed.slice(commaIdx + 1);
+  if (!b64) return undefined;
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  const decodedBytes = Math.floor((b64.length * 3) / 4) - padding;
+  if (decodedBytes <= 0 || decodedBytes > MAX_AVATAR_DECODED_BYTES) return undefined;
+  return trimmed;
 }
 
 export interface AdminTraderSummary {

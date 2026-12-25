@@ -90,6 +90,7 @@ export interface LiveTraderParticipant {
   /** Strictly live real-account settled trades. Demo trades must never be passed here. */
   liveClosedTrades: readonly ClosedTrade[];
   isCurrentUser?: boolean;
+  avatarUrl?: string;
 }
 
 const LEADERBOARD_COUNTRY_ALIASES: Record<string, string> = {
@@ -426,6 +427,7 @@ function summarizeLiveParticipant(
     grossProfit24h,
     grossLoss24h,
     isCurrentUser: participant.isCurrentUser,
+    avatarUrl: participant.avatarUrl || undefined,
   };
 }
 
@@ -438,6 +440,7 @@ export interface CloudDailyLeaderboardRow {
   tradesCount: number;
   winCount: number;
   turnoverUsd: number;
+  avatarUrl?: string;
 }
 
 export function getLeaderboardUtcDayKey(nowMs: number = Date.now()): string {
@@ -582,6 +585,7 @@ export function buildLiveDailyLeaderboard(
       grossProfit24h: netProfit > 0 ? netProfit : 0,
       grossLoss24h: netProfit < 0 ? Math.abs(netProfit) : 0,
       isCurrentUser: false,
+      avatarUrl: cloudRow.avatarUrl || undefined,
     });
   }
 
@@ -605,6 +609,7 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   traderName?: string;
   currentUserAliases?: readonly string[];
   country?: string;
+  avatarUrl?: string | null;
   liveClosedTrades: readonly ClosedTrade[];
   nowMs?: number;
   adminLeaderboardSettings?: AdminLeaderboardSettings | null;
@@ -626,6 +631,7 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
       id: params.userId || 'current-user',
       traderName: label,
       country: params.country || 'BD',
+      avatarUrl: params.avatarUrl || undefined,
       liveClosedTrades: params.liveClosedTrades,
       isCurrentUser: true,
     },

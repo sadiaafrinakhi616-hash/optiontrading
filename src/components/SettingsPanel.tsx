@@ -1,14 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Globe, Minus, MoonStar, Plus, Sun, Sunrise, X } from 'lucide-react';
+import { Check, ChevronDown, Globe, Image as ImageIcon, Minus, MoonStar, Plus, Sun, Sunrise, Trash2, X } from 'lucide-react';
 import {
+  DOWN_CANDLE_COLOR_OPTIONS,
   LANGUAGE_OPTIONS,
   TIMEZONE_OPTIONS,
+  UP_CANDLE_COLOR_OPTIONS,
+  clampChartBgOpacity,
   clampGridOpacity,
   getUiText,
   type PlatformLanguage,
   type PlatformSettings,
   type ThemeTemplate,
 } from '../utils/platformSettings';
+import { processChartBackgroundFile } from '../utils/imageUpload';
 
 interface SettingsPanelProps {
   settings: PlatformSettings;
@@ -23,8 +27,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 }) => {
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [tzMenuOpen, setTzMenuOpen] = useState(false);
+  const [bgError, setBgError] = useState<string | null>(null);
+  const [bgLoading, setBgLoading] = useState(false);
   const langRef = useRef<HTMLDivElement>(null);
   const tzRef = useRef<HTMLDivElement>(null);
+  const bgFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleBackgroundFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBgError(null);
+    setBgLoading(true);
+    try {
+      const dataUrl = await processChartBackgroundFile(file);
+      onUpdateSettings({ chartBgImage: dataUrl });
+    } catch (err) {
+      setBgError(err instanceof Error ? err.message : 'Failed to load image.');
+    } finally {
+      setBgLoading(false);
+    }
+  };
 
   const isLight = settings.themeTemplate === 'light';
   const isTwilight = settings.themeTemplate === 'twilight';
@@ -306,6 +329,211 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               );
             })}
           </div>
+        </div>
+
+        {/* Candle Color Pickers (Up Trend / Down Trend) */}
+        <div className="flex flex-col gap-2.5 pt-0.5">
+          {/* Up Trend */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-2">
+              <span
+                className="w-3.5 h-3.5 rounded-full shrink-0"
+                style={{ backgroundColor: settings.upCandleColor }}
+                aria-hidden="true"
+              />
+              <span className="text-[12.5px] font-semibold tracking-tight">Up Trend</span>
+            </div>
+            <div
+              className={`rounded-lg px-2.5 py-2 flex items-center justify-between gap-1.5 ${
+                isLight ? 'bg-slate-200/80' : 'bg-[#252b38]'
+              }`}
+            >
+              {UP_CANDLE_COLOR_OPTIONS.map((opt) => {
+                const active = settings.upCandleColor.toLowerCase() === opt.hex.toLowerCase();
+                return (
+                  <button
+                    key={opt.hex}
+                    type="button"
+                    aria-label={`Up candle color ${opt.label}`}
+                    aria-pressed={active}
+                    data-testid={`settings-up-color-${opt.hex.slice(1)}`}
+                    onClick={() => onUpdateSettings({ upCandleColor: opt.hex })}
+                    style={{ backgroundColor: opt.hex }}
+                    className={`w-6 h-6 rounded-[5px] flex items-center justify-center transition-transform cursor-pointer hover:scale-105 ${
+                      active ? 'ring-1 ring-white/50 scale-105' : 'border border-black/15'
+                    }`}
+                  >
+                    {active && (
+                      <Check
+                        className={`w-3.5 h-3.5 stroke-[3] ${
+                          opt.lightCheck ? 'text-slate-900' : 'text-white'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Down Trend */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-2">
+              <span
+                className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/10"
+                style={{ backgroundColor: settings.downCandleColor }}
+                aria-hidden="true"
+              />
+              <span className="text-[12.5px] font-semibold tracking-tight">Down Trend</span>
+            </div>
+            <div
+              className={`rounded-lg px-2.5 py-2 flex items-center justify-between gap-1.5 ${
+                isLight ? 'bg-slate-200/80' : 'bg-[#252b38]'
+              }`}
+            >
+              {DOWN_CANDLE_COLOR_OPTIONS.map((opt) => {
+                const active = settings.downCandleColor.toLowerCase() === opt.hex.toLowerCase();
+                return (
+                  <button
+                    key={opt.hex}
+                    type="button"
+                    aria-label={`Down candle color ${opt.label}`}
+                    aria-pressed={active}
+                    data-testid={`settings-down-color-${opt.hex.slice(1)}`}
+                    onClick={() => onUpdateSettings({ downCandleColor: opt.hex })}
+                    style={{ backgroundColor: opt.hex }}
+                    className={`w-6 h-6 rounded-[5px] flex items-center justify-center transition-transform cursor-pointer hover:scale-105 ${
+                      active ? 'ring-1 ring-white/50 scale-105' : 'border border-white/10'
+                    }`}
+                  >
+                    {active && (
+                      <Check
+                        className={`w-3.5 h-3.5 stroke-[3] ${
+                          opt.lightCheck ? 'text-slate-900' : 'text-white'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* BACKGROUND Section */}
+        <div className="flex flex-col gap-2 pt-0.5">
+          <div
+            className={`text-[10.5px] font-bold uppercase tracking-wider ${
+              isLight ? 'text-slate-500' : 'text-slate-300'
+            }`}
+          >
+            BACKGROUND
+          </div>
+
+          <input
+            ref={bgFileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            className="hidden"
+            data-testid="settings-chart-bg-input"
+            onChange={handleBackgroundFileChange}
+          />
+
+          <button
+            type="button"
+            disabled={bgLoading}
+            data-testid="settings-chart-bg-upload"
+            onClick={() => bgFileInputRef.current?.click()}
+            className={`w-full rounded-[8px] border border-dashed px-3 py-2 flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 ${
+              isLight
+                ? 'border-[#0284c7] bg-sky-50 hover:bg-sky-100/80 text-slate-900'
+                : 'border-[#0284c7]/80 bg-[#0d2238]/65 hover:bg-[#102c48]/80 text-white'
+            }`}
+          >
+            <span className="w-7 h-7 rounded-[5px] bg-[#1d9bf0]/15 flex items-center justify-center shrink-0">
+              <ImageIcon className="w-4 h-4 text-[#1d9bf0]" aria-hidden="true" />
+            </span>
+            <span className="flex flex-col items-start text-left leading-tight">
+              <span className="text-[12.5px] font-semibold">
+                {bgLoading ? 'Loading…' : 'Choose file'}
+              </span>
+              <span
+                className={`text-[10.5px] ${
+                  isLight ? 'text-slate-500' : 'text-slate-300'
+                }`}
+              >
+                (Max size — 2 Mb)
+              </span>
+            </span>
+          </button>
+
+          {bgError && (
+            <p className="text-[11px] text-rose-400 font-medium" role="alert">
+              {bgError}
+            </p>
+          )}
+
+          {settings.chartBgImage && (
+            <div
+              className={`rounded-lg border p-2 flex flex-col gap-2 ${
+                isLight
+                  ? 'border-slate-300 bg-white/80'
+                  : 'border-white/[0.1] bg-black/25'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <img
+                  src={settings.chartBgImage}
+                  alt="Chart background preview"
+                  className="w-11 h-7 rounded object-cover border border-white/10 shrink-0"
+                />
+                <span className="text-[11.5px] font-medium flex-1 truncate">
+                  Background active
+                </span>
+                <button
+                  type="button"
+                  data-testid="settings-chart-bg-remove"
+                  onClick={() => {
+                    setBgError(null);
+                    onUpdateSettings({ chartBgImage: null });
+                  }}
+                  aria-label="Remove chart background"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                  Remove
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`text-[10.5px] font-medium shrink-0 ${
+                    isLight ? 'text-slate-600' : 'text-slate-400'
+                  }`}
+                >
+                  Opacity
+                </span>
+                <input
+                  type="range"
+                  min={10}
+                  max={100}
+                  step={5}
+                  value={Math.round(settings.chartBgOpacity * 100)}
+                  aria-label="Chart background opacity"
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      chartBgOpacity: clampChartBgOpacity(Number(e.target.value) / 100),
+                    })
+                  }
+                  className="flex-1 accent-[#0284c7] h-1 cursor-pointer"
+                />
+                <span className="text-[10.5px] font-mono tabular-nums w-7 text-right">
+                  {Math.round(settings.chartBgOpacity * 100)}%
+                </span>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* PLATFORM Section (Grid's opacity, Auto-scrolling, 1-click trade) */}

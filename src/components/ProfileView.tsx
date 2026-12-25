@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   CheckCircle2,
   Clock,
   IdCard,
@@ -10,6 +11,7 @@ import {
   Upload,
   User,
 } from 'lucide-react';
+import { processProfileAvatarFile } from '../utils/imageUpload';
 import {
   COUNTRIES,
   DOCUMENT_TYPE_LABELS,
@@ -25,6 +27,7 @@ interface ProfileViewProps {
     phone: string;
     dateOfBirth: string;
   }) => Promise<void>;
+  onUpdateAvatar?: (avatarUrl: string | null) => Promise<void>;
   onSubmitVerification: (params: {
     documentType: IdDocumentType;
     documentNumber: string;
@@ -138,6 +141,7 @@ async function compressImageToDataUrl(file: File): Promise<{
 export const ProfileView: React.FC<ProfileViewProps> = ({
   user,
   onUpdateProfile,
+  onUpdateAvatar,
   onSubmitVerification,
   onLogout,
 }) => {
@@ -148,6 +152,48 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarMsg, setAvatarMsg] = useState<string | null>(null);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarImgBroken, setAvatarImgBroken] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setAvatarImgBroken(false);
+  }, [user.avatarUrl]);
+
+  const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onUpdateAvatar) return;
+    setAvatarMsg(null);
+    setAvatarError(null);
+    setAvatarBusy(true);
+    try {
+      const compressed = await processProfileAvatarFile(file);
+      await onUpdateAvatar(compressed);
+      setAvatarMsg('Profile photo updated.');
+    } catch (err) {
+      setAvatarError(err instanceof Error ? err.message : 'Failed to upload profile photo.');
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (!onUpdateAvatar) return;
+    setAvatarMsg(null);
+    setAvatarError(null);
+    setAvatarBusy(true);
+    try {
+      await onUpdateAvatar(null);
+      setAvatarMsg('Profile photo removed.');
+    } catch (err) {
+      setAvatarError(err instanceof Error ? err.message : 'Failed to remove profile photo.');
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
 
   // KYC ID Card Document & Photo Upload State
   const [documentType, setDocumentType] = useState<IdDocumentType>(
@@ -380,9 +426,44 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         {/* Account Header */}
         <div className="bg-[#151a21] border border-white/[0.08] rounded-2xl p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
-            <div className="w-14 h-14 rounded-2xl bg-[#00c853]/15 border border-[#00c853]/40 flex items-center justify-center text-lg font-bold text-[#00c853] shrink-0">
-              {initials || <User className="w-6 h-6" />}
-            </div>
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              data-testid="profile-avatar-input"
+              onChange={handleAvatarFileChange}
+            />
+            <button
+              type="button"
+              disabled={avatarBusy || !onUpdateAvatar}
+              onClick={() => avatarInputRef.current?.click()}
+              data-testid="profile-avatar-upload-btn"
+              aria-label="Upload profile photo"
+              title="Click to upload profile photo"
+              className="group relative w-14 h-14 rounded-2xl bg-[#00c853]/15 border border-[#00c853]/40 flex items-center justify-center text-lg font-bold text-[#00c853] shrink-0 overflow-hidden cursor-pointer disabled:cursor-default focus:outline-none focus:ring-2 focus:ring-[#00c853]/60"
+            >
+              {user.avatarUrl && !avatarImgBroken ? (
+                <img
+                  src={user.avatarUrl}
+                  alt={user.fullName}
+                  className="w-full h-full object-cover"
+                  onError={() => setAvatarImgBroken(true)}
+                />
+              ) : (
+                initials || <User className="w-6 h-6" />
+              )}
+              {onUpdateAvatar && (
+                <span className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                  <Camera className="w-5 h-5 text-white" aria-hidden="true" />
+                </span>
+              )}
+              {onUpdateAvatar && (
+                <span className="absolute bottom-0.5 right-0.5 w-5 h-5 rounded-md bg-[#0b0e11]/90 border border-white/20 flex items-center justify-center text-slate-200 group-hover:opacity-0 transition-opacity">
+                  <Camera className="w-3 h-3" aria-hidden="true" />
+                </span>
+              )}
+            </button>
             <div>
               <div className="flex flex-wrap items-center gap-3">
                 <h1
@@ -407,6 +488,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   })}
                 </span>
               </div>
+              {onUpdateAvatar && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={() => avatarInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-[11px] font-semibold text-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Camera className="w-3 h-3" aria-hidden="true" />
+                    <span>{avatarBusy ? 'Saving…' : user.avatarUrl ? 'Change Photo' : 'Upload Photo'}</span>
+                  </button>
+                  {user.avatarUrl && (
+                    <button
+                      type="button"
+                      disabled={avatarBusy}
+                      onClick={() => void handleRemoveAvatar()}
+                      data-testid="profile-avatar-remove-btn"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/25 text-[11px] font-semibold text-rose-300 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      <span>Remove</span>
+                    </button>
+                  )}
+                  {avatarMsg && <span className="text-[11px] text-emerald-400 font-medium">{avatarMsg}</span>}
+                  {avatarError && <span className="text-[11px] text-rose-400 font-medium">{avatarError}</span>}
+                </div>
+              )}
             </div>
           </div>
 

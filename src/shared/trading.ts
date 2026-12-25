@@ -1109,6 +1109,7 @@ export interface LeaderboardEntry {
   grossProfit24h?: number;
   grossLoss24h?: number;
   isCurrentUser?: boolean;
+  avatarUrl?: string;
 }
 
 export const MAX_ADMIN_LEADERBOARD_ENTRIES = 20;
@@ -1454,11 +1455,12 @@ export function calculateDemoRefillAmount(currentBalance: number): number {
 
 export function calculatePayout(amount: number, payoutPercent: number): PayoutSummary {
   const safeAmount = Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) / 100 : 0;
-  const profit = Math.round(safeAmount * (payoutPercent / 100) * 100) / 100;
+  const safePayoutPercent = Number.isFinite(payoutPercent) && payoutPercent > 0 ? payoutPercent : 0;
+  const profit = Math.round(safeAmount * (safePayoutPercent / 100) * 100) / 100;
   const totalReturn = Math.round((safeAmount + profit) * 100) / 100;
   return {
     investment: safeAmount,
-    payoutPercent,
+    payoutPercent: safePayoutPercent,
     profit,
     totalReturn,
   };
@@ -1471,17 +1473,18 @@ export function evaluateFloatingOutcome(
   amount: number,
   payoutPercent: number
 ): { outcome: TradeOutcome; profitLoss: number; totalReturn: number } {
-  if (currentPrice === entryPrice) {
+  const safeAmount = Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) / 100 : 0;
+  if (!Number.isFinite(entryPrice) || !Number.isFinite(currentPrice) || currentPrice === entryPrice) {
     return {
       outcome: 'TIE',
       profitLoss: 0,
-      totalReturn: Math.round(amount * 100) / 100,
+      totalReturn: safeAmount,
     };
   }
   const isWin =
     direction === 'UP' ? currentPrice > entryPrice : currentPrice < entryPrice;
   if (isWin) {
-    const { profit, totalReturn } = calculatePayout(amount, payoutPercent);
+    const { profit, totalReturn } = calculatePayout(safeAmount, payoutPercent);
     return {
       outcome: 'WON',
       profitLoss: profit,
@@ -1490,7 +1493,7 @@ export function evaluateFloatingOutcome(
   }
   return {
     outcome: 'LOST',
-    profitLoss: -Math.round(amount * 100) / 100,
+    profitLoss: -safeAmount,
     totalReturn: 0,
   };
 }

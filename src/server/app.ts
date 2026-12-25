@@ -51,6 +51,7 @@ import {
   isOwnerAdminEmail,
   isValidEmail,
   parseDeviceNameFromUserAgent,
+  validateAvatarDataUrl,
   validateKycPayload,
   validateLoginInput,
   validateSignupInput,
@@ -763,6 +764,7 @@ export async function createBrokerApp(
       cloudUid: userFirebaseUidByEmail.get(canonicalizeEmail(entry.user.email)),
       traderName: entry.user.fullName,
       country: entry.user.country || 'BD',
+      avatarUrl: entry.user.avatarUrl || undefined,
       liveClosedTrades: entry.liveClosedTrades,
       isCurrentUser: entry.isCurrentUser,
     }));
@@ -812,7 +814,7 @@ export async function createBrokerApp(
     const dailyBoard = computePlatformLiveLeaderboard(target, userLabel, nowMs);
     return {
       accountMode: activeMode,
-      balance: Math.round(ledger.balance * 100) / 100,
+      balance: Number.isFinite(ledger.balance) ? Math.max(0, Math.round(ledger.balance * 100) / 100) : 0,
       demoBalance: Math.round(target.demo.balance * 100) / 100,
       liveBalance: Math.round(target.live.balance * 100) / 100,
       activeTrades: ledger.activeTrades,
@@ -973,6 +975,8 @@ export async function createBrokerApp(
       );
 
       const expiredIdSet = new Set(expired.map((t) => t.id));
+      const existingClosedIds = new Set(ledger.closedTrades.map((t) => t.id));
+      const processedInBatch = new Set<string>();
       const remainingActive: ActiveTrade[] = [];
 
       for (const trade of ledger.activeTrades) {
@@ -980,6 +984,11 @@ export async function createBrokerApp(
           remainingActive.push(trade);
           continue;
         }
+        // Prevent duplicate settlement or double-crediting if trade was already closed
+        if (existingClosedIds.has(trade.id) || processedInBatch.has(trade.id)) {
+          continue;
+        }
+        processedInBatch.add(trade.id);
         const decimals = isValidAssetSymbol(trade.symbol) ? ASSET_MAP[trade.symbol].decimals : 4;
         const authoritativeClose =
           resolvedPrices[trade.symbol] ?? latestMarketPrices[trade.symbol] ?? trade.entryPrice;
@@ -1024,7 +1033,10 @@ export async function createBrokerApp(
           trade.payoutPercent
         );
 
-        ledger.balance = Math.round((ledger.balance + outcomeResult.totalReturn) * 100) / 100;
+        const safeCurrentBalance = Number.isFinite(ledger.balance) ? ledger.balance : 0;
+        const balanceDelta =
+          trade.stakeDeducted === false ? outcomeResult.profitLoss : outcomeResult.totalReturn;
+        ledger.balance = Math.max(0, Math.round((safeCurrentBalance + balanceDelta) * 100) / 100);
 
         const closed: ClosedTrade = {
           ...trade,
@@ -2103,11 +2115,14 @@ export async function createBrokerApp(
   }
 
   app.use('/api/profile/verify', express.json({ limit: '24mb' }));
+  app.use('/api/profile', express.json({ limit: '2mb' }));
   app.use('/api/admin/payment-methods', express.json({ limit: '8mb' }));
   app.use('/api/admin/cloud-sync', express.json({ limit: '4mb' }));
   app.use((req, res, next) => {
     if (
       req.path === '/api/profile/verify' ||
+      req.path === '/api/profile' ||
+      req.path.startsWith('/api/profile/avatar') ||
       req.path.startsWith('/api/admin/payment-methods') ||
       req.path.startsWith('/api/admin/cloud-sync')
     ) {
@@ -2175,10 +2190,14 @@ export async function createBrokerApp(
   // Auth & Profile Routes
   app.get('/api/auth/me', async (req, res) => {
     maybeLazyStepMarkets();
-    await Promise.all([
-      hydratePlatformFromCloud(),
-      hydrateAuthenticatedUserFromHeaders(req),
-    ]);
+    if (isServerSupabaseConfigured()) {
+      await Promise.all([
+        hydratePlatformFromCloud(),
+        hydrateAuthenticatedUserFromHeaders(req),
+      ]);
+    } else {
+      await hydrateAuthenticatedUserFromHeaders(req);
+    }
     const ctx = getActiveAccountContext(req);
     await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
     if (ctx.user) {
@@ -2303,15 +2322,13 @@ export async function createBrokerApp(
 
     const cleanEmail = typeof email === 'string' ? email.trim() : '';
     const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
-    if (!findUserByEmail(cleanEmail)) {
+    if (!findUserByEmail(cleanEmail) && isServerSupabaseConfigured()) {
       await Promise.race([
         (async () => {
-          if (isServerSupabaseConfigured()) {
-            const row = await fetchSingleProfileFromSupabaseRest(undefined, cleanEmail).catch(
-              () => null
-            );
-            mergeSingleSupabaseProfileRow(row);
-          }
+          const row = await fetchSingleProfileFromSupabaseRest(undefined, cleanEmail).catch(
+            () => null
+          );
+          mergeSingleSupabaseProfileRow(row);
           if (!findUserByEmail(cleanEmail)) {
             await hydratePlatformFromCloud().catch(() => {});
           }
@@ -2454,22 +2471,20 @@ export async function createBrokerApp(
     const reqSbCfg = extractValidSupabaseHeaderConfig(req.headers as Record<string, unknown>);
     let user = findUserByEmail(cleanEmail);
     let lastCheckedSbRow: Record<string, unknown> | null = null;
-    if (!user || !user.passwordHash) {
+    if ((!user || !user.passwordHash) && isServerSupabaseConfigured()) {
       await Promise.race([
         (async () => {
-          if (isServerSupabaseConfigured()) {
-            for (let attempt = 0; attempt < 2; attempt += 1) {
-              if (attempt > 0) {
-                await new Promise<void>((resolve) => setTimeout(resolve, 250));
-              }
-              const sbRow = await fetchSingleProfileFromSupabaseRest(user?.id, cleanEmail).catch(
-                () => null
-              );
-              if (sbRow) {
-                lastCheckedSbRow = sbRow;
-                mergeSingleSupabaseProfileRow(sbRow);
-                break;
-              }
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (attempt > 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 250));
+            }
+            const sbRow = await fetchSingleProfileFromSupabaseRest(user?.id, cleanEmail).catch(
+              () => null
+            );
+            if (sbRow) {
+              lastCheckedSbRow = sbRow;
+              mergeSingleSupabaseProfileRow(sbRow);
+              break;
             }
           }
           user = findUserByEmail(cleanEmail);
@@ -2480,7 +2495,7 @@ export async function createBrokerApp(
         new Promise<void>((resolve) => setTimeout(resolve, 6500)),
       ]);
       user = findUserByEmail(cleanEmail);
-    } else {
+    } else if (isServerSupabaseConfigured()) {
       void hydratePlatformFromCloud().catch(() => {});
     }
 
@@ -3034,12 +3049,14 @@ export async function createBrokerApp(
       res.status(401).json({ error: 'Please sign in to update your profile.' });
       return;
     }
-    const { fullName, country, phone, dateOfBirth } = req.body ?? {};
-    if (typeof fullName === 'string' && fullName.trim().length >= 2) {
-      user.fullName = fullName.trim().slice(0, 80);
-    } else {
-      res.status(400).json({ error: 'Full name must be at least 2 characters.' });
-      return;
+    const { fullName, country, phone, dateOfBirth, avatarUrl } = req.body ?? {};
+    if (fullName !== undefined) {
+      if (typeof fullName === 'string' && fullName.trim().length >= 2) {
+        user.fullName = fullName.trim().slice(0, 80);
+      } else {
+        res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+        return;
+      }
     }
     if (typeof country === 'string' && country.trim().length >= 2) {
       user.country = country.trim().slice(0, 60);
@@ -3050,6 +3067,43 @@ export async function createBrokerApp(
     if (typeof dateOfBirth === 'string') {
       user.dateOfBirth = dateOfBirth.trim().slice(0, 20);
     }
+    if (avatarUrl !== undefined) {
+      const validatedAvatar = validateAvatarDataUrl(avatarUrl);
+      if (validatedAvatar === undefined) {
+        res.status(400).json({ error: 'Avatar must be a valid JPG, PNG, or WebP image (max 512 KB).' });
+        return;
+      }
+      user.avatarUrl = validatedAvatar;
+    }
+    saveUsersToDisk();
+    res.json({ user: toPublicUserProfile(user) });
+  });
+
+  app.post('/api/profile/avatar', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
+    const { user } = resolveSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in to update your profile photo.' });
+      return;
+    }
+    const validatedAvatar = validateAvatarDataUrl(req.body?.avatarUrl);
+    if (validatedAvatar === undefined) {
+      res.status(400).json({ error: 'Avatar must be a valid JPG, PNG, or WebP image (max 512 KB).' });
+      return;
+    }
+    user.avatarUrl = validatedAvatar;
+    saveUsersToDisk();
+    res.json({ user: toPublicUserProfile(user) });
+  });
+
+  app.delete('/api/profile/avatar', async (req, res) => {
+    await hydrateAuthenticatedUserFromHeaders(req);
+    const { user } = resolveSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in to remove your profile photo.' });
+      return;
+    }
+    user.avatarUrl = null;
     saveUsersToDisk();
     res.json({ user: toPublicUserProfile(user) });
   });
@@ -3871,7 +3925,8 @@ export async function createBrokerApp(
         ctx.ledger.balance = cloudPostOpenBalance;
       }
     } else {
-      let openFallbackBalance = Math.round((ctx.ledger.balance - parsedAmount) * 100) / 100;
+      const safeBalance = Number.isFinite(ctx.ledger.balance) ? ctx.ledger.balance : 0;
+      let openFallbackBalance = Math.max(0, Math.round((safeBalance - parsedAmount) * 100) / 100);
       if (ctx.account.activeMode === 'LIVE' && ctx.user && isServerSupabaseConfigured()) {
         const fbAuth = verifiedFirebaseRequestAuth.get(req);
         const targetUid =
@@ -3882,13 +3937,13 @@ export async function createBrokerApp(
           displayName: ctx.user.fullName,
           country: ctx.user.country,
           email: ctx.user.email,
-          seedInitialBalance: ctx.ledger.balance,
+          seedInitialBalance: safeBalance,
           tradeId: trade.id,
           pendingTrade: trade,
         });
         if (!sbOpen.ok && sbOpen.reason === 'INSUFFICIENT_BALANCE') {
-          if (typeof sbOpen.currentBalance === 'number') {
-            ctx.ledger.balance = sbOpen.currentBalance;
+          if (typeof sbOpen.currentBalance === 'number' && Number.isFinite(sbOpen.currentBalance)) {
+            ctx.ledger.balance = Math.max(0, Math.round(sbOpen.currentBalance * 100) / 100);
             ctx.persist();
           }
           res.status(400).json({ error: 'Insufficient Live balance for this trade.' });
@@ -3900,8 +3955,8 @@ export async function createBrokerApp(
           });
           return;
         }
-        if (typeof sbOpen.newBalance === 'number') {
-          openFallbackBalance = sbOpen.newBalance;
+        if (typeof sbOpen.newBalance === 'number' && Number.isFinite(sbOpen.newBalance)) {
+          openFallbackBalance = Math.max(0, Math.round(sbOpen.newBalance * 100) / 100);
         }
       }
       ctx.ledger.balance = openFallbackBalance;

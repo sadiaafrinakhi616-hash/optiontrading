@@ -73,3 +73,38 @@ test('getChartThemePalette maps gridOpacity to alpha and switches light/twilight
   const twilightPalette = getChartThemePalette('twilight', 8);
   assert.equal(twilightPalette.chartBg, '#161e2e');
 });
+
+test('sanitizePlatformSettings validates candle colors, chartBgImage, and chartBgOpacity', async () => {
+  const { hexToRgba, isValidChartBgImage, clampChartBgOpacity } = await import('./platformSettings');
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+  assert.equal(isValidChartBgImage(tinyPng), true);
+  assert.equal(isValidChartBgImage('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), false);
+  assert.equal(isValidChartBgImage('javascript:alert(1)'), false);
+  assert.equal(hexToRgba('#00a84c', 0.85), 'rgba(0, 168, 76, 0.85)');
+  assert.equal(clampChartBgOpacity(0), 0.1);
+  assert.equal(clampChartBgOpacity(1.5), 1);
+
+  const sanitized = sanitizePlatformSettings({
+    upCandleColor: '#00B4FF',
+    downCandleColor: '#ffc247',
+    chartBgImage: tinyPng,
+    chartBgOpacity: 0.65,
+  });
+  assert.equal(sanitized.upCandleColor, '#00b4ff');
+  assert.equal(sanitized.downCandleColor, '#ffc247');
+  assert.equal(sanitized.chartBgImage, tinyPng);
+  assert.equal(sanitized.chartBgOpacity, 0.65);
+
+  const invalid = sanitizePlatformSettings({
+    upCandleColor: 'not-a-color',
+    downCandleColor: 'red',
+    chartBgImage: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+    chartBgOpacity: Number.NaN,
+  });
+  assert.equal(invalid.upCandleColor, DEFAULT_PLATFORM_SETTINGS.upCandleColor);
+  assert.equal(invalid.downCandleColor, DEFAULT_PLATFORM_SETTINGS.downCandleColor);
+  assert.equal(invalid.chartBgImage, null);
+  assert.equal(invalid.chartBgOpacity, DEFAULT_PLATFORM_SETTINGS.chartBgOpacity);
+});
+

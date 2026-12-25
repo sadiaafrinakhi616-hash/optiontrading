@@ -12,9 +12,39 @@ export interface PlatformSettings {
   autoScrolling: boolean;
   oneClickTrade: boolean;
   soundEnabled: boolean;
+  upCandleColor: string;
+  downCandleColor: string;
+  chartBgImage: string | null;
+  chartBgOpacity: number;
 }
 
+export interface CandleColorOption {
+  hex: string;
+  label: string;
+  lightCheck?: boolean;
+}
+
+export const UP_CANDLE_COLOR_OPTIONS: readonly CandleColorOption[] = [
+  { hex: '#28c700', label: 'Bright Green' },
+  { hex: '#00a84c', label: 'Emerald Green' },
+  { hex: '#00b4ff', label: 'Sky Blue' },
+  { hex: '#72ffe8', label: 'Mint Aqua', lightCheck: true },
+  { hex: '#ffffff', label: 'White', lightCheck: true },
+];
+
+export const DOWN_CANDLE_COLOR_OPTIONS: readonly CandleColorOption[] = [
+  { hex: '#ff6247', label: 'Coral Red' },
+  { hex: '#dc4231', label: 'Crimson Red' },
+  { hex: '#ffc247', label: 'Amber Gold', lightCheck: true },
+  { hex: '#e26eff', label: 'Violet Pink' },
+  { hex: '#000000', label: 'Black' },
+];
+
 export const PLATFORM_SETTINGS_STORAGE_KEY = 'ot_platform_settings_v1';
+
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+const SAFE_BG_DATA_URL_REGEX = /^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_LOCALSTORAGE_BG_LENGTH = 350_000;
 
 export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   chartStyle: 'candles',
@@ -25,6 +55,10 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   autoScrolling: true,
   oneClickTrade: true,
   soundEnabled: true,
+  upCandleColor: '#00a84c',
+  downCandleColor: '#ff6247',
+  chartBgImage: null,
+  chartBgOpacity: 0.38,
 };
 
 export const LANGUAGE_OPTIONS: readonly { value: PlatformLanguage; label: string }[] = [
@@ -50,6 +84,37 @@ export const TIMEZONE_OPTIONS: readonly { offsetMinutes: number; label: string }
 export function clampGridOpacity(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_PLATFORM_SETTINGS.gridOpacity;
   return Math.max(0, Math.min(20, Math.round(value)));
+}
+
+export function clampChartBgOpacity(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_PLATFORM_SETTINGS.chartBgOpacity;
+  return Math.max(0.1, Math.min(1, Math.round(value * 100) / 100));
+}
+
+export function isValidHexColor(value: unknown): value is string {
+  return typeof value === 'string' && HEX_COLOR_REGEX.test(value.trim());
+}
+
+export function isValidChartBgImage(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!SAFE_BG_DATA_URL_REGEX.test(trimmed)) return false;
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx < 0) return false;
+  const b64 = trimmed.slice(commaIdx + 1);
+  if (!b64) return false;
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  const approxDecoded = Math.floor((b64.length * 3) / 4) - padding;
+  return approxDecoded > 0 && approxDecoded <= 2 * 1024 * 1024 + 4096;
+}
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const safeHex = isValidHexColor(hex) ? hex.trim() : '#00a84c';
+  const r = parseInt(safeHex.slice(1, 3), 16);
+  const g = parseInt(safeHex.slice(3, 5), 16);
+  const b = parseInt(safeHex.slice(5, 7), 16);
+  const safeAlpha = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+  return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
 }
 
 export function isValidChartStyle(value: unknown): value is ChartStyle {
@@ -101,6 +166,22 @@ export function sanitizePlatformSettings(
       typeof raw.soundEnabled === 'boolean'
         ? raw.soundEnabled
         : DEFAULT_PLATFORM_SETTINGS.soundEnabled,
+    upCandleColor: isValidHexColor(raw.upCandleColor)
+      ? raw.upCandleColor.trim().toLowerCase()
+      : DEFAULT_PLATFORM_SETTINGS.upCandleColor,
+    downCandleColor: isValidHexColor(raw.downCandleColor)
+      ? raw.downCandleColor.trim().toLowerCase()
+      : DEFAULT_PLATFORM_SETTINGS.downCandleColor,
+    chartBgImage:
+      raw.chartBgImage === null
+        ? null
+        : isValidChartBgImage(raw.chartBgImage)
+          ? raw.chartBgImage.trim()
+          : DEFAULT_PLATFORM_SETTINGS.chartBgImage,
+    chartBgOpacity:
+      typeof raw.chartBgOpacity === 'number'
+        ? clampChartBgOpacity(raw.chartBgOpacity)
+        : DEFAULT_PLATFORM_SETTINGS.chartBgOpacity,
   };
 }
 
@@ -118,9 +199,19 @@ export function loadPlatformSettings(): PlatformSettings {
 export function savePlatformSettings(settings: PlatformSettings): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(PLATFORM_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    // Store small backgrounds inline for instant paint; large backgrounds (up to 2 MB) live in IndexedDB
+    const payload: PlatformSettings =
+      settings.chartBgImage && settings.chartBgImage.length > MAX_LOCALSTORAGE_BG_LENGTH
+        ? { ...settings, chartBgImage: null }
+        : settings;
+    window.localStorage.setItem(PLATFORM_SETTINGS_STORAGE_KEY, JSON.stringify(payload));
   } catch {
-    // Ignore storage quota errors
+    try {
+      const stripped: PlatformSettings = { ...settings, chartBgImage: null };
+      window.localStorage.setItem(PLATFORM_SETTINGS_STORAGE_KEY, JSON.stringify(stripped));
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 }
 

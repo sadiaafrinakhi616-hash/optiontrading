@@ -68,6 +68,7 @@ export interface StoredUser {
   kycSubmission: KycSubmissionSummary | null;
   kycFiles: StoredKycFiles | null;
   sessionValidAfter?: number;
+  avatarUrl?: string | null;
   account: UserAccountData;
 }
 
@@ -650,6 +651,7 @@ export function toPublicUserProfile(user: StoredUser): UserProfile {
     createdAt: user.createdAt,
     kycStatus: user.kycStatus,
     kycSubmission: user.kycSubmission,
+    avatarUrl: user.avatarUrl ?? null,
   };
 }
 

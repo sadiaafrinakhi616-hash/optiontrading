@@ -139,6 +139,10 @@ import {
   type PlatformSettings,
 } from './utils/platformSettings';
 import {
+  loadChartBgFromIndexedDb,
+  saveChartBgToIndexedDb,
+} from './utils/chartBgStorage';
+import {
   ASSET_MAP,
   ASSETS,
   DEMO_REFILL_TARGET,
@@ -875,6 +879,20 @@ export default function App() {
     }
   }, [platformSettings]);
 
+  // Hydrate large chart background photo (up to 2 MB) from IndexedDB on startup
+  useEffect(() => {
+    let cancelled = false;
+    void loadChartBgFromIndexedDb().then((storedBg) => {
+      if (cancelled || !storedBg) return;
+      setPlatformSettings((prev) =>
+        prev.chartBgImage === storedBg ? prev : { ...prev, chartBgImage: storedBg }
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const onFsChange = () => {
@@ -886,6 +904,9 @@ export default function App() {
 
   const updatePlatformSettings = useCallback((patch: Partial<PlatformSettings>) => {
     setPlatformSettings((prev) => ({ ...prev, ...patch }));
+    if ('chartBgImage' in patch) {
+      void saveChartBgToIndexedDb(patch.chartBgImage ?? null);
+    }
   }, []);
 
   const handleToggleFullscreen = useCallback(async () => {
@@ -1404,6 +1425,7 @@ export default function App() {
                   firebaseActiveUserRef.current?.displayName ?? '',
                 ],
                 country: currentUser.country,
+                avatarUrl: currentUser.avatarUrl ?? null,
                 liveClosedTrades: nextClosed,
                 nowMs: data.serverTime ?? Date.now(),
                 adminLeaderboardSettings: leaderboardSettingsRef.current,
@@ -3038,6 +3060,7 @@ export default function App() {
                       firebaseActiveUserRef.current?.displayName ?? '',
                     ],
                     country: user.country,
+                    avatarUrl: user.avatarUrl ?? null,
                     liveClosedTrades: liveTradesSnapshot,
                     nowMs: resolvedNow,
                     adminLeaderboardSettings: activeLbSettings,
@@ -4579,6 +4602,7 @@ export default function App() {
                       firebaseActiveUserRef.current?.displayName ?? '',
                     ],
                     country,
+                    avatarUrl: curUser.avatarUrl ?? null,
                     liveClosedTrades: mergedAllLiveClosed,
                     nowMs: now,
                     adminLeaderboardSettings: leaderboardSettingsRef.current,
@@ -5732,6 +5756,26 @@ export default function App() {
     );
     if (!parsed.ok || !parsed.data?.user) {
       throw new Error(parsed.error ?? 'Failed to update profile.');
+    }
+    setUser(parsed.data.user);
+    persistActiveSession(authTokenRef.current, parsed.data.user);
+  };
+
+  const handleUpdateAvatar = async (avatarUrl: string | null) => {
+    const res =
+      avatarUrl === null
+        ? await apiFetch('/api/profile/avatar', { method: 'DELETE' })
+        : await apiFetch('/api/profile/avatar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatarUrl }),
+          });
+    const parsed = await parseApiResponse<{ error?: string; user?: UserProfile }>(
+      res,
+      'Failed to update profile photo.'
+    );
+    if (!parsed.ok || !parsed.data?.user) {
+      throw new Error(parsed.error ?? 'Failed to update profile photo.');
     }
     setUser(parsed.data.user);
     persistActiveSession(authTokenRef.current, parsed.data.user);
@@ -6924,6 +6968,7 @@ export default function App() {
         traderName: activeTraderName,
         currentUserAliases: activeTraderAliases,
         country: activeTraderCountry,
+        avatarUrl: user?.avatarUrl ?? null,
         liveClosedTrades: [],
         nowMs: adjustedNowMs,
         adminLeaderboardSettings: leaderboardSettings,
@@ -6957,6 +7002,7 @@ export default function App() {
       traderName: activeTraderName,
       currentUserAliases: activeTraderAliases,
       country: activeTraderCountry,
+      avatarUrl: user?.avatarUrl ?? null,
       liveClosedTrades: liveTrades,
       nowMs: adjustedNowMs,
       adminLeaderboardSettings: leaderboardSettings,
@@ -7381,6 +7427,10 @@ export default function App() {
                   gridOpacity={platformSettings.gridOpacity}
                   autoScrolling={platformSettings.autoScrolling}
                   timezoneOffsetMinutes={platformSettings.timezoneOffsetMinutes}
+                  upCandleColor={platformSettings.upCandleColor}
+                  downCandleColor={platformSettings.downCandleColor}
+                  chartBgImage={platformSettings.chartBgImage}
+                  chartBgOpacity={platformSettings.chartBgOpacity}
                 />
               </div>
 
@@ -7452,6 +7502,7 @@ export default function App() {
               key={user.id}
               user={user}
               onUpdateProfile={handleUpdateProfile}
+              onUpdateAvatar={handleUpdateAvatar}
               onSubmitVerification={handleSubmitVerification}
               onLogout={handleLogout}
             />
