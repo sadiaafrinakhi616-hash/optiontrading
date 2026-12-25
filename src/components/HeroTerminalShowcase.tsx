@@ -548,9 +548,6 @@ export const HeroTerminalShowcase: React.FC<HeroTerminalShowcaseProps> = ({
             <span className="w-2.5 h-2.5 rounded-full bg-[#febc2e]/90" />
             <span className="w-2.5 h-2.5 rounded-full bg-[#28c840]/90" />
           </div>
-          <div className="px-3 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06] text-[10px] font-medium text-slate-400 truncate max-w-[200px]">
-            zentramarket.vercel.app
-          </div>
           <div className="text-[10px] font-semibold text-[#00e676] shrink-0">24/7 OTC</div>
         </div>
 
