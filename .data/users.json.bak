@@ -8802,9 +8802,7 @@
             "requestId": "dep-2cc279f5-843b-48d3-a2ed-7ced21286458"
           }
         ]
-      },
-      "cloudLiveTradesCount": 845,
-      "cloudTotalTurnover": 614309
+      }
     },
     "deviceName": "Windows PC · Chrome",
     "ipAddress": "169.254.169.126"
@@ -9020,9 +9018,7 @@
             "requestId": "dep-5129aedd-05c9-4ee5-bbfc-5a694139cbea"
           }
         ]
-      },
-      "cloudLiveTradesCount": 17,
-      "cloudTotalTurnover": 6000
+      }
     }
   },
   {
@@ -9116,9 +9112,7 @@
             "requestId": "dep-76b0437f-d111-4187-a4b9-5e20849bf9b0"
           }
         ]
-      },
-      "cloudLiveTradesCount": 41,
-      "cloudTotalTurnover": 4730
+      }
     }
   },
   {
@@ -9486,9 +9480,7 @@
             "requestId": "dep-7af85d27-1c4f-4e26-90a7-a6d7832e1b6d"
           }
         ]
-      },
-      "cloudLiveTradesCount": 33,
-      "cloudTotalTurnover": 540
+      }
     }
   },
   {
@@ -9526,7 +9518,7 @@
         ]
       },
       "live": {
-        "balance": 1000,
+        "balance": 0,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [
@@ -9544,9 +9536,7 @@
             "requestId": "dep-61873740-3aee-4b46-8b3f-ff8a9fffc5aa"
           }
         ]
-      },
-      "cloudLiveTradesCount": 9,
-      "cloudTotalTurnover": 900
+      }
     }
   },
   {
@@ -9615,9 +9605,7 @@
             "requestId": "dep-9fa00224-06cb-465d-b173-b687968721e2"
           }
         ]
-      },
-      "cloudLiveTradesCount": 13,
-      "cloudTotalTurnover": 151
+      }
     }
   },
   {
@@ -9785,9 +9773,7 @@
         "activeTrades": [],
         "closedTrades": [],
         "transactions": []
-      },
-      "cloudLiveTradesCount": 1,
-      "cloudTotalTurnover": 1
+      }
     }
   },
   {

@@ -397,7 +397,7 @@ const RankBadge: React.FC<{ rank: number | null }> = ({ rank }) => {
     return (
       <span
         aria-label="Rank 1"
-        className="relative w-6.5 h-6.5 rounded-full bg-gradient-to-b from-[#fef08a] via-[#f59e0b] to-[#92400e] border border-[#fef9c3]/90 shadow-[0_4px_12px_rgba(245,158,11,0.55),inset_0_1px_2px_rgba(255,255,255,0.75)] flex items-center justify-center text-[11.5px] font-black text-[#451a03] tabular-nums"
+        className="w-7 h-7 rounded-full bg-gradient-to-b from-[#fce08b] via-[#e5b342] to-[#a97614] text-[#231502] font-black text-[12px] flex items-center justify-center tabular-nums shadow-[0_2px_10px_rgba(229,179,66,0.38)]"
       >
         1
       </span>
@@ -407,7 +407,7 @@ const RankBadge: React.FC<{ rank: number | null }> = ({ rank }) => {
     return (
       <span
         aria-label="Rank 2"
-        className="relative w-6.5 h-6.5 rounded-full bg-gradient-to-b from-[#f8fafc] via-[#7dd3fc] to-[#1e3a5f] border border-[#e0f2fe]/85 shadow-[0_4px_12px_rgba(56,189,248,0.4),inset_0_1px_2px_rgba(255,255,255,0.85)] flex items-center justify-center text-[11.5px] font-black text-[#082f49] tabular-nums"
+        className="w-7 h-7 rounded-full bg-gradient-to-b from-[#e8edf5] via-[#bcc6d6] to-[#7e8b9f] text-[#111827] font-black text-[12px] flex items-center justify-center tabular-nums shadow-[0_2px_10px_rgba(188,198,214,0.25)]"
       >
         2
       </span>
@@ -417,14 +417,14 @@ const RankBadge: React.FC<{ rank: number | null }> = ({ rank }) => {
     return (
       <span
         aria-label="Rank 3"
-        className="relative w-6.5 h-6.5 rounded-full bg-gradient-to-b from-[#fed7aa] via-[#f97316] to-[#7c2d12] border border-[#ffedd5]/80 shadow-[0_4px_12px_rgba(249,115,22,0.4),inset_0_1px_2px_rgba(255,255,255,0.7)] flex items-center justify-center text-[11.5px] font-black text-[#431407] tabular-nums"
+        className="w-7 h-7 rounded-full bg-gradient-to-b from-[#e6a360] via-[#bd6e2c] to-[#783e10] text-[#fff7ed] font-black text-[12px] flex items-center justify-center tabular-nums shadow-[0_2px_10px_rgba(189,110,44,0.28)]"
       >
         3
       </span>
     );
   }
   return (
-    <span className="w-6 h-6 rounded-md bg-white/[0.04] border border-white/[0.07] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center justify-center text-[11.5px] font-bold text-slate-300 tabular-nums">
+    <span className="w-7 h-7 flex items-center justify-center text-[13px] font-semibold text-slate-500 tabular-nums">
       {rank}
     </span>
   );
@@ -516,50 +516,41 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     <section
       aria-label="Top Trader Leaderboard"
       data-testid="leaderboard-panel"
-      className="relative h-full w-full bg-[#040508] text-[#f8fafc] flex flex-col overflow-hidden select-none"
+      className="relative h-full w-full bg-[#06080b] text-[#f8fafc] flex flex-col overflow-hidden select-none"
     >
-      {/* Layered obsidian-black ambient 3D color depth */}
+      {/* Subtle emerald atmospheric edge */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -top-24 -left-16 w-72 h-72 rounded-full bg-emerald-500/[0.11] blur-3xl"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute top-28 -right-20 w-72 h-72 rounded-full bg-cyan-500/[0.10] blur-3xl"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute bottom-10 -left-16 w-64 h-64 rounded-full bg-violet-500/[0.09] blur-3xl"
+        className="pointer-events-none absolute -top-24 -right-16 w-64 h-64 rounded-full bg-emerald-500/[0.08] blur-3xl"
       />
 
-      {/* 3D Sculpted Header */}
-      <div className="relative z-10 px-4 sm:px-5 pt-4 pb-3 flex items-start justify-between gap-2 shrink-0 border-b border-white/[0.07] bg-gradient-to-b from-[#0d111a]/95 via-[#080a10]/90 to-transparent">
+      {/* Clean Header */}
+      <div className="relative z-10 px-4 sm:px-5 pt-4 pb-3 flex items-start justify-between gap-2 shrink-0 border-b border-white/[0.07] bg-[#080b0f]/95">
         <div className="flex items-start gap-2.5 sm:gap-3 min-w-0">
           <button
             type="button"
             onClick={onClose}
             aria-label="Back to chart"
-            className="mt-0.5 w-8 h-8 rounded-full bg-gradient-to-b from-[#1f2738] to-[#0d1119] border border-white/[0.12] border-t-white/[0.24] shadow-[0_6px_14px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.18)] text-slate-200 hover:text-[#f8fafc] hover:brightness-110 active:translate-y-[1px] flex items-center justify-center transition-all cursor-pointer shrink-0"
+            className="mt-0.5 w-8 h-8 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
           >
             <ChevronLeft className="w-4 h-4" aria-hidden="true" />
           </button>
           <div className="min-w-0">
             <h2
-              className="text-[18px] sm:text-[19px] font-extrabold text-[#f8fafc] leading-tight tracking-tight truncate drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)]"
+              className="text-[18px] sm:text-[19px] font-bold text-[#f8fafc] leading-tight tracking-tight truncate"
               style={{ fontFamily: 'var(--font-display)' }}
             >
               Top Trader Leaderboard
             </h2>
-            <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-              <p className="text-[12px] font-medium text-slate-400 leading-tight whitespace-nowrap shrink-0">
-                of the Day ($0 start)
-              </p>
+            <div className="flex items-center gap-2 mt-1 text-[12px] text-slate-400">
+              <span className="whitespace-nowrap">Daily Live Profit</span>
+              <span aria-hidden="true">·</span>
               <span
                 data-testid="leaderboard-reset-timer"
                 title="Resets & refreshes to $0.00 automatically every 24 hours (00:00 UTC) for Live Real Accounts"
-                className="inline-flex items-center gap-1.5 text-[10.5px] font-bold font-mono tabular-nums text-[#34f5a8] bg-gradient-to-b from-[#0a2920] to-[#061612] border border-emerald-400/35 border-t-emerald-300/50 shadow-[0_3px_10px_rgba(0,230,118,0.18),inset_0_1px_0_rgba(167,243,208,0.2)] px-2 py-0.5 rounded-md whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 font-mono tabular-nums text-[#18e989] whitespace-nowrap"
               >
-                <Clock className="w-3 h-3 shrink-0 text-cyan-300" aria-hidden="true" />
+                <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
                 {resetCountdownText}
               </span>
             </div>
@@ -570,53 +561,52 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close leaderboard"
-          className="w-8 h-8 rounded-lg bg-gradient-to-b from-[#171d2a] to-[#0c1017] border border-white/[0.1] border-t-white/[0.18] shadow-[0_4px_10px_rgba(0,0,0,0.8)] text-slate-400 hover:text-[#f8fafc] hover:brightness-110 active:translate-y-[1px] flex items-center justify-center transition-all cursor-pointer shrink-0"
+          className="w-8 h-8 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-slate-400 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
         >
           <X className="w-4 h-4" aria-hidden="true" />
         </button>
       </div>
 
-      {/* 3D Hero User Card & Interactive Rating Guide */}
+      {/* Current User Summary Strip */}
       <div className="relative z-10 px-4 sm:px-5 pt-3.5 pb-3 space-y-2.5 shrink-0">
         <div
           data-testid="leaderboard-user-card"
-          className="relative overflow-hidden rounded-2xl bg-gradient-to-b from-[#141a27] via-[#0b0f17] to-[#06080d] border border-white/[0.11] border-t-white/[0.22] shadow-[0_14px_30px_-8px_rgba(0,0,0,0.95),0_0_28px_-12px_rgba(16,185,129,0.28),inset_0_1px_0_rgba(255,255,255,0.12)] px-4 py-3.5"
+          className="relative overflow-hidden rounded-xl bg-[#0c1015] border border-white/[0.09] px-4 py-3.5"
         >
-          {/* Iridescent 3D top prism edge */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-violet-500 opacity-90"
+            className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-gradient-to-r from-[#00e676] via-emerald-400/60 to-transparent"
           />
 
           <div className="flex items-center justify-between gap-2.5">
             <div className="flex items-center gap-3 min-w-0">
               <CountryFlagCircle code={userCountry} className="w-8 h-8" />
-              <span className="text-[14.5px] font-bold text-[#f8fafc] tracking-tight truncate">
-                {userCode}
-              </span>
+              <div className="min-w-0">
+                <div className="text-[14px] font-bold text-[#f8fafc] tracking-tight truncate">
+                  {userCode}
+                </div>
+                <div className="text-[11px] text-slate-400">Your daily rank</div>
+              </div>
             </div>
-            <span
-              data-testid="leaderboard-user-live-pnl"
-              className={`text-[15.5px] font-extrabold font-mono tabular-nums shrink-0 ${
-                userProfit >= 0
-                  ? 'text-[#18f294] drop-shadow-[0_0_10px_rgba(24,242,148,0.38)]'
-                  : 'text-[#ff5376] drop-shadow-[0_0_10px_rgba(255,83,118,0.35)]'
-              }`}
-            >
-              {userProfit > 0 ? `+${formatCurrency(userProfit)}` : formatCurrency(userProfit)}
-            </span>
-          </div>
-
-          <div className="border-t border-white/[0.08] my-3" />
-
-          <div className="flex items-center justify-between text-[12.5px]">
-            <span className="text-slate-400 font-medium">Your position:</span>
-            <span
-              data-testid="leaderboard-user-position"
-              className="font-extrabold text-[#f8fafc] font-mono tabular-nums px-2.5 py-0.5 rounded-md bg-gradient-to-b from-[#1a2233] to-[#0e131e] border border-cyan-400/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
-            >
-              {userPositionText}
-            </span>
+            <div className="text-right shrink-0">
+              <div
+                data-testid="leaderboard-user-live-pnl"
+                className={`text-[15px] font-bold font-mono tabular-nums ${
+                  userProfit >= 0 ? 'text-[#17f084]' : 'text-[#ff5376]'
+                }`}
+              >
+                {userProfit > 0 ? `+${formatCurrency(userProfit)}` : formatCurrency(userProfit)}
+              </div>
+              <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+                Position{' '}
+                <span
+                  data-testid="leaderboard-user-position"
+                  className="text-white font-semibold"
+                >
+                  {userPositionText}
+                </span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -626,29 +616,9 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
             onClick={() => setShowRatingInfo((prev) => !prev)}
             aria-expanded={showRatingInfo}
             data-testid="leaderboard-rating-toggle"
-            className="w-full bg-gradient-to-b from-[#18294d] via-[#101c36] to-[#091122] hover:brightness-110 active:translate-y-[1px] border border-sky-400/28 border-t-sky-300/45 shadow-[0_8px_18px_rgba(0,0,0,0.85),0_0_20px_-10px_rgba(56,189,248,0.4),inset_0_1px_0_rgba(186,230,253,0.22)] rounded-xl px-4 py-2.5 flex items-center justify-center gap-2.5 transition-all cursor-pointer whitespace-nowrap shrink-0"
+            className="w-full bg-[#0d1218] hover:bg-[#121821] border border-white/[0.08] rounded-xl px-4 py-2 flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            {/* 3D Colorful Podium Bar SVG */}
-            <svg viewBox="0 0 24 20" className="w-5 h-4 shrink-0 drop-shadow-[0_2px_4px_rgba(0,0,0,0.7)]" aria-hidden="true">
-              <defs>
-                <linearGradient id="lb-bar-1" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#67e8f9" />
-                  <stop offset="100%" stopColor="#0284c7" />
-                </linearGradient>
-                <linearGradient id="lb-bar-2" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#fde047" />
-                  <stop offset="100%" stopColor="#d97706" />
-                </linearGradient>
-                <linearGradient id="lb-bar-3" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#6ee7b7" />
-                  <stop offset="100%" stopColor="#059669" />
-                </linearGradient>
-              </defs>
-              <rect x="2" y="9" width="5" height="9" rx="1.2" fill="url(#lb-bar-1)" />
-              <rect x="9.5" y="2.5" width="5" height="15.5" rx="1.2" fill="url(#lb-bar-2)" />
-              <rect x="17" y="11" width="5" height="7" rx="1.2" fill="url(#lb-bar-3)" />
-            </svg>
-            <span className="text-[13px] font-bold text-sky-300 whitespace-nowrap shrink-0">
+            <span className="text-[12.5px] font-semibold text-emerald-300 whitespace-nowrap shrink-0">
               How does this rating work?
             </span>
           </button>
@@ -656,7 +626,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
           {showRatingInfo && (
             <div
               data-testid="leaderboard-rating-info"
-              className="mt-2 bg-gradient-to-b from-[#111827] to-[#090d16] border border-sky-400/20 shadow-[0_8px_18px_rgba(0,0,0,0.85)] rounded-xl px-4 py-3 text-xs text-slate-300 leading-relaxed"
+              className="mt-2 bg-[#0c1016] border border-white/[0.08] rounded-xl px-4 py-3 text-xs text-slate-300 leading-relaxed"
             >
               Every 24-hour cycle starts from <strong className="text-[#f8fafc]">$0.00</strong>. Live
               Real Account traders who earn the highest net daily profit appear from{' '}
@@ -666,89 +636,85 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         </div>
       </div>
 
-      {/* Scrollable 3D Floating Cards List */}
+      {/* Sleek Divider-Separated Rankings List */}
       <div
         data-testid="leaderboard-rows"
-        className="relative z-10 flex-1 min-h-0 overflow-y-auto px-4 sm:px-5 pb-4 pt-0.5 space-y-2"
+        className="relative z-10 flex-1 min-h-0 overflow-y-auto px-4 sm:px-5 pb-4 pt-0.5"
       >
-        {topProfitEntries.length === 0 && (
+        {topProfitEntries.length === 0 ? (
           <div
             data-testid="leaderboard-empty-state"
-            className="py-8 px-4 text-center rounded-2xl border border-dashed border-white/[0.12] bg-gradient-to-b from-[#10141f] to-[#07090e] shadow-inner mt-1"
+            className="py-8 px-4 text-center rounded-xl border border-dashed border-white/[0.1] bg-[#0a0d12] mt-1"
           >
-            <p className="text-sm font-bold text-[#f8fafc]">Fresh 24h cycle ($0.00 start)</p>
+            <p className="text-sm font-semibold text-[#f8fafc]">Fresh 24h cycle ($0.00 start)</p>
             <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
               No profitable Live Real Account trades yet in this 24-hour window. Close a winning
               Live trade to rank #1 with your trader name.
             </p>
           </div>
+        ) : (
+          <div className="rounded-xl border border-white/[0.08] bg-[#080b0e] overflow-hidden divide-y divide-white/[0.06]">
+            {topProfitEntries.map((entry) => {
+              const isTop1 = entry.displayRank === 1;
+              const isTop2 = entry.displayRank === 2;
+              const isTop3 = entry.displayRank === 3;
+
+              let rowBg = 'hover:bg-white/[0.025]';
+              if (isTop1) {
+                rowBg = 'bg-gradient-to-r from-[#f59e0b]/[0.11] via-[#f59e0b]/[0.03] to-transparent hover:from-[#f59e0b]/[0.15]';
+              } else if (isTop2) {
+                rowBg = 'bg-gradient-to-r from-slate-300/[0.08] via-slate-300/[0.02] to-transparent hover:from-slate-300/[0.11]';
+              } else if (isTop3) {
+                rowBg = 'bg-gradient-to-r from-orange-500/[0.09] via-orange-500/[0.02] to-transparent hover:from-orange-500/[0.12]';
+              }
+              if (entry.isCurrentUser) {
+                rowBg = 'bg-gradient-to-r from-emerald-500/[0.14] via-emerald-500/[0.05] to-transparent hover:from-emerald-500/[0.18]';
+              }
+
+              return (
+                <div
+                  key={`${entry.displayRank}-${entry.traderName}`}
+                  data-testid={`leaderboard-row-${entry.displayRank}`}
+                  className={`px-3 sm:px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${rowBg}`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="w-7 flex items-center justify-center shrink-0">
+                      <RankBadge rank={entry.displayRank} />
+                    </div>
+
+                    <div className="relative shrink-0">
+                      <div className="[&>div]:w-9 [&>div]:h-9 [&>div]:text-[11px] [&>div]:ring-1 [&>div]:ring-white/[0.14]">
+                        <TraderAvatar name={entry.traderName} isCurrentUser={entry.isCurrentUser} />
+                      </div>
+                      <span className="absolute -bottom-0.5 -right-0.5 rounded-full ring-[1.5px] ring-[#080b0e]">
+                        <CountryFlagCircle code={entry.country} className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className="text-[13.5px] font-semibold text-[#f8fafc] truncate tracking-tight">
+                        {entry.traderName}
+                      </span>
+                      {entry.isCurrentUser && (
+                        <span className="text-[10.5px] font-semibold text-emerald-300 shrink-0">
+                          You
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <span
+                    className={`text-[13.5px] sm:text-[14px] font-bold font-mono tabular-nums shrink-0 ${
+                      isTop1 ? 'text-[#24fa96]' : 'text-[#17e883]'
+                    }`}
+                  >
+                    {formatLeaderboardProfit(entry.netProfit)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         )}
-
-        {topProfitEntries.map((entry) => {
-          const isTop1 = entry.displayRank === 1;
-          const isTop2 = entry.displayRank === 2;
-          const isTop3 = entry.displayRank === 3;
-
-          let cardSurface =
-            'bg-gradient-to-b from-[#111520] via-[#0b0e15] to-[#07090e] border border-white/[0.08] border-t-white/[0.14] shadow-[0_6px_14px_rgba(0,0,0,0.75)] hover:border-white/[0.18]';
-
-          if (isTop1) {
-            cardSurface =
-              'bg-gradient-to-r from-[#291e07] via-[#151109] to-[#080a0f] border border-amber-400/45 border-t-amber-200/55 shadow-[0_10px_22px_-6px_rgba(245,158,11,0.34),inset_0_1px_0_rgba(254,240,138,0.28)]';
-          } else if (isTop2) {
-            cardSurface =
-              'bg-gradient-to-r from-[#0d202e] via-[#0c131d] to-[#080a0f] border border-cyan-400/38 border-t-cyan-200/45 shadow-[0_8px_18px_-6px_rgba(34,211,238,0.26),inset_0_1px_0_rgba(207,250,254,0.22)]';
-          } else if (isTop3) {
-            cardSurface =
-              'bg-gradient-to-r from-[#27140b] via-[#140e0d] to-[#080a0f] border border-orange-400/38 border-t-orange-200/45 shadow-[0_8px_18px_-6px_rgba(249,115,22,0.26),inset_0_1px_0_rgba(254,215,170,0.22)]';
-          }
-
-          if (entry.isCurrentUser) {
-            cardSurface =
-              'bg-gradient-to-r from-[#072b20] via-[#091b1a] to-[#070a0f] border border-emerald-400/55 border-t-emerald-200/60 shadow-[0_10px_22px_-6px_rgba(24,242,148,0.34),inset_0_1px_0_rgba(167,243,208,0.25)]';
-          }
-
-          const profitClass = isTop1
-            ? 'text-[#34f5a8] drop-shadow-[0_0_8px_rgba(52,245,168,0.45)]'
-            : 'text-[#18f294]';
-
-          return (
-            <div
-              key={`${entry.displayRank}-${entry.traderName}`}
-              data-testid={`leaderboard-row-${entry.displayRank}`}
-              className={`py-2.5 px-3 rounded-xl flex items-center justify-between gap-2.5 transition-all ${cardSurface}`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                <div className="w-7 flex items-center justify-center shrink-0">
-                  <RankBadge rank={entry.displayRank} />
-                </div>
-
-                <div className="flex items-center -space-x-2 shrink-0">
-                  <CountryFlagCircle code={entry.country} />
-                  <TraderAvatar name={entry.traderName} isCurrentUser={entry.isCurrentUser} />
-                </div>
-
-                <div className="text-[13.5px] font-bold text-[#f8fafc] truncate flex items-center gap-1.5 min-w-0">
-                  <span className="truncate">{entry.traderName}</span>
-                  {isTop1 && (
-                    <span
-                      className="text-amber-300 text-xs shrink-0 drop-shadow-[0_0_6px_rgba(251,191,36,0.8)]"
-                      aria-hidden="true"
-                    >
-                      ⚡
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <span
-                className={`text-[13.5px] sm:text-[14px] font-extrabold font-mono tabular-nums shrink-0 ${profitClass}`}
-              >
-                {formatLeaderboardProfit(entry.netProfit)}
-              </span>
-            </div>
-          );
-        })}
       </div>
     </section>
   );

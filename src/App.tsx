@@ -7045,6 +7045,8 @@ export default function App() {
         initialMode={authMode}
         language={platformSettings.language}
         savedAccounts={savedAccounts}
+        paymentMethods={paymentMethods}
+        topPayoutPercent={Math.max(92, ...Object.values(payouts))}
         onChangeLanguage={(language) => updatePlatformSettings({ language })}
         onEnterDemo={() => {
           setDemoAccessGranted(true);
