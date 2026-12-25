@@ -716,6 +716,126 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
       }),
       true
     );
+
+    // Reject stale duplicate row with fewer trades even if heartbeat bumped updatedAtMs
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: {
+          uid: 'dup-uid',
+          balance: 97,
+          wins: 1,
+          losses: 1,
+          totalProfit: -3,
+          updatedAtMs: 99_000,
+        },
+        prevDoc: {
+          uid: 'u1',
+          balance: 218,
+          wins: 2,
+          losses: 1,
+          totalProfit: 18,
+          updatedAtMs: 60_000,
+        },
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 60_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+
+    // Reject stale $180 snapshot with fewer settled trades after two $10 wins took $200 -> $218
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: {
+          uid: 'u1',
+          balance: 180,
+          wins: 0,
+          losses: 0,
+          totalProfit: 0,
+          updatedAtMs: 65_000,
+        },
+        prevDoc: {
+          uid: 'u1',
+          balance: 218,
+          wins: 2,
+          losses: 0,
+          totalProfit: 18,
+          updatedAtMs: 60_000,
+        },
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 60_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+
+    // Reject un-timestamped snapshot once a confirmed cloud timestamp exists
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: {
+          uid: 'u1',
+          balance: 97,
+          wins: 2,
+          losses: 0,
+          totalProfit: 18,
+          updatedAtMs: 0,
+        },
+        prevDoc: {
+          uid: 'u1',
+          balance: 218,
+          wins: 2,
+          losses: 0,
+          totalProfit: 18,
+          updatedAtMs: 60_000,
+        },
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 60_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      false
+    );
+
+    // Accept legitimate admin balance adjustment (same trade count, strictly newer timestamp)
+    assert.equal(
+      shouldAcceptRealtimeProfileSnapshot({
+        incoming: {
+          uid: 'u1',
+          balance: 518,
+          wins: 2,
+          losses: 0,
+          totalProfit: 18,
+          updatedAtMs: 62_000,
+        },
+        prevDoc: {
+          uid: 'u1',
+          balance: 218,
+          wins: 2,
+          losses: 0,
+          totalProfit: 18,
+          updatedAtMs: 60_000,
+        },
+        hasPendingCloudOpen: false,
+        hasPendingCloudSettlement: false,
+        isSettling: false,
+        lastLocalMutationAtMs: 0,
+        lastConfirmedCloudUpdatedAtMs: 60_000,
+        isLoggedOut: false,
+        hasCurrentUser: true,
+      }),
+      true
+    );
   });
 });
 

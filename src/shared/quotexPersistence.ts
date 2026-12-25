@@ -331,8 +331,7 @@ export function shouldAcceptRealtimeProfileSnapshot(params: {
 
   if (
     lastConfirmedCloudUpdatedAtMs > 0 &&
-    incomingUpdatedAt > 0 &&
-    incomingUpdatedAt < lastConfirmedCloudUpdatedAtMs
+    (incomingUpdatedAt === 0 || incomingUpdatedAt < lastConfirmedCloudUpdatedAtMs)
   ) {
     return false;
   }
@@ -345,16 +344,21 @@ export function shouldAcceptRealtimeProfileSnapshot(params: {
     incoming.totalProfit === 0 &&
     (prevDoc.balance > 0 || prevDoc.wins > 0 || prevDoc.losses > 0 || prevDoc.totalProfit !== 0);
 
-  const hasStaleLowerTradeCount =
+  const prevTradeCount = prevDoc !== null ? prevDoc.wins + prevDoc.losses : 0;
+  const incomingTradeCount = incoming.wins + incoming.losses;
+  const hasStaleLowerTradeCount = prevDoc !== null && incomingTradeCount < prevTradeCount;
+
+  const isStaleDifferentUid =
     prevDoc !== null &&
-    incoming.wins + incoming.losses < prevDoc.wins + prevDoc.losses &&
+    prevDoc.uid !== incoming.uid &&
+    incomingTradeCount === prevTradeCount &&
     incomingUpdatedAt <= (prevDoc.updatedAtMs ?? 0);
 
   const isOlderThanLocalMutation =
     lastLocalMutationAtMs > 0 &&
     (incomingUpdatedAt === 0 || incomingUpdatedAt + 2_000 < lastLocalMutationAtMs);
 
-  if (isEmptySwitchDoc || hasStaleLowerTradeCount || isOlderThanLocalMutation) {
+  if (isEmptySwitchDoc || hasStaleLowerTradeCount || isStaleDifferentUid || isOlderThanLocalMutation) {
     return false;
   }
 
