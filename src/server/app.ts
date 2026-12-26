@@ -202,6 +202,8 @@ import {
 } from './platformStore.ts';
 import {
   applyWalletDeltaInSupabaseRest,
+  auditUserBalanceInSupabaseRest,
+  cleanupStalePendingTradesInSupabaseRest,
   deletePaymentMethodFromSupabaseRest,
   ensureUserProfileInSupabaseRest,
   extractCleanKycSubmissionFromProfileRow,
@@ -4505,8 +4507,14 @@ export async function createBrokerApp(
         displayName: ctx.user.fullName,
         country: ctx.user.country,
         idempotencyKey: withdrawIdempotencyKey,
-      }).catch(() => ({ ok: false as const }));
+      }).catch(() => ({ ok: false as const, reason: undefined as string | undefined, error: undefined as string | undefined }));
       if (!deltaRes || !deltaRes.ok) {
+        if (deltaRes && deltaRes.reason === 'INSUFFICIENT_BALANCE') {
+          res.status(400).json({
+            error: 'Insufficient Live balance for this withdrawal amount.',
+          });
+          return;
+        }
         res.status(502).json({
           error: 'Could not deduct balance in database. Please try again shortly.',
         });
@@ -5529,6 +5537,46 @@ export async function createBrokerApp(
   app.get('/api/admin/traders', requireAdmin, async (_req, res) => {
     await hydratePlatformFromCloud();
     res.json({ traders: getAdminRegisteredTraders() });
+  });
+
+  app.get('/api/admin/audit-balance', requireAdmin, async (req, res) => {
+    const rawUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+    const rawEmail = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+    if (!rawUserId && !rawEmail) {
+      res.status(400).json({ error: 'Provide userId or email query parameter.' });
+      return;
+    }
+    if (rawUserId.length > 128 || rawEmail.length > 180) {
+      res.status(400).json({ error: 'Invalid query parameter length.' });
+      return;
+    }
+    const result = await auditUserBalanceInSupabaseRest({
+      uid: rawUserId || undefined,
+      email: rawEmail || undefined,
+    });
+    if (!result.ok) {
+      res.status(404).json({ ok: false, error: result.error || 'Balance audit failed.' });
+      return;
+    }
+    res.json({ ok: true, audit: result.audit });
+  });
+
+  app.post('/api/admin/cleanup-pending-trades', requireAdmin, async (req, res) => {
+    const rawUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    if (rawUserId.length > 128) {
+      res.status(400).json({ error: 'Invalid userId.' });
+      return;
+    }
+    const result = await cleanupStalePendingTradesInSupabaseRest(rawUserId || undefined);
+    if (!result.ok) {
+      res.status(502).json({ ok: false, error: result.error || 'Pending trade cleanup failed.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      profilesCleaned: result.profilesCleaned ?? 0,
+      openedTradesMarkedSettled: result.openedTradesMarkedSettled ?? 0,
+    });
   });
 
   app.post('/api/admin/traders/:id/kyc', requireAdmin, async (req, res) => {

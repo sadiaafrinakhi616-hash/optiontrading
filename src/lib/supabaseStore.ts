@@ -1258,13 +1258,17 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
   displayName?: string;
   country?: string;
   idempotencyKey?: string;
-}): Promise<{ ok: boolean; newBalance: number | null; error?: string }> {
+}): Promise<{ ok: boolean; newBalance: number | null; reason?: string; error?: string }> {
   const client = getSupabaseClient();
   if (!client || !params.uid.trim()) {
     return { ok: false, newBalance: null, error: 'Supabase client is not configured.' };
   }
 
-  const delta = roundUsd(Number(params.deltaUsd) || 0);
+  const rawDelta = Number(params.deltaUsd);
+  if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) > 10_000_000) {
+    return { ok: false, newBalance: null, reason: 'INVALID_AMOUNT', error: 'Wallet delta is out of allowed bounds.' };
+  }
+  const delta = roundUsd(rawDelta);
   const cleanEmail = normalizeEmail(params.email);
   const cleanName = (params.displayName || 'Trader').trim().slice(0, 80) || 'Trader';
   const cleanCountry = (params.country || 'BD').trim().slice(0, 60) || 'BD';
@@ -1296,11 +1300,30 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
       rpcData = fallback.data;
       rpcErr = fallback.error;
     }
-    if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as { ok?: unknown }).ok === true) {
-      return {
-        ok: true,
-        newBalance: roundUsd(Math.max(0, toNum((rpcData as { new_balance?: unknown }).new_balance, 0))),
-      };
+    if (!rpcErr && rpcData && typeof rpcData === 'object') {
+      const parsed = rpcData as { ok?: unknown; new_balance?: unknown; reason?: unknown; error?: unknown };
+      if (parsed.ok === true) {
+        return {
+          ok: true,
+          newBalance: roundUsd(Math.max(0, toNum(parsed.new_balance, 0))),
+        };
+      }
+      if (
+        parsed.ok === false &&
+        (parsed.reason === 'INSUFFICIENT_BALANCE' || parsed.reason === 'INVALID_AMOUNT')
+      ) {
+        return {
+          ok: false,
+          newBalance: null,
+          reason: String(parsed.reason),
+          error:
+            typeof parsed.error === 'string' && parsed.error
+              ? parsed.error
+              : parsed.reason === 'INSUFFICIENT_BALANCE'
+                ? 'Insufficient Live balance for this debit.'
+                : 'Wallet delta is out of allowed bounds.',
+        };
+      }
     }
     if (rpcErr) {
       lastError = `${rpcErr.code ? `[${rpcErr.code}] ` : ''}${rpcErr.message}`;
@@ -1377,6 +1400,14 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
       const rawPrevLiveValue = existing.live_balance;
       const rawPrevLive = toNum(rawPrevLiveValue, 0);
       const baseBalance = roundUsd(Math.max(0, rawPrevLive));
+      if (delta < 0 && baseBalance + delta < -0.001) {
+        return {
+          ok: false,
+          newBalance: null,
+          reason: 'INSUFFICIENT_BALANCE',
+          error: 'Insufficient Live balance for this debit.',
+        };
+      }
       const nextBalance = roundUsd(Math.max(0, baseBalance + delta));
       const updatePayload: Record<string, unknown> = {
         live_balance: nextBalance,
@@ -1384,7 +1415,8 @@ export async function applyWalletDeltaToSupabaseUserDetailed(params: {
         updated_at: new Date().toISOString(),
       };
       if (cleanKey && !useCoreProfileColumnsOnly) {
-        updatePayload.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
+        const deduped = Array.from(new Set([...existingKeys, cleanKey]));
+        updatePayload.applied_wallet_keys = deduped.slice(-200);
       }
 
       // Optimistic concurrency guard prevents concurrent deposit/withdraw/trade updates from overwriting each other
@@ -4997,3 +5029,59 @@ export function subscribeAdminAffiliateAttributionsFromSupabase(
     10_000
   );
 }
+
+export async function auditUserBalanceInSupabase(params: {
+  uid?: string;
+  email?: string;
+}): Promise<{ ok: boolean; audit?: Record<string, unknown>; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase client is not configured.' };
+  const cleanId = (params.uid ?? '').trim() || null;
+  const cleanEmail = normalizeEmail(params.email) ?? null;
+  if (!cleanId && !cleanEmail) {
+    return { ok: false, error: 'Missing user id or email.' };
+  }
+  try {
+    const { data, error } = await client.rpc('reconcile_user_balance_audit', {
+      p_user_id: cleanId,
+      p_email: cleanEmail,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    const parsed = data as Record<string, unknown> | null;
+    if (!parsed || parsed.ok !== true) {
+      return { ok: false, error: (parsed?.error as string) || 'Balance audit failed.' };
+    }
+    return { ok: true, audit: parsed };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function cleanupStalePendingTradesInSupabase(
+  uid?: string
+): Promise<{ ok: boolean; profilesCleaned?: number; openedTradesMarkedSettled?: number; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Supabase client is not configured.' };
+  try {
+    const { data, error } = await client.rpc('cleanup_stale_pending_trades', {
+      p_user_id: (uid ?? '').trim() || null,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    const parsed = data as Record<string, unknown> | null;
+    if (!parsed || parsed.ok !== true) {
+      return { ok: false, error: 'Cleanup failed.' };
+    }
+    return {
+      ok: true,
+      profilesCleaned: toNum(parsed.profiles_cleaned, 0),
+      openedTradesMarkedSettled: toNum(parsed.opened_trades_marked_settled, 0),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+

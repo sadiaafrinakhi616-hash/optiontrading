@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   country text NOT NULL DEFAULT 'BD',
   phone text NOT NULL DEFAULT '',
   date_of_birth text NOT NULL DEFAULT '',
+  avatar_url text,
   password_hash text NOT NULL DEFAULT '',
   kyc_status text NOT NULL DEFAULT 'UNVERIFIED',
   kyc_submission jsonb,
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 );
 
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'user';
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS avatar_url text;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '';
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS opened_trade_ids jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS applied_wallet_keys jsonb NOT NULL DEFAULT '[]'::jsonb;
@@ -40,6 +42,7 @@ ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_seen_at bigint NOT NUL
 CREATE INDEX IF NOT EXISTS idx_profiles_email ON public.profiles (email);
 CREATE INDEX IF NOT EXISTS idx_profiles_updated_at ON public.profiles (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_profiles_last_seen_at ON public.profiles (last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_profiles_live_balance ON public.profiles (live_balance DESC);
 
 -- 2. Immutable Settled Trades
 CREATE TABLE IF NOT EXISTS public.trades (
@@ -65,6 +68,48 @@ CREATE TABLE IF NOT EXISTS public.trades (
 CREATE INDEX IF NOT EXISTS idx_trades_user_settled ON public.trades (user_id, settled_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trades_user_created ON public.trades (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trades_email ON public.trades (email);
+
+-- 2b. Permanent Open-Trade Lock Table (never truncates at 100 entries)
+CREATE TABLE IF NOT EXISTS public.opened_trades (
+  trade_id text PRIMARY KEY,
+  user_id text NOT NULL,
+  amount numeric NOT NULL CHECK (amount > 0),
+  status text NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'SETTLED', 'CANCELLED')),
+  created_at_ms bigint NOT NULL,
+  settled_at_ms bigint,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_opened_trades_user_status ON public.opened_trades (user_id, status, created_at_ms DESC);
+
+-- 2c. Immutable Append-Only Wallet & Trade Audit Ledger (permanent idempotency + audit trail)
+CREATE TABLE IF NOT EXISTS public.wallet_ledger (
+  id text PRIMARY KEY,
+  idempotency_key text UNIQUE,
+  user_id text NOT NULL,
+  entry_type text NOT NULL CHECK (
+    entry_type IN (
+      'OPEN_TRADE',
+      'SETTLE_WIN',
+      'SETTLE_LOSS',
+      'SETTLE_DRAW',
+      'DEPOSIT',
+      'WITHDRAWAL',
+      'WITHDRAWAL_REFUND',
+      'ADMIN_ADJUST'
+    )
+  ),
+  delta numeric NOT NULL,
+  balance_before numeric NOT NULL CHECK (balance_before >= 0),
+  balance_after numeric NOT NULL CHECK (balance_after >= 0),
+  ref_id text,
+  note text,
+  created_at_ms bigint NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wallet_ledger_user_created ON public.wallet_ledger (user_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_wallet_ledger_ref_id ON public.wallet_ledger (ref_id);
 
 -- 3. UTC Daily Balances Summary
 CREATE TABLE IF NOT EXISTS public.daily_balances (
@@ -164,6 +209,7 @@ CREATE TABLE IF NOT EXISTS public.wallet_requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_wallet_requests_user ON public.wallet_requests (user_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_wallet_requests_status_created ON public.wallet_requests (status, created_at_ms DESC);
 
 -- 8. Broadcast Notifications & Promo Codes
 CREATE TABLE IF NOT EXISTS public.notifications (
@@ -206,6 +252,89 @@ CREATE TABLE IF NOT EXISTS public.affiliate_attributions (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- 9b. Idempotent Financial Integrity CHECK Constraints (NOT VALID so legacy rows never block migration, strictly enforced on all new writes)
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_profiles_live_balance_nonneg') THEN
+    ALTER TABLE public.profiles ADD CONSTRAINT chk_profiles_live_balance_nonneg CHECK (live_balance >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_profiles_demo_balance_nonneg') THEN
+    ALTER TABLE public.profiles ADD CONSTRAINT chk_profiles_demo_balance_nonneg CHECK (demo_balance >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_profiles_wins_nonneg') THEN
+    ALTER TABLE public.profiles ADD CONSTRAINT chk_profiles_wins_nonneg CHECK (wins >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_profiles_losses_nonneg') THEN
+    ALTER TABLE public.profiles ADD CONSTRAINT chk_profiles_losses_nonneg CHECK (losses >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_profiles_turnover_nonneg') THEN
+    ALTER TABLE public.profiles ADD CONSTRAINT chk_profiles_turnover_nonneg CHECK (total_turnover >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_trades_amount_pos') THEN
+    ALTER TABLE public.trades ADD CONSTRAINT chk_trades_amount_pos CHECK (amount > 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_trades_balance_after_nonneg') THEN
+    ALTER TABLE public.trades ADD CONSTRAINT chk_trades_balance_after_nonneg CHECK (balance_after >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_trades_payout_pos') THEN
+    ALTER TABLE public.trades ADD CONSTRAINT chk_trades_payout_pos CHECK (payout_percent > 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_wallet_requests_amount_pos') THEN
+    ALTER TABLE public.wallet_requests ADD CONSTRAINT chk_wallet_requests_amount_pos CHECK (amount > 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_daily_balances_opening_nonneg') THEN
+    ALTER TABLE public.daily_balances ADD CONSTRAINT chk_daily_balances_opening_nonneg CHECK (opening_balance >= 0) NOT VALID;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_daily_balances_closing_nonneg') THEN
+    ALTER TABLE public.daily_balances ADD CONSTRAINT chk_daily_balances_closing_nonneg CHECK (closing_balance >= 0) NOT VALID;
+  END IF;
+END $$;
+
+-- 9c. Immutability Triggers for Financial Records
+CREATE OR REPLACE FUNCTION public.prevent_immutable_row_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF TG_TABLE_NAME = 'wallet_ledger' THEN
+    IF OLD.user_id = '__connection_probe__' OR OLD.ref_id = '__probe__' THEN
+      RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+    END IF;
+    RAISE EXCEPTION 'wallet_ledger rows are immutable and cannot be modified or deleted';
+  END IF;
+
+  IF TG_TABLE_NAME = 'trades' THEN
+    IF TG_OP = 'DELETE' THEN
+      IF OLD.id = '__probe__' OR OLD.user_id = '__connection_probe__' THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'Settled trades are immutable and cannot be deleted';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+      IF NEW.user_id IS DISTINCT FROM OLD.user_id
+         OR NEW.amount IS DISTINCT FROM OLD.amount
+         OR NEW.pnl IS DISTINCT FROM OLD.pnl
+         OR NEW.result IS DISTINCT FROM OLD.result
+         OR NEW.balance_after IS DISTINCT FROM OLD.balance_after THEN
+        RAISE EXCEPTION 'Settled trade financial columns are immutable';
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_wallet_ledger_immutable ON public.wallet_ledger;
+CREATE TRIGGER trg_wallet_ledger_immutable
+  BEFORE UPDATE OR DELETE ON public.wallet_ledger
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_row_mutation();
+
+DROP TRIGGER IF EXISTS trg_trades_immutable ON public.trades;
+CREATE TRIGGER trg_trades_immutable
+  BEFORE UPDATE OR DELETE ON public.trades
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_row_mutation();
+
 -- 10. Atomic Live Trade Open, Settlement, Wallet & Session Sync RPC Functions
 DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric);
 DROP FUNCTION IF EXISTS public.open_live_trade_atomic(text, numeric, text, text, text, numeric, text);
@@ -240,9 +369,18 @@ DECLARE
   v_next_opened_ids jsonb;
   v_next_pending_trades jsonb;
   v_pending_trade_id text;
+  v_ledger_id text;
 BEGIN
   IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
     RETURN jsonb_build_object('ok', true, 'probe', true);
+  END IF;
+
+  IF p_amount IS NULL OR p_amount <= 0 OR p_amount > 1000000 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'INVALID_AMOUNT',
+      'error', 'Trade amount must be between 0.01 and 1,000,000.'
+    );
   END IF;
 
   v_target_user_id := trim(p_user_id);
@@ -250,7 +388,7 @@ BEGIN
   v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
   v_clean_email := NULLIF(lower(trim(coalesce(p_email, ''))), '');
   v_clean_trade_id := NULLIF(trim(coalesce(p_trade_id, '')), '');
-  v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
+  v_safe_amount := round(greatest(0.01, p_amount)::numeric, 2);
   v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
 
   SELECT * INTO v_profile
@@ -303,9 +441,11 @@ BEGIN
     END IF;
   END IF;
 
-  -- Idempotency guard: never deduct the same trade stake twice
+  -- Permanent idempotency guard: never deduct the same trade stake twice (even after 100+ trades)
   IF v_clean_trade_id IS NOT NULL THEN
-    IF EXISTS (SELECT 1 FROM public.trades WHERE id = v_clean_trade_id)
+    IF EXISTS (SELECT 1 FROM public.opened_trades WHERE trade_id = v_clean_trade_id)
+       OR EXISTS (SELECT 1 FROM public.trades WHERE id = v_clean_trade_id)
+       OR EXISTS (SELECT 1 FROM public.wallet_ledger WHERE idempotency_key = 'open:' || v_clean_trade_id)
        OR coalesce(v_profile.opened_trade_ids, '[]'::jsonb) @> jsonb_build_array(v_clean_trade_id)
        OR EXISTS (
          SELECT 1
@@ -331,6 +471,7 @@ BEGIN
      AND jsonb_array_length(coalesce(v_profile.opened_trade_ids, '[]'::jsonb)) = 0
      AND jsonb_array_length(coalesce(v_profile.applied_wallet_keys, '[]'::jsonb)) = 0
      AND NOT EXISTS (SELECT 1 FROM public.trades t WHERE t.user_id = v_target_user_id)
+     AND NOT EXISTS (SELECT 1 FROM public.opened_trades ot WHERE ot.user_id = v_target_user_id)
      AND coalesce(p_seed_balance, 0) > 0 THEN
     v_current_balance := round(p_seed_balance::numeric, 2);
   ELSE
@@ -348,15 +489,17 @@ BEGIN
   v_new_balance := round(greatest(0, v_current_balance - v_safe_amount)::numeric, 2);
 
   IF v_clean_trade_id IS NOT NULL THEN
-    SELECT coalesce(jsonb_agg(val ORDER BY ord), '[]'::jsonb)
+    -- Keep latest 200 distinct trade IDs for legacy clients (permanent lock lives in public.opened_trades)
+    SELECT coalesce(jsonb_agg(val ORDER BY max_ord), '[]'::jsonb)
     INTO v_next_opened_ids
     FROM (
-      SELECT val, ord
+      SELECT val, max(ord) AS max_ord
       FROM jsonb_array_elements(
         coalesce(v_profile.opened_trade_ids, '[]'::jsonb) || jsonb_build_array(v_clean_trade_id)
       ) WITH ORDINALITY AS t(val, ord)
-      ORDER BY ord DESC
-      LIMIT 100
+      GROUP BY val
+      ORDER BY max(ord) DESC
+      LIMIT 200
     ) sub;
   ELSE
     v_next_opened_ids := coalesce(v_profile.opened_trade_ids, '[]'::jsonb);
@@ -380,12 +523,16 @@ BEGIN
                 AND NOT EXISTS (
                   SELECT 1 FROM public.trades t WHERE t.id = (existing_elem->>'id')
                 )
+                AND NOT EXISTS (
+                  SELECT 1 FROM public.opened_trades ot
+                  WHERE ot.trade_id = (existing_elem->>'id') AND ot.status = 'SETTLED'
+                )
             ),
             '[]'::jsonb
           )
         ) WITH ORDINALITY AS t(elem, ord)
         ORDER BY ord ASC
-        LIMIT 30
+        LIMIT 50
       ) sub;
     END IF;
   END IF;
@@ -419,6 +566,30 @@ BEGIN
     updated_at = now()
   WHERE id = v_target_user_id
   RETURNING * INTO v_profile;
+
+  IF v_clean_trade_id IS NOT NULL THEN
+    INSERT INTO public.opened_trades (trade_id, user_id, amount, status, created_at_ms)
+    VALUES (v_clean_trade_id, v_target_user_id, v_safe_amount, 'OPEN', v_now_ms)
+    ON CONFLICT (trade_id) DO NOTHING;
+
+    v_ledger_id := 'led_open_' || v_clean_trade_id;
+    INSERT INTO public.wallet_ledger (
+      id, idempotency_key, user_id, entry_type, delta, balance_before, balance_after, ref_id, note, created_at_ms
+    )
+    VALUES (
+      v_ledger_id,
+      'open:' || v_clean_trade_id,
+      v_target_user_id,
+      'OPEN_TRADE',
+      -v_safe_amount,
+      v_current_balance,
+      v_new_balance,
+      v_clean_trade_id,
+      'Live trade stake locked',
+      v_now_ms
+    )
+    ON CONFLICT (idempotency_key) DO NOTHING;
+  END IF;
 
   RETURN jsonb_build_object(
     'ok', true,
@@ -455,9 +626,12 @@ SET search_path = public
 AS $$
 DECLARE
   v_existing_trade public.trades%ROWTYPE;
+  v_opened_row public.opened_trades%ROWTYPE;
+  v_has_opened_row boolean := false;
   v_profile public.profiles%ROWTYPE;
   v_daily public.daily_balances%ROWTYPE;
   v_target_user_id text;
+  v_clean_trade_id text;
   v_safe_amount numeric;
   v_safe_payout numeric;
   v_safe_entry numeric;
@@ -479,6 +653,8 @@ DECLARE
   v_effective_country text;
   v_clean_email text;
   v_was_inserted boolean := false;
+  v_actually_deducted boolean := true;
+  v_ledger_entry_type text;
 BEGIN
   IF coalesce(trim(p_user_id), '') = ''
      OR trim(p_user_id) = '__connection_probe__'
@@ -491,7 +667,16 @@ BEGIN
     );
   END IF;
 
+  IF p_amount IS NULL OR p_amount <= 0 OR p_amount > 1000000 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'INVALID_AMOUNT',
+      'error', 'Trade amount must be between 0.01 and 1,000,000.'
+    );
+  END IF;
+
   v_target_user_id := trim(p_user_id);
+  v_clean_trade_id := trim(p_trade_id);
   v_settled_ms := coalesce(NULLIF(p_settled_at, 0), floor(extract(epoch FROM now()) * 1000)::bigint);
   v_date_key := to_char((to_timestamp(v_settled_ms / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD');
   v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
@@ -522,15 +707,21 @@ BEGIN
   v_lb_id := v_date_key || '_' || v_target_user_id;
 
   -- Idempotency check (trade already settled -> never settle twice, but clean any stale pending entry)
-  SELECT * INTO v_existing_trade FROM public.trades WHERE id = trim(p_trade_id);
+  SELECT * INTO v_existing_trade FROM public.trades WHERE id = v_clean_trade_id;
   IF FOUND THEN
+    UPDATE public.opened_trades
+    SET status = 'SETTLED',
+        settled_at_ms = coalesce(settled_at_ms, v_settled_ms),
+        updated_at = now()
+    WHERE trade_id = v_clean_trade_id AND status <> 'SETTLED';
+
     IF v_profile.id IS NULL THEN
       SELECT * INTO v_profile FROM public.profiles WHERE id = v_existing_trade.user_id FOR UPDATE;
     END IF;
     IF v_profile.id IS NOT NULL AND EXISTS (
       SELECT 1
       FROM jsonb_array_elements(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) AS elem
-      WHERE elem->>'id' = trim(p_trade_id)
+      WHERE elem->>'id' = v_clean_trade_id
     ) THEN
       UPDATE public.profiles
       SET
@@ -538,7 +729,7 @@ BEGIN
           (
             SELECT jsonb_agg(elem)
             FROM jsonb_array_elements(coalesce(pending_live_trades, '[]'::jsonb)) AS elem
-            WHERE elem->>'id' IS DISTINCT FROM trim(p_trade_id)
+            WHERE elem->>'id' IS DISTINCT FROM v_clean_trade_id
           ),
           '[]'::jsonb
         ),
@@ -594,8 +785,27 @@ BEGIN
     END IF;
   END IF;
 
-  v_safe_amount := round(greatest(0.01, coalesce(p_amount, 0))::numeric, 2);
-  v_safe_payout := CASE WHEN coalesce(p_payout_percent, 0) > 0 THEN p_payout_percent ELSE 85 END;
+  -- Authoritatively verify whether stake was already deducted using database records
+  SELECT * INTO v_opened_row FROM public.opened_trades WHERE trade_id = v_clean_trade_id FOR UPDATE;
+  v_has_opened_row := FOUND;
+
+  IF v_has_opened_row AND v_opened_row.status = 'OPEN' THEN
+    v_actually_deducted := true;
+  ELSIF coalesce(v_profile.opened_trade_ids, '[]'::jsonb) @> jsonb_build_array(v_clean_trade_id) THEN
+    v_actually_deducted := true;
+  ELSIF EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) AS elem
+    WHERE elem->>'id' = v_clean_trade_id
+      AND coalesce(elem->>'stakeDeducted', 'true') <> 'false'
+  ) THEN
+    v_actually_deducted := true;
+  ELSE
+    v_actually_deducted := coalesce(p_stake_already_deducted, true);
+  END IF;
+
+  v_safe_amount := round(greatest(0.01, p_amount)::numeric, 2);
+  v_safe_payout := CASE WHEN coalesce(p_payout_percent, 0) > 0 THEN least(p_payout_percent, 500) ELSE 85 END;
   v_safe_entry := coalesce(p_entry_price, 1);
   v_safe_exit := coalesce(p_exit_price, v_safe_entry);
   v_direction := CASE WHEN upper(coalesce(p_direction, 'BUY')) IN ('SELL', 'DOWN') THEN 'SELL' ELSE 'BUY' END;
@@ -613,10 +823,9 @@ BEGIN
   END IF;
 
   -- Never overwrite a live_balance = 0 profile with p_seed_balance when stake was already deducted!
-  -- That would erroneously re-credit an all-in stake before adding WIN/DRAW return.
   IF v_was_inserted THEN
     v_base_balance := round(greatest(0, coalesce(v_profile.live_balance, p_seed_balance, 0))::numeric, 2);
-  ELSIF NOT coalesce(p_stake_already_deducted, true)
+  ELSIF NOT v_actually_deducted
      AND coalesce(v_profile.live_balance, 0) = 0
      AND coalesce(v_profile.ledger_updated_at, 0) = 0
      AND coalesce(v_profile.wins, 0) = 0
@@ -628,7 +837,7 @@ BEGIN
     v_base_balance := round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2);
   END IF;
 
-  IF coalesce(p_stake_already_deducted, true) THEN
+  IF v_actually_deducted THEN
     v_balance_delta := CASE
       WHEN v_result = 'WIN' THEN round((v_safe_amount + v_pnl)::numeric, 2)
       WHEN v_result = 'DRAW' THEN v_safe_amount
@@ -673,7 +882,7 @@ BEGIN
       (
         SELECT jsonb_agg(elem)
         FROM jsonb_array_elements(coalesce(pending_live_trades, '[]'::jsonb)) AS elem
-        WHERE elem->>'id' IS DISTINCT FROM trim(p_trade_id)
+        WHERE elem->>'id' IS DISTINCT FROM v_clean_trade_id
       ),
       '[]'::jsonb
     ),
@@ -688,7 +897,7 @@ BEGIN
     entry_price, exit_price, result, pnl, balance_after, opened_at, expires_at, settled_at
   )
   VALUES (
-    trim(p_trade_id),
+    v_clean_trade_id,
     v_target_user_id,
     v_clean_email,
     coalesce(NULLIF(trim(p_symbol), ''), 'EURUSD_OTC'),
@@ -709,8 +918,45 @@ BEGIN
   RETURNING * INTO v_existing_trade;
 
   IF v_existing_trade.id IS NULL THEN
-    SELECT * INTO v_existing_trade FROM public.trades WHERE id = trim(p_trade_id);
+    SELECT * INTO v_existing_trade FROM public.trades WHERE id = v_clean_trade_id;
   END IF;
+
+  INSERT INTO public.opened_trades (trade_id, user_id, amount, status, created_at_ms, settled_at_ms)
+  VALUES (
+    v_clean_trade_id,
+    v_target_user_id,
+    v_safe_amount,
+    'SETTLED',
+    coalesce(NULLIF(p_opened_at, 0), v_settled_ms),
+    v_settled_ms
+  )
+  ON CONFLICT (trade_id) DO UPDATE SET
+    status = 'SETTLED',
+    settled_at_ms = EXCLUDED.settled_at_ms,
+    updated_at = now();
+
+  v_ledger_entry_type := CASE
+    WHEN v_result = 'WIN' THEN 'SETTLE_WIN'
+    WHEN v_result = 'DRAW' THEN 'SETTLE_DRAW'
+    ELSE 'SETTLE_LOSS'
+  END;
+
+  INSERT INTO public.wallet_ledger (
+    id, idempotency_key, user_id, entry_type, delta, balance_before, balance_after, ref_id, note, created_at_ms
+  )
+  VALUES (
+    'led_settle_' || v_clean_trade_id,
+    'settle:' || v_clean_trade_id,
+    v_target_user_id,
+    v_ledger_entry_type,
+    v_balance_delta,
+    v_base_balance,
+    v_new_balance,
+    v_clean_trade_id,
+    v_result || ' trade settled',
+    v_settled_ms
+  )
+  ON CONFLICT (idempotency_key) DO NOTHING;
 
   INSERT INTO public.daily_balances (
     id, user_id, date_key, opening_balance, closing_balance, net_pnl, trades_count
@@ -763,6 +1009,7 @@ BEGIN
     'result', v_result,
     'pnl', v_pnl,
     'new_balance', v_new_balance,
+    'stake_deducted', v_actually_deducted,
     'profile', to_jsonb(v_profile),
     'trade', to_jsonb(v_existing_trade),
     'daily_balance', to_jsonb(v_daily)
@@ -792,13 +1039,24 @@ DECLARE
   v_clean_name text;
   v_clean_country text;
   v_clean_key text;
+  v_safe_delta numeric;
   v_base numeric;
   v_new numeric;
   v_now_ms bigint;
   v_next_keys jsonb;
+  v_entry_type text;
+  v_ledger_id text;
 BEGIN
   IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
     RETURN jsonb_build_object('ok', true, 'probe', true);
+  END IF;
+
+  IF p_delta IS NULL OR abs(p_delta) > 10000000 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'INVALID_AMOUNT',
+      'error', 'Wallet delta is out of allowed bounds.'
+    );
   END IF;
 
   v_target_user_id := trim(p_user_id);
@@ -806,7 +1064,15 @@ BEGIN
   v_clean_name := coalesce(NULLIF(trim(p_display_name), ''), 'Trader');
   v_clean_country := coalesce(NULLIF(trim(p_country), ''), 'BD');
   v_clean_key := NULLIF(trim(coalesce(p_idempotency_key, '')), '');
+  v_safe_delta := round(p_delta::numeric, 2);
   v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
+
+  v_entry_type := CASE
+    WHEN v_clean_key LIKE 'withdraw_debit:%' THEN 'WITHDRAWAL'
+    WHEN v_clean_key LIKE 'withdraw_reject_refund:%' OR v_clean_key LIKE 'refund:%' THEN 'WITHDRAWAL_REFUND'
+    WHEN v_clean_key LIKE 'deposit_approve:%' OR v_safe_delta > 0 THEN 'DEPOSIT'
+    ELSE 'ADMIN_ADJUST'
+  END;
 
   SELECT * INTO v_profile FROM public.profiles WHERE id = v_target_user_id FOR UPDATE;
   IF NOT FOUND AND v_clean_email IS NOT NULL THEN
@@ -824,6 +1090,15 @@ BEGIN
   END IF;
 
   IF NOT FOUND THEN
+    IF v_safe_delta < 0 THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'reason', 'INSUFFICIENT_BALANCE',
+        'current_balance', 0,
+        'error', 'Insufficient Live balance for this debit.'
+      );
+    END IF;
+
     INSERT INTO public.profiles (
       id, email, display_name, role, country, active_mode, demo_balance, live_balance, applied_wallet_keys, ledger_updated_at, last_seen_at
     )
@@ -835,7 +1110,7 @@ BEGIN
       v_clean_country,
       'LIVE',
       10000,
-      round(greatest(0, coalesce(p_delta, 0))::numeric, 2),
+      round(greatest(0, v_safe_delta)::numeric, 2),
       CASE WHEN v_clean_key IS NOT NULL THEN jsonb_build_array(v_clean_key) ELSE '[]'::jsonb END,
       v_now_ms,
       v_now_ms
@@ -850,6 +1125,26 @@ BEGIN
     LIMIT 1
     FOR UPDATE;
 
+    IF v_profile.id IS NOT NULL THEN
+      v_ledger_id := 'led_wal_' || coalesce(v_clean_key, v_target_user_id || '_' || v_now_ms::text || '_' || md5(random()::text));
+      INSERT INTO public.wallet_ledger (
+        id, idempotency_key, user_id, entry_type, delta, balance_before, balance_after, ref_id, note, created_at_ms
+      )
+      VALUES (
+        v_ledger_id,
+        v_clean_key,
+        v_profile.id,
+        v_entry_type,
+        v_safe_delta,
+        0,
+        round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2),
+        v_clean_key,
+        'Initial wallet ledger entry',
+        v_now_ms
+      )
+      ON CONFLICT (idempotency_key) DO NOTHING;
+    END IF;
+
     RETURN jsonb_build_object(
       'ok', true,
       'already_applied', false,
@@ -858,9 +1153,11 @@ BEGIN
     );
   END IF;
 
-  -- Idempotency guard: prevent duplicate deposit credits or duplicate withdrawal refunds
-  IF v_clean_key IS NOT NULL
-     AND coalesce(v_profile.applied_wallet_keys, '[]'::jsonb) @> jsonb_build_array(v_clean_key) THEN
+  -- Permanent idempotency guard: check immutable wallet_ledger FIRST, then applied_wallet_keys
+  IF v_clean_key IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM public.wallet_ledger WHERE idempotency_key = v_clean_key)
+    OR coalesce(v_profile.applied_wallet_keys, '[]'::jsonb) @> jsonb_build_array(v_clean_key)
+  ) THEN
     RETURN jsonb_build_object(
       'ok', true,
       'already_applied', true,
@@ -870,18 +1167,31 @@ BEGIN
   END IF;
 
   v_base := round(greatest(0, coalesce(v_profile.live_balance, 0))::numeric, 2);
-  v_new := round(greatest(0, v_base + coalesce(p_delta, 0))::numeric, 2);
+
+  -- Never silently clamp overdrafts to 0
+  IF v_safe_delta < 0 AND (v_base + v_safe_delta) < -0.001 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'INSUFFICIENT_BALANCE',
+      'current_balance', v_base,
+      'error', 'Insufficient Live balance for this debit.'
+    );
+  END IF;
+
+  v_new := round(greatest(0, v_base + v_safe_delta)::numeric, 2);
 
   IF v_clean_key IS NOT NULL THEN
-    SELECT coalesce(jsonb_agg(val ORDER BY ord), '[]'::jsonb)
+    -- Keep latest 200 distinct keys for legacy clients (permanent idempotency lives in public.wallet_ledger)
+    SELECT coalesce(jsonb_agg(val ORDER BY max_ord), '[]'::jsonb)
     INTO v_next_keys
     FROM (
-      SELECT val, ord
+      SELECT val, max(ord) AS max_ord
       FROM jsonb_array_elements(
         coalesce(v_profile.applied_wallet_keys, '[]'::jsonb) || jsonb_build_array(v_clean_key)
       ) WITH ORDINALITY AS t(val, ord)
-      ORDER BY ord DESC
-      LIMIT 100
+      GROUP BY val
+      ORDER BY max(ord) DESC
+      LIMIT 200
     ) sub;
   ELSE
     v_next_keys := coalesce(v_profile.applied_wallet_keys, '[]'::jsonb);
@@ -896,6 +1206,24 @@ BEGIN
     updated_at = now()
   WHERE id = v_target_user_id
   RETURNING * INTO v_profile;
+
+  v_ledger_id := 'led_wal_' || coalesce(v_clean_key, v_target_user_id || '_' || v_now_ms::text || '_' || md5(random()::text));
+  INSERT INTO public.wallet_ledger (
+    id, idempotency_key, user_id, entry_type, delta, balance_before, balance_after, ref_id, note, created_at_ms
+  )
+  VALUES (
+    v_ledger_id,
+    v_clean_key,
+    v_target_user_id,
+    v_entry_type,
+    v_safe_delta,
+    v_base,
+    v_new,
+    v_clean_key,
+    v_entry_type || ' applied atomically',
+    v_now_ms
+  )
+  ON CONFLICT (idempotency_key) DO NOTHING;
 
   RETURN jsonb_build_object(
     'ok', true,
@@ -934,6 +1262,7 @@ DECLARE
   v_incoming_ts bigint;
   v_can_overwrite_state boolean;
   v_filtered_pending jsonb;
+  v_safe_demo_balance numeric;
 BEGIN
   IF coalesce(trim(p_user_id), '') = '' OR trim(p_user_id) = '__connection_probe__' THEN
     RETURN jsonb_build_object('ok', true, 'probe', true);
@@ -945,6 +1274,10 @@ BEGIN
   v_clean_country := NULLIF(trim(coalesce(p_country, '')), '');
   v_clean_mode := CASE
     WHEN upper(trim(coalesce(p_active_mode, ''))) IN ('LIVE', 'DEMO') THEN upper(trim(p_active_mode))
+    ELSE NULL
+  END;
+  v_safe_demo_balance := CASE
+    WHEN p_demo_balance IS NOT NULL THEN round(least(100000000, greatest(0, p_demo_balance))::numeric, 2)
     ELSE NULL
   END;
   v_now_ms := floor(extract(epoch FROM now()) * 1000)::bigint;
@@ -987,7 +1320,7 @@ BEGIN
       'user',
       coalesce(v_clean_country, 'BD'),
       coalesce(v_clean_mode, 'DEMO'),
-      round(greatest(0, coalesce(p_demo_balance, 10000))::numeric, 2),
+      coalesce(v_safe_demo_balance, 10000),
       0,
       coalesce(p_pending_live_trades, '[]'::jsonb),
       coalesce(p_deposited_method_ids, '[]'::jsonb),
@@ -1021,6 +1354,9 @@ BEGIN
     FROM jsonb_array_elements(p_pending_live_trades) AS elem
     WHERE NOT EXISTS (
       SELECT 1 FROM public.trades t WHERE t.id = (elem->>'id')
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.opened_trades ot WHERE ot.trade_id = (elem->>'id') AND ot.status = 'SETTLED'
     );
   ELSE
     v_filtered_pending := coalesce(v_profile.pending_live_trades, '[]'::jsonb);
@@ -1045,8 +1381,8 @@ BEGIN
       ELSE active_mode
     END,
     demo_balance = CASE
-      WHEN v_can_overwrite_state AND p_demo_balance IS NOT NULL
-      THEN round(greatest(0, p_demo_balance)::numeric, 2)
+      WHEN v_can_overwrite_state AND v_safe_demo_balance IS NOT NULL
+      THEN v_safe_demo_balance
       ELSE demo_balance
     END,
     pending_live_trades = v_filtered_pending,
@@ -1069,7 +1405,171 @@ BEGIN
 END;
 $$;
 
+-- 10b. Read-Only Balance Integrity Audit RPC
+CREATE OR REPLACE FUNCTION public.reconcile_user_balance_audit(
+  p_user_id text,
+  p_email text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_profile public.profiles%ROWTYPE;
+  v_clean_user_id text := NULLIF(trim(coalesce(p_user_id, '')), '');
+  v_clean_email text := NULLIF(lower(trim(coalesce(p_email, ''))), '');
+  v_trades_count integer := 0;
+  v_trades_sum_pnl numeric := 0;
+  v_open_trades_count integer := 0;
+  v_stale_pending_count integer := 0;
+  v_ledger_count integer := 0;
+  v_ledger_last_balance numeric := NULL;
+  v_issues jsonb := '[]'::jsonb;
+  v_is_consistent boolean := true;
+BEGIN
+  IF v_clean_user_id IS NOT NULL THEN
+    SELECT * INTO v_profile FROM public.profiles WHERE id = v_clean_user_id LIMIT 1;
+  END IF;
+  IF v_profile.id IS NULL AND v_clean_email IS NOT NULL THEN
+    SELECT * INTO v_profile
+    FROM public.profiles
+    WHERE lower(email) = v_clean_email
+    ORDER BY (ledger_updated_at > 0 OR live_balance > 0 OR wins + losses > 0) DESC,
+             ledger_updated_at DESC,
+             updated_at DESC
+    LIMIT 1;
+  END IF;
+
+  IF v_profile.id IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Profile not found');
+  END IF;
+
+  SELECT count(*)::integer, round(coalesce(sum(pnl), 0)::numeric, 2)
+  INTO v_trades_count, v_trades_sum_pnl
+  FROM public.trades
+  WHERE user_id = v_profile.id;
+
+  SELECT count(*)::integer
+  INTO v_open_trades_count
+  FROM public.opened_trades
+  WHERE user_id = v_profile.id AND status = 'OPEN';
+
+  SELECT count(*)::integer
+  INTO v_stale_pending_count
+  FROM jsonb_array_elements(coalesce(v_profile.pending_live_trades, '[]'::jsonb)) AS elem
+  WHERE EXISTS (SELECT 1 FROM public.trades t WHERE t.id = (elem->>'id'))
+     OR EXISTS (SELECT 1 FROM public.opened_trades ot WHERE ot.trade_id = (elem->>'id') AND ot.status = 'SETTLED');
+
+  SELECT count(*)::integer
+  INTO v_ledger_count
+  FROM public.wallet_ledger
+  WHERE user_id = v_profile.id;
+
+  SELECT balance_after
+  INTO v_ledger_last_balance
+  FROM public.wallet_ledger
+  WHERE user_id = v_profile.id
+  ORDER BY created_at_ms DESC, created_at DESC
+  LIMIT 1;
+
+  IF coalesce(v_profile.live_balance, 0) < 0 THEN
+    v_is_consistent := false;
+    v_issues := v_issues || jsonb_build_array('Negative live balance detected');
+  END IF;
+
+  IF v_stale_pending_count > 0 THEN
+    v_is_consistent := false;
+    v_issues := v_issues || jsonb_build_array(v_stale_pending_count || ' stale pending trade(s) already settled');
+  END IF;
+
+  IF v_ledger_last_balance IS NOT NULL AND abs(round(coalesce(v_profile.live_balance, 0)::numeric, 2) - round(v_ledger_last_balance::numeric, 2)) > 0.01 THEN
+    v_is_consistent := false;
+    v_issues := v_issues || jsonb_build_array('Profile balance differs from latest wallet_ledger entry');
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'user_id', v_profile.id,
+    'email', v_profile.email,
+    'live_balance', round(coalesce(v_profile.live_balance, 0)::numeric, 2),
+    'demo_balance', round(coalesce(v_profile.demo_balance, 0)::numeric, 2),
+    'trades_count', v_trades_count,
+    'wins', coalesce(v_profile.wins, 0),
+    'losses', coalesce(v_profile.losses, 0),
+    'trades_sum_pnl', v_trades_sum_pnl,
+    'profile_total_profit', round(coalesce(v_profile.total_profit, 0)::numeric, 2),
+    'open_trades_count', v_open_trades_count,
+    'stale_pending_count', v_stale_pending_count,
+    'ledger_entries_count', v_ledger_count,
+    'ledger_last_balance_after', v_ledger_last_balance,
+    'is_consistent', v_is_consistent,
+    'issues', v_issues
+  );
+END;
+$$;
+
+-- 10c. Safe Stale Pending Trade Cleanup RPC (never alters live_balance)
+CREATE OR REPLACE FUNCTION public.cleanup_stale_pending_trades(
+  p_user_id text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean_user_id text := NULLIF(trim(coalesce(p_user_id, '')), '');
+  v_profiles_cleaned integer := 0;
+  v_opened_marked integer := 0;
+BEGIN
+  UPDATE public.opened_trades ot
+  SET status = 'SETTLED',
+      settled_at_ms = coalesce(ot.settled_at_ms, t.settled_at),
+      updated_at = now()
+  FROM public.trades t
+  WHERE ot.trade_id = t.id
+    AND ot.status = 'OPEN'
+    AND (v_clean_user_id IS NULL OR ot.user_id = v_clean_user_id);
+  GET DIAGNOSTICS v_opened_marked = ROW_COUNT;
+
+  UPDATE public.profiles p
+  SET pending_live_trades = coalesce(
+    (
+      SELECT jsonb_agg(elem)
+      FROM jsonb_array_elements(coalesce(p.pending_live_trades, '[]'::jsonb)) AS elem
+      WHERE NOT EXISTS (SELECT 1 FROM public.trades t WHERE t.id = (elem->>'id'))
+        AND NOT EXISTS (
+          SELECT 1 FROM public.opened_trades ot
+          WHERE ot.trade_id = (elem->>'id') AND ot.status = 'SETTLED'
+        )
+    ),
+    '[]'::jsonb
+  ),
+  updated_at = now()
+  WHERE (v_clean_user_id IS NULL OR p.id = v_clean_user_id)
+    AND EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(coalesce(p.pending_live_trades, '[]'::jsonb)) AS elem
+      WHERE EXISTS (SELECT 1 FROM public.trades t WHERE t.id = (elem->>'id'))
+         OR EXISTS (
+           SELECT 1 FROM public.opened_trades ot
+           WHERE ot.trade_id = (elem->>'id') AND ot.status = 'SETTLED'
+         )
+    );
+  GET DIAGNOSTICS v_profiles_cleaned = ROW_COUNT;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'profiles_cleaned', v_profiles_cleaned,
+    'opened_trades_marked_settled', v_opened_marked
+  );
+END;
+$$;
+
 -- Remove any legacy test-connection probe artifacts if present
+DELETE FROM public.wallet_ledger WHERE user_id = '__connection_probe__' OR ref_id = '__probe__';
+DELETE FROM public.opened_trades WHERE trade_id = '__probe__' OR user_id = '__connection_probe__';
 DELETE FROM public.trades WHERE id = '__probe__' OR user_id = '__connection_probe__';
 DELETE FROM public.daily_balances WHERE user_id = '__connection_probe__';
 DELETE FROM public.leaderboard_daily WHERE user_id = '__connection_probe__';
@@ -1078,6 +1578,8 @@ DELETE FROM public.profiles WHERE id = '__connection_probe__';
 -- 11. Disable RLS and grant explicit permissions for seamless client + admin operation
 ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.trades DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.opened_trades DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_ledger DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_balances DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.leaderboard_daily DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.platform_settings DISABLE ROW LEVEL SECURITY;
@@ -1096,6 +1598,8 @@ GRANT EXECUTE ON FUNCTION public.open_live_trade_atomic(text, numeric, text, tex
 GRANT EXECUTE ON FUNCTION public.settle_trade_atomic(text, text, text, text, text, text, text, text, numeric, numeric, numeric, numeric, bigint, bigint, bigint, numeric, boolean) TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.apply_wallet_delta_atomic(text, numeric, text, text, text, text) TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.sync_user_session_state_atomic(text, text, text, text, text, numeric, jsonb, jsonb, bigint, bigint) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.reconcile_user_balance_audit(text, text) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.cleanup_stale_pending_trades(text) TO anon, authenticated, service_role;
 
 -- 12. Enable Supabase Realtime Publication
 DO $$
@@ -1104,6 +1608,8 @@ DECLARE
   tbls text[] := ARRAY[
     'profiles',
     'trades',
+    'opened_trades',
+    'wallet_ledger',
     'daily_balances',
     'leaderboard_daily',
     'platform_settings',

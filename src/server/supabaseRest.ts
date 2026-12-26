@@ -1779,11 +1779,14 @@ export async function applyWalletDeltaInSupabaseRest(params: {
   displayName?: string;
   country?: string;
   idempotencyKey?: string;
-}): Promise<{ ok: boolean; newBalance?: number; alreadyApplied?: boolean; error?: string }> {
+}): Promise<{ ok: boolean; newBalance?: number; alreadyApplied?: boolean; reason?: string; error?: string }> {
   if (!isServerSupabaseConfigured()) return { ok: false, error: 'Supabase not configured on server' };
   const cleanId = params.uid.trim();
   if (!cleanId) return { ok: false, error: 'Missing user id' };
   const roundedDelta = roundUsd(params.deltaUsd);
+  if (!Number.isFinite(roundedDelta) || Math.abs(roundedDelta) > 10_000_000) {
+    return { ok: false, reason: 'INVALID_AMOUNT', error: 'Wallet delta is out of allowed bounds.' };
+  }
   const cleanEmail = normalizeEmail(params.email) ?? null;
 
   let rpcErrorDetail: string | undefined;
@@ -1820,6 +1823,21 @@ export async function applyWalletDeltaInSupabaseRest(params: {
               ? roundUsd(Math.max(0, toNum(data.new_balance, 0)))
               : undefined,
         };
+      }
+      if (data && data.ok === false) {
+        const reason = typeof data.reason === 'string' ? data.reason : undefined;
+        if (reason === 'INSUFFICIENT_BALANCE' || reason === 'INVALID_AMOUNT') {
+          return {
+            ok: false,
+            reason,
+            error:
+              typeof data.error === 'string' && data.error
+                ? data.error
+                : reason === 'INSUFFICIENT_BALANCE'
+                  ? 'Insufficient Live balance for this debit.'
+                  : 'Wallet delta is out of allowed bounds.',
+          };
+        }
       }
       if (data && typeof data.error === 'string' && data.error) {
         rpcErrorDetail = data.error;
@@ -1923,6 +1941,13 @@ export async function applyWalletDeltaInSupabaseRest(params: {
       if (cleanKey && existingKeys.includes(cleanKey)) {
         return { ok: true, alreadyApplied: true, newBalance: baseBal };
       }
+      if (roundedDelta < 0 && baseBal + roundedDelta < -0.001) {
+        return {
+          ok: false,
+          reason: 'INSUFFICIENT_BALANCE',
+          error: 'Insufficient Live balance for this debit.',
+        };
+      }
       const nextBal = roundUsd(Math.max(0, baseBal + roundedDelta));
       const patchBody: Record<string, unknown> = {
         live_balance: nextBal,
@@ -1930,7 +1955,8 @@ export async function applyWalletDeltaInSupabaseRest(params: {
         updated_at: new Date().toISOString(),
       };
       if (cleanKey && !useCoreProfileColumnsOnlyRest) {
-        patchBody.applied_wallet_keys = [...existingKeys, cleanKey].slice(-100);
+        const deduped = Array.from(new Set([...existingKeys, cleanKey]));
+        patchBody.applied_wallet_keys = deduped.slice(-200);
       }
       const liveGuard =
         rawPrevLiveVal === null || rawPrevLiveVal === undefined
@@ -2940,3 +2966,81 @@ export async function fetchActivePendingTradesFromSupabaseRest(
     return null;
   }
 }
+
+export async function auditUserBalanceInSupabaseRest(params: {
+  uid?: string;
+  email?: string;
+}): Promise<{ ok: boolean; audit?: Record<string, unknown>; error?: string }> {
+  if (!isServerSupabaseConfigured()) {
+    return { ok: false, error: 'Supabase not configured on server' };
+  }
+  const cleanId = (params.uid ?? '').trim();
+  const cleanEmail = normalizeEmail(params.email) ?? null;
+  if (!cleanId && !cleanEmail) {
+    return { ok: false, error: 'Provide a userId or email to audit.' };
+  }
+  try {
+    const res = await supabaseRestFetch('rpc/reconcile_user_balance_audit', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_user_id: cleanId || null,
+        p_email: cleanEmail,
+      }),
+    });
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        error: await formatSupabaseRestError(res, 'Balance audit RPC not available yet — run latest supabase/setup.sql'),
+      };
+    }
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data || data.ok !== true) {
+      return {
+        ok: false,
+        error: (data && typeof data.error === 'string' && data.error) || 'Balance audit failed',
+      };
+    }
+    return { ok: true, audit: data };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message.slice(0, 180) : 'Balance audit failed',
+    };
+  }
+}
+
+export async function cleanupStalePendingTradesInSupabaseRest(
+  uid?: string
+): Promise<{ ok: boolean; profilesCleaned?: number; openedTradesMarkedSettled?: number; error?: string }> {
+  if (!isServerSupabaseConfigured()) {
+    return { ok: false, error: 'Supabase not configured on server' };
+  }
+  const cleanId = (uid ?? '').trim() || null;
+  try {
+    const res = await supabaseRestFetch('rpc/cleanup_stale_pending_trades', {
+      method: 'POST',
+      body: JSON.stringify({ p_user_id: cleanId }),
+    });
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        error: await formatSupabaseRestError(res, 'Cleanup RPC not available yet — run latest supabase/setup.sql'),
+      };
+    }
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!data || data.ok !== true) {
+      return { ok: false, error: 'Stale pending trade cleanup failed' };
+    }
+    return {
+      ok: true,
+      profilesCleaned: toNum(data.profiles_cleaned, 0),
+      openedTradesMarkedSettled: toNum(data.opened_trades_marked_settled, 0),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message.slice(0, 180) : 'Cleanup failed',
+    };
+  }
+}
+
