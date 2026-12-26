@@ -21,6 +21,7 @@ export interface QuotexUserDoc {
   wins: number;
   losses: number;
   openedTradeIdsCount?: number;
+  committedOpenTradeIds?: readonly string[];
   hasLegacySeedApplied?: boolean;
   isPublicLeaderboard: true;
   createdAtMs?: number;
@@ -278,14 +279,34 @@ export function computeAtomicQuotexSettlement(
  * Computes available Live trading balance displayed in UI by subtracting
  * un-deducted in-flight active live trade stakes (or optimistic opens not yet
  * committed to Supabase `profiles.live_balance`) from the authoritative balance.
+ *
+ * When `committedOpenTradeIds` is provided (from the exact same profile row
+ * snapshot that produced `authoritativeSettledBalance`), any trade present in
+ * that set is mathematically guaranteed to already be deducted from
+ * `authoritativeSettledBalance` and will NEVER be subtracted twice even if an
+ * RPC retry or out-of-order response leaves its ID inside `pendingUncommittedOpenIds`.
  */
 export function computeAvailableLiveBalance(
   authoritativeSettledBalance: number,
   activeLiveTrades: readonly Pick<ActiveTrade, 'id' | 'amount' | 'stakeDeducted'>[] | readonly Pick<ActiveTrade, 'amount' | 'stakeDeducted'>[],
-  pendingUncommittedOpenIds?: ReadonlySet<string>
+  pendingUncommittedOpenIds?: ReadonlySet<string>,
+  committedOpenTradeIds?: ReadonlySet<string> | readonly string[]
 ): number {
+  const safeBase =
+    typeof authoritativeSettledBalance === 'number' && Number.isFinite(authoritativeSettledBalance)
+      ? Math.max(0, authoritativeSettledBalance)
+      : 0;
+  const committedSet =
+    committedOpenTradeIds instanceof Set
+      ? committedOpenTradeIds
+      : Array.isArray(committedOpenTradeIds)
+        ? new Set(committedOpenTradeIds)
+        : null;
   const openStakes = activeLiveTrades.reduce((sum, t) => {
     const id = 'id' in t && typeof t.id === 'string' ? t.id : '';
+    if (id && committedSet?.has(id)) {
+      return sum;
+    }
     const isPendingCloudOpen =
       Boolean(id) && Boolean(pendingUncommittedOpenIds?.has(id));
     if (t.stakeDeducted === true && !isPendingCloudOpen) {
@@ -293,7 +314,40 @@ export function computeAvailableLiveBalance(
     }
     return sum + (Number.isFinite(t.amount) && t.amount > 0 ? t.amount : 0);
   }, 0);
-  return roundUsd(Math.max(0, authoritativeSettledBalance - openStakes));
+  return roundUsd(Math.max(0, safeBase - openStakes));
+}
+
+/**
+ * Applies exact 0ms settlement credits directly to the local live balance
+ * (which already has every `stakeDeducted !== false` trade deducted on open).
+ * Immune to stale cloud balance snapshots or overlapping in-flight opens.
+ */
+export function applyOptimisticSettlementsToLiveBalance(
+  currentLiveBalance: number,
+  settledItems: readonly {
+    amount: number;
+    result: QuotexTradeResult;
+    pnl: number;
+    stakeAlreadyDeductedLocally: boolean;
+  }[]
+): number {
+  let next =
+    typeof currentLiveBalance === 'number' && Number.isFinite(currentLiveBalance)
+      ? Math.max(0, currentLiveBalance)
+      : 0;
+  for (const item of settledItems) {
+    const amount = Number.isFinite(item.amount) && item.amount > 0 ? roundUsd(item.amount) : 0;
+    const pnl = Number.isFinite(item.pnl) ? roundUsd(item.pnl) : 0;
+    const delta = item.stakeAlreadyDeductedLocally
+      ? item.result === 'WIN'
+        ? roundUsd(amount + pnl)
+        : item.result === 'DRAW'
+          ? amount
+          : 0
+      : pnl;
+    next = roundUsd(Math.max(0, next + delta));
+  }
+  return next;
 }
 
 export function shouldAcceptRealtimeProfileSnapshot(params: {

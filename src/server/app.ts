@@ -3921,7 +3921,18 @@ export async function createBrokerApp(
     };
 
     if (alreadyCloudDeductedLive) {
-      if (cloudPostOpenBalance !== null) {
+      const incomingCloudTs =
+        typeof cloudLedgerUpdatedAt === 'number' &&
+        Number.isFinite(cloudLedgerUpdatedAt) &&
+        cloudLedgerUpdatedAt > 0
+          ? Math.floor(cloudLedgerUpdatedAt)
+          : 0;
+      const canApplyCloudBalance =
+        cloudPostOpenBalance !== null &&
+        (incomingCloudTs === 0 ||
+          incomingCloudTs >= (ctx.account.ledgerUpdatedAt ?? 0) ||
+          ctx.ledger.balance === 0);
+      if (canApplyCloudBalance && cloudPostOpenBalance !== null) {
         ctx.ledger.balance = cloudPostOpenBalance;
       }
     } else {
@@ -4063,9 +4074,21 @@ export async function createBrokerApp(
           extraChanged = true;
         }
       }
+      const incomingCloudCount =
+        (Number.isFinite(cloudWinsRaw) ? Math.max(0, Math.floor(cloudWinsRaw)) : 0) +
+        (Number.isFinite(cloudLossesRaw) ? Math.max(0, Math.floor(cloudLossesRaw)) : 0);
+      const existingCloudCount = ctx.account.cloudLiveTradesCount ?? 0;
+      const hasNewerActiveOpen = validCloudClosed.length > 0
+        ? (() => {
+            const maxSettledAt = Math.max(...validCloudClosed.map((t) => t.settledAt || 0));
+            return maxSettledAt > 0 && ctx.account.live.activeTrades.some((t) => t.openedAt > maxSettledAt);
+          })()
+        : false;
       if (
         Number.isFinite(cloudBalanceAfterRaw) &&
         cloudBalanceAfterRaw >= 0 &&
+        !hasNewerActiveOpen &&
+        (incomingCloudCount === 0 || incomingCloudCount + ctx.account.live.activeTrades.length >= existingCloudCount) &&
         (cloudSettledApplied || settled.newlyClosedLive.length === 0)
       ) {
         const nextAvail = computeAvailableLiveBalance(

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyOptimisticSettlementsToLiveBalance,
   calculateTradeSettlement,
   computeAtomicQuotexSettlement,
   computeAvailableLiveBalance,
@@ -10,7 +11,11 @@ import {
   reconcileDailyBalancesFromClosedTrades,
   shouldAcceptRealtimeProfileSnapshot,
 } from './quotexPersistence.ts';
-import { applyOptimisticTradeToState, type AccountState } from './trading.ts';
+import {
+  applyOptimisticTradeToState,
+  reconcileAccountStateWithPendingTrades,
+  type AccountState,
+} from './trading.ts';
 
 describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
   it('computes exact WIN, LOSS, and DRAW PnL', () => {
@@ -836,6 +841,124 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
       }),
       true
     );
+  });
+
+  it('never double-deducts rapid 4x$500 burst trades when committedOpenTradeIds includes already-opened trades', () => {
+    const startBalance = 62104.76;
+    const tradeIds = ['tr-burst-1', 'tr-burst-2', 'tr-burst-3', 'tr-burst-4'];
+    let state: AccountState = {
+      accountMode: 'LIVE',
+      balance: startBalance,
+      demoBalance: 10000,
+      liveBalance: startBalance,
+      activeTrades: [],
+      closedTrades: [],
+      transactions: [],
+      leaderboard: [],
+      serverTime: 1_798_304_000_000,
+    };
+
+    for (let i = 0; i < tradeIds.length; i += 1) {
+      state = applyOptimisticTradeToState(state, {
+        id: tradeIds[i],
+        symbol: 'EURUSD_OTC',
+        pair: 'EUR/USD (OTC)',
+        direction: 'UP',
+        amount: 500,
+        payoutPercent: 92,
+        entryPrice: 1.09,
+        openedAt: 1_798_304_000_000 + i,
+        expiresAt: 1_798_304_060_000 + i,
+        durationSeconds: 60,
+      });
+    }
+    assert.equal(state.liveBalance, 60104.76);
+
+    // Simulate RPC retry / already_opened returning the latest DB balance (all 4 already deducted)
+    // while client's pendingCloudOpenIds still contains trades 2..4.
+    const stalePendingOpens = new Set(['tr-burst-2', 'tr-burst-3', 'tr-burst-4']);
+    const committedFromSameDbRow = new Set(tradeIds);
+
+    assert.equal(
+      computeAvailableLiveBalance(60104.76, state.activeTrades, stalePendingOpens, committedFromSameDbRow),
+      60104.76
+    );
+
+    // When only trades 1 & 2 are committed in the DB snapshot (balance = 61104.76),
+    // only uncommitted trades 3 & 4 are subtracted -> still exactly 60104.76!
+    assert.equal(
+      computeAvailableLiveBalance(
+        61104.76,
+        state.activeTrades,
+        new Set(['tr-burst-1', 'tr-burst-2', 'tr-burst-3', 'tr-burst-4']),
+        ['tr-burst-1', 'tr-burst-2']
+      ),
+      60104.76
+    );
+
+    // Guard non-finite inputs cleanly
+    assert.equal(computeAvailableLiveBalance(Number.NaN, state.activeTrades), 0);
+  });
+
+  it('computes exact 0ms optimistic settlement balance directly from local liveBalance', () => {
+    // Starting from 62104.76 with 4x$500 already deducted -> 60104.76
+    const after3Wins1Draw = applyOptimisticSettlementsToLiveBalance(60104.76, [
+      { amount: 500, result: 'WIN', pnl: 460, stakeAlreadyDeductedLocally: true },
+      { amount: 500, result: 'WIN', pnl: 460, stakeAlreadyDeductedLocally: true },
+      { amount: 500, result: 'WIN', pnl: 460, stakeAlreadyDeductedLocally: true },
+      { amount: 500, result: 'DRAW', pnl: 0, stakeAlreadyDeductedLocally: true },
+    ]);
+    assert.equal(after3Wins1Draw, 63484.76);
+
+    const after3Wins1Loss = applyOptimisticSettlementsToLiveBalance(60104.76, [
+      { amount: 500, result: 'WIN', pnl: 460, stakeAlreadyDeductedLocally: true },
+      { amount: 500, result: 'WIN', pnl: 460, stakeAlreadyDeductedLocally: true },
+      { amount: 500, result: 'WIN', pnl: 460, stakeAlreadyDeductedLocally: true },
+      { amount: 500, result: 'LOSS', pnl: -500, stakeAlreadyDeductedLocally: true },
+    ]);
+    assert.equal(after3Wins1Loss, 62984.76);
+
+    // Un-deducted local trade uses pnl delta directly
+    const afterUndeductedLoss = applyOptimisticSettlementsToLiveBalance(62104.76, [
+      { amount: 500, result: 'LOSS', pnl: -500, stakeAlreadyDeductedLocally: false },
+    ]);
+    assert.equal(afterUndeductedLoss, 61604.76);
+  });
+
+  it('does not double-deduct already committed trades in reconcileAccountStateWithPendingTrades', () => {
+    const serverState: AccountState = {
+      accountMode: 'LIVE',
+      balance: 60104.76,
+      demoBalance: 10000,
+      liveBalance: 60104.76,
+      activeTrades: [],
+      closedTrades: [],
+      transactions: [],
+      leaderboard: [],
+      serverTime: 1_798_304_000_000,
+    };
+    const pendingTrade = {
+      id: 'tr-committed-1',
+      symbol: 'EURUSD_OTC' as const,
+      pair: 'EUR/USD (OTC)',
+      direction: 'UP' as const,
+      amount: 500,
+      payoutPercent: 92,
+      entryPrice: 1.09,
+      openedAt: 1_798_304_000_000,
+      expiresAt: 1_798_304_060_000,
+      durationSeconds: 60 as const,
+      stakeDeducted: true,
+    };
+
+    const reconciled = reconcileAccountStateWithPendingTrades(
+      serverState,
+      [{ trade: pendingTrade, accountMode: 'LIVE' }],
+      new Set(['tr-committed-1'])
+    );
+    assert.equal(reconciled.liveBalance, 60104.76);
+    assert.equal(reconciled.activeTrades.length, 1);
+    assert.equal(reconciled.activeTrades[0].id, 'tr-committed-1');
   });
 });
 

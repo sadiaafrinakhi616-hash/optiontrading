@@ -2217,7 +2217,8 @@ export function rollbackOptimisticTradeFromState(
 
 export function reconcileAccountStateWithPendingTrades(
   serverState: AccountState,
-  pendingEntries: readonly PendingOptimisticTrade[]
+  pendingEntries: readonly PendingOptimisticTrade[],
+  alreadyDeductedTradeIds?: ReadonlySet<string>
 ): AccountState {
   if (pendingEntries.length === 0) {
     return serverState;
@@ -2226,21 +2227,28 @@ export function reconcileAccountStateWithPendingTrades(
   for (const t of serverState.activeTrades) knownIds.add(t.id);
   for (const t of serverState.closedTrades) knownIds.add(t.id);
 
-  let nextDemo = serverState.demoBalance;
-  let nextLive = serverState.liveBalance;
+  let nextDemo = Number.isFinite(serverState.demoBalance) ? serverState.demoBalance : 0;
+  let nextLive = Number.isFinite(serverState.liveBalance) ? serverState.liveBalance : 0;
   const missingForCurrentMode: ActiveTrade[] = [];
 
   for (const entry of pendingEntries) {
     if (knownIds.has(entry.trade.id)) continue;
     knownIds.add(entry.trade.id);
-    const amount = Math.round(entry.trade.amount * 100) / 100;
-    if (entry.accountMode === 'DEMO') {
-      nextDemo = Math.max(0, Math.round((nextDemo - amount) * 100) / 100);
-    } else {
-      nextLive = Math.max(0, Math.round((nextLive - amount) * 100) / 100);
+    const amount = Number.isFinite(entry.trade.amount) && entry.trade.amount > 0
+      ? Math.round(entry.trade.amount * 100) / 100
+      : 0;
+    const isAlreadyDeducted = Boolean(alreadyDeductedTradeIds?.has(entry.trade.id));
+    if (!isAlreadyDeducted && amount > 0) {
+      if (entry.accountMode === 'DEMO') {
+        nextDemo = Math.max(0, Math.round((nextDemo - amount) * 100) / 100);
+      } else {
+        nextLive = Math.max(0, Math.round((nextLive - amount) * 100) / 100);
+      }
     }
     if (entry.accountMode === serverState.accountMode) {
-      missingForCurrentMode.push(entry.trade);
+      missingForCurrentMode.push(
+        entry.trade.stakeDeducted === true ? entry.trade : { ...entry.trade, stakeDeducted: true }
+      );
     }
   }
 

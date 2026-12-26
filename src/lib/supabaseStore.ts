@@ -318,9 +318,26 @@ export function profileRowToQuotexUser(raw: Record<string, unknown> | null | und
   const totalTurnover = roundUsd(Math.max(0, toNum(raw.total_turnover, 0)));
   const wins = Math.max(0, Math.floor(toNum(raw.wins, 0)));
   const losses = Math.max(0, Math.floor(toNum(raw.losses, 0)));
-  const openedTradeIdsCount = Array.isArray(raw.opened_trade_ids)
-    ? raw.opened_trade_ids.length
-    : 0;
+  const openedIdsSet = new Set<string>();
+  if (Array.isArray(raw.opened_trade_ids)) {
+    for (const id of raw.opened_trade_ids) {
+      if (typeof id === 'string' && id.trim()) {
+        openedIdsSet.add(id.trim());
+      }
+    }
+  }
+  const openedTradeIdsCount = openedIdsSet.size;
+  if (Array.isArray(raw.pending_live_trades)) {
+    for (const item of raw.pending_live_trades) {
+      if (item && typeof item === 'object') {
+        const pid = (item as { id?: unknown }).id;
+        if (typeof pid === 'string' && pid.trim()) {
+          openedIdsSet.add(pid.trim());
+        }
+      }
+    }
+  }
+  const committedOpenTradeIds = Array.from(openedIdsSet);
   const hasLegacySeedApplied = Array.isArray(raw.applied_wallet_keys)
     ? raw.applied_wallet_keys.some(
         (k) => typeof k === 'string' && k.startsWith('legacy_seed_')
@@ -338,6 +355,7 @@ export function profileRowToQuotexUser(raw: Record<string, unknown> | null | und
     wins,
     losses,
     openedTradeIdsCount,
+    committedOpenTradeIds,
     hasLegacySeedApplied,
     isPublicLeaderboard: true,
     createdAtMs: parseTimestampMs(raw.created_at),
@@ -1098,6 +1116,7 @@ export async function openLiveTradeInSupabase(params: {
         totalTurnover: 0,
         wins: 0,
         losses: 0,
+        committedOpenTradeIds: cleanTradeId ? [cleanTradeId] : [],
         isPublicLeaderboard: true,
         updatedAtMs: Date.now(),
       },
