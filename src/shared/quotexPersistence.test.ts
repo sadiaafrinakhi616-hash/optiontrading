@@ -6,9 +6,11 @@ import {
   computeAtomicQuotexSettlement,
   computeAvailableLiveBalance,
   getUtcDateKey,
+  pickMostAdvancedQuotexUser,
   quotexTradeDocToClosedTrade,
   quotexUsersToLeaderboardEntries,
   reconcileDailyBalancesFromClosedTrades,
+  runWithBoundedConcurrency,
   shouldAcceptRealtimeProfileSnapshot,
 } from './quotexPersistence.ts';
 import {
@@ -959,6 +961,94 @@ describe('Quotex Atomic Persistence & Daily Balance Logic', () => {
     assert.equal(reconciled.liveBalance, 60104.76);
     assert.equal(reconciled.activeTrades.length, 1);
     assert.equal(reconciled.activeTrades[0].id, 'tr-committed-1');
+  });
+
+  it('settles 13 concurrent $50 wins with bounded concurrency <= 6 and isolates transient rejections', async () => {
+    const trades = Array.from({ length: 13 }, (_, idx) => ({
+      id: `tr_win_50_${idx + 1}`,
+      amount: 50,
+      index: idx,
+    }));
+
+    let activeCount = 0;
+    let maxActive = 0;
+
+    const results = await runWithBoundedConcurrency(trades, 6, async (trade) => {
+      activeCount += 1;
+      if (activeCount > maxActive) maxActive = activeCount;
+      // Vary completion time so items finish out of order
+      const delayMs = trade.index % 3 === 0 ? 15 : trade.index % 3 === 1 ? 5 : 10;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      activeCount -= 1;
+
+      if (trade.index === 4) {
+        throw new Error('transient network timeout');
+      }
+      return { id: trade.id, pnl: 46 };
+    });
+
+    assert.equal(results.length, 13);
+    assert.ok(maxActive <= 6, `expected maxActive <= 6, got ${maxActive}`);
+    assert.ok(maxActive >= 2, `expected parallel execution, got maxActive=${maxActive}`);
+
+    const succeeded = results.filter((r) => r.ok);
+    const failed = results.filter((r) => !r.ok);
+    assert.equal(succeeded.length, 12);
+    assert.equal(failed.length, 1);
+    assert.equal(results[4].ok, false);
+
+    // Order matches input indices
+    for (let i = 0; i < trades.length; i += 1) {
+      if (i === 4) continue;
+      const item = results[i];
+      assert.equal(item.ok, true);
+      if (item.ok) {
+        assert.equal(item.value.id, trades[i].id);
+      }
+    }
+  });
+
+  it('picks the most advanced snapshot (13 wins) even when HTTP responses arrive out of order', () => {
+    const makeSnapshot = (wins: number, turnover: number, balance: number, updatedAtMs: number) => ({
+      nextUser: {
+        uid: 'u13',
+        displayName: 'Burst Trader',
+        country: 'BD',
+        balance,
+        totalProfit: wins * 46,
+        totalTurnover: turnover,
+        wins,
+        losses: 0,
+        isPublicLeaderboard: true as const,
+        updatedAtMs,
+      },
+    });
+
+    const outOfOrder = [
+      makeSnapshot(6, 300, 1276, 100_006),
+      makeSnapshot(13, 650, 1598, 100_013),
+      makeSnapshot(9, 450, 1414, 100_009),
+      makeSnapshot(11, 550, 1506, 100_011),
+    ];
+
+    const best = pickMostAdvancedQuotexUser(outOfOrder);
+    assert.ok(best !== null);
+    assert.equal(best.nextUser.wins, 13);
+    assert.equal(best.nextUser.totalTurnover, 650);
+    assert.equal(best.nextUser.balance, 1598);
+
+    // Same wins/losses -> tie-break by higher totalTurnover, then higher updatedAtMs
+    const tieBreak = [
+      makeSnapshot(13, 650, 1598, 200_000),
+      makeSnapshot(13, 700, 1644, 199_000),
+      makeSnapshot(13, 700, 1644, 205_000),
+    ];
+    const bestTie = pickMostAdvancedQuotexUser(tieBreak);
+    assert.ok(bestTie !== null);
+    assert.equal(bestTie.nextUser.totalTurnover, 700);
+    assert.equal(bestTie.nextUser.updatedAtMs, 205_000);
+
+    assert.equal(pickMostAdvancedQuotexUser([]), null);
   });
 });
 

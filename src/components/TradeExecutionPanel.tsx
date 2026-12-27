@@ -1004,7 +1004,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
 
                 {activeTrades.length === 0 && closedTrades.length > 0 && (
                   <>
-                    {closedTrades.slice(0, 12).map((trade) => {
+                    {closedTrades.slice(0, 30).map((trade) => {
                       const pairCodes = getPairCodes(trade.symbol, trade.pair);
                       const isUp = trade.direction === 'UP';
                       const isWin = trade.outcome === 'WON';

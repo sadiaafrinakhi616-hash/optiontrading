@@ -515,3 +515,75 @@ export function reconcileDailyBalancesFromClosedTrades(
   return rows;
 }
 
+/**
+ * Selects the most advanced profile snapshot from concurrent settlement results
+ * so out-of-order HTTP responses never regress wins/losses, turnover, or balance.
+ */
+export function pickMostAdvancedQuotexUser<T extends { nextUser: QuotexUserDoc }>(
+  items: readonly T[]
+): T | null {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  let best = items[0];
+  for (let i = 1; i < items.length; i += 1) {
+    const candidate = items[i];
+    const bestCount = (best.nextUser.wins ?? 0) + (best.nextUser.losses ?? 0);
+    const candCount = (candidate.nextUser.wins ?? 0) + (candidate.nextUser.losses ?? 0);
+    if (candCount > bestCount) {
+      best = candidate;
+      continue;
+    }
+    if (candCount < bestCount) continue;
+
+    const bestTurn = best.nextUser.totalTurnover ?? 0;
+    const candTurn = candidate.nextUser.totalTurnover ?? 0;
+    if (candTurn > bestTurn) {
+      best = candidate;
+      continue;
+    }
+    if (candTurn < bestTurn) continue;
+
+    if ((candidate.nextUser.updatedAtMs ?? 0) >= (best.nextUser.updatedAtMs ?? 0)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/**
+ * Runs async workers with bounded parallelism, preserving input order in the output array.
+ * Individual worker rejections are returned cleanly as `{ ok: false, error }` so one transient
+ * failure never aborts remaining trades in the batch.
+ */
+export async function runWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<Array<{ ok: true; value: R } | { ok: false; error: unknown }>> {
+  const results: Array<{ ok: true; value: R } | { ok: false; error: unknown }> = new Array(items.length);
+  if (items.length === 0) return results;
+  const limit = Math.max(1, Math.min(items.length, Math.floor(concurrency) || 1));
+  let cursor = 0;
+
+  const runWorker = async () => {
+    while (true) {
+      const currentIdx = cursor;
+      cursor += 1;
+      if (currentIdx >= items.length) return;
+      try {
+        const value = await worker(items[currentIdx], currentIdx);
+        results[currentIdx] = { ok: true, value };
+      } catch (error) {
+        results[currentIdx] = { ok: false, error };
+      }
+    }
+  };
+
+  const workers: Array<Promise<void>> = [];
+  for (let w = 0; w < limit; w += 1) {
+    workers.push(runWorker());
+  }
+  await Promise.all(workers);
+  return results;
+}
+
+

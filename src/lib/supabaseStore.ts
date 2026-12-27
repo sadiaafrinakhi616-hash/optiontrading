@@ -1050,36 +1050,52 @@ export async function openLiveTradeInSupabase(params: {
         ? { ...params.pendingTrade, stakeDeducted: true }
         : null;
 
-    let { data, error } = await client.rpc('open_live_trade_atomic', {
-      ...baseArgs,
-      p_trade_id: cleanTradeId,
-      p_pending_trade: sanitizedPendingTrade,
-    });
+    const isMissingSignatureErr = (err: { code?: string; message?: string } | null | undefined, paramHint: string) => {
+      if (!err) return false;
+      if (err.code === 'PGRST202' || err.code === '42883') return true;
+      const msg = (err.message || '').toLowerCase();
+      return msg.includes('could not find the function') || msg.includes(paramHint);
+    };
 
-    if (
-      error &&
-      (error.code === 'PGRST202' ||
-        error.code === '42883' ||
-        (error.message || '').toLowerCase().includes('p_pending_trade') ||
-        (error.message || '').toLowerCase().includes('open_live_trade_atomic'))
-    ) {
-      const retry7 = await client.rpc('open_live_trade_atomic', {
+    const callOpenRpc = async () => {
+      let resp = await client.rpc('open_live_trade_atomic', {
         ...baseArgs,
         p_trade_id: cleanTradeId,
+        p_pending_trade: sanitizedPendingTrade,
       });
-      data = retry7.data;
-      error = retry7.error;
-    }
 
-    if (
-      error &&
-      (error.code === 'PGRST202' ||
-        error.code === '42883' ||
-        (error.message || '').toLowerCase().includes('p_trade_id'))
-    ) {
-      const fallback = await client.rpc('open_live_trade_atomic', baseArgs);
-      data = fallback.data;
-      error = fallback.error;
+      if (resp.error && isMissingSignatureErr(resp.error, 'p_pending_trade')) {
+        resp = await client.rpc('open_live_trade_atomic', {
+          ...baseArgs,
+          p_trade_id: cleanTradeId,
+        });
+      }
+
+      if (resp.error && isMissingSignatureErr(resp.error, 'p_trade_id')) {
+        resp = await client.rpc('open_live_trade_atomic', baseArgs);
+      }
+      return resp;
+    };
+
+    let data: unknown = null;
+    let error: { code?: string; message?: string } | null = null;
+    const retryDelays = [0, 180, 420, 850];
+    for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+      }
+      const resp = await callOpenRpc();
+      data = resp.data;
+      error = resp.error;
+      if (!error && data && typeof data === 'object') break;
+      const errCode = error?.code || '';
+      const errMsg = (error?.message || '').toLowerCase();
+      const nonRetryable =
+        errCode === '23514' ||
+        errCode === '22P02' ||
+        errMsg.includes('permission denied') ||
+        errMsg.includes('invalid input syntax');
+      if (nonRetryable) break;
     }
 
     if (error || !data || typeof data !== 'object') {
@@ -1182,7 +1198,7 @@ export async function settleTradeAtomicallyInSupabase(
         ? params.exitPrice
         : safeEntry;
 
-    const { data, error } = await client.rpc('settle_trade_atomic', {
+    const rpcPayload = {
       p_user_id: targetUserId,
       p_trade_id: tradeId,
       p_email: cleanEmail ?? null,
@@ -1200,7 +1216,28 @@ export async function settleTradeAtomicallyInSupabase(
       p_settled_at: settledAtMs,
       p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
       p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
-    });
+    };
+
+    let data: unknown = null;
+    let error: { code?: string; message?: string } | null = null;
+    const retryDelays = [0, 180, 420, 850];
+    for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+      }
+      const resp = await client.rpc('settle_trade_atomic', rpcPayload);
+      data = resp.data;
+      error = resp.error;
+      if (!error && data && typeof data === 'object') break;
+      const errCode = error?.code || '';
+      const errMsg = (error?.message || '').toLowerCase();
+      const nonRetryable =
+        errCode === '23514' ||
+        errCode === '22P02' ||
+        errMsg.includes('permission denied') ||
+        errMsg.includes('invalid input syntax');
+      if (nonRetryable) break;
+    }
 
     if (error || !data || typeof data !== 'object') {
       if (error) {
@@ -1210,6 +1247,10 @@ export async function settleTradeAtomicallyInSupabase(
     }
 
     const raw = data as Record<string, unknown>;
+    if (raw.ok === false) {
+      console.warn('[supabaseStore] settle_trade_atomic rejected:', raw.reason, raw.error);
+      return null;
+    }
     const nextUser = profileRowToQuotexUser(raw.profile as Record<string, unknown> | undefined);
     const nextTrade = tradeRowToQuotexTradeDoc(raw.trade as Record<string, unknown> | undefined);
     const nextDaily = dailyBalanceRowToDoc(raw.daily_balance as Record<string, unknown> | undefined);
@@ -1711,7 +1752,7 @@ export async function syncSessionStateAtomicallyInSupabase(params: {
   const cleanedPending = Array.isArray(params.pendingLiveTrades)
     ? params.pendingLiveTrades
         .filter((t) => t && t.id && !excluded.has(t.id))
-        .slice(0, 30)
+        .slice(0, 50)
         .map((t) => ({ ...t, stakeDeducted: true }))
     : null;
   const cleanedMethods = Array.isArray(params.depositedMethodIds)
@@ -4484,7 +4525,7 @@ export function subscribeSupabaseTradesRealtime(
         .or(filters.join(','))
         .order('created_at', { ascending: false })
         .order('settled_at', { ascending: false })
-        .limit(100);
+        .limit(500);
       if (error || !Array.isArray(data)) return;
 
       const out: QuotexTradeDoc[] = [];

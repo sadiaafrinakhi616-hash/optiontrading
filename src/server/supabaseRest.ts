@@ -2252,28 +2252,39 @@ export async function openLiveTradeInSupabaseRest(params: {
       : null;
 
   try {
-    let res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...baseArgs,
-        p_trade_id: cleanTradeId,
-        p_pending_trade: sanitizedPending,
-      }),
-    });
-    if (res && !res.ok && (res.status === 404 || res.status === 400)) {
+    const retryDelays = [0, 180, 420];
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+      }
       res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
         method: 'POST',
         body: JSON.stringify({
           ...baseArgs,
           p_trade_id: cleanTradeId,
+          p_pending_trade: sanitizedPending,
         }),
       });
-    }
-    if (res && !res.ok && (res.status === 404 || res.status === 400)) {
-      res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
-        method: 'POST',
-        body: JSON.stringify(baseArgs),
-      });
+      if (res && !res.ok && (res.status === 404 || res.status === 400)) {
+        res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...baseArgs,
+            p_trade_id: cleanTradeId,
+          }),
+        });
+      }
+      if (res && !res.ok && (res.status === 404 || res.status === 400)) {
+        res = await supabaseRestFetch('rpc/open_live_trade_atomic', {
+          method: 'POST',
+          body: JSON.stringify(baseArgs),
+        });
+      }
+      if (res && res.ok) break;
+      if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        break;
+      }
     }
     if (!res || !res.ok) return { ok: false, reason: 'UNAVAILABLE' };
 
@@ -2316,31 +2327,43 @@ export async function settleTradeAtomicInSupabaseRest(params: {
   if (!cleanId || !trade.id) return { ok: false };
 
   try {
-    const res = await supabaseRestFetch('rpc/settle_trade_atomic', {
-      method: 'POST',
-      body: JSON.stringify({
-        p_user_id: cleanId,
-        p_trade_id: trade.id,
-        p_email: normalizeEmail(params.email) ?? null,
-        p_display_name: (params.displayName || '').trim().slice(0, 80) || 'Trader',
-        p_country: (params.country || '').trim().slice(0, 60) || 'BD',
-        p_symbol: (trade.symbol || 'EURUSD_OTC').slice(0, 24),
-        p_pair: (trade.pair || 'EUR/USD (OTC)').slice(0, 40),
-        p_direction: trade.direction === 'DOWN' ? 'SELL' : 'BUY',
-        p_amount: roundUsd(Math.max(0.01, trade.amount)),
-        p_payout_percent: Number.isFinite(trade.payoutPercent) ? trade.payoutPercent : 85,
-        p_entry_price: trade.entryPrice > 0 ? trade.entryPrice : 1,
-        p_exit_price: trade.closePrice > 0 ? trade.closePrice : trade.entryPrice || 1,
-        p_opened_at: Math.floor(trade.openedAt || trade.settledAt - 60_000),
-        p_expires_at: Math.floor(trade.expiresAt || trade.settledAt),
-        p_settled_at: Math.floor(trade.settledAt || Date.now()),
-        p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
-        p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
-      }),
+    const rpcBody = JSON.stringify({
+      p_user_id: cleanId,
+      p_trade_id: trade.id,
+      p_email: normalizeEmail(params.email) ?? null,
+      p_display_name: (params.displayName || '').trim().slice(0, 80) || 'Trader',
+      p_country: (params.country || '').trim().slice(0, 60) || 'BD',
+      p_symbol: (trade.symbol || 'EURUSD_OTC').slice(0, 24),
+      p_pair: (trade.pair || 'EUR/USD (OTC)').slice(0, 40),
+      p_direction: trade.direction === 'DOWN' ? 'SELL' : 'BUY',
+      p_amount: roundUsd(Math.max(0.01, trade.amount)),
+      p_payout_percent: Number.isFinite(trade.payoutPercent) ? trade.payoutPercent : 85,
+      p_entry_price: trade.entryPrice > 0 ? trade.entryPrice : 1,
+      p_exit_price: trade.closePrice > 0 ? trade.closePrice : trade.entryPrice || 1,
+      p_opened_at: Math.floor(trade.openedAt || trade.settledAt - 60_000),
+      p_expires_at: Math.floor(trade.expiresAt || trade.settledAt),
+      p_settled_at: Math.floor(trade.settledAt || Date.now()),
+      p_seed_balance: roundUsd(Math.max(0, Number(params.seedInitialBalance ?? 0) || 0)),
+      p_stake_already_deducted: params.stakeAlreadyDeducted !== false,
     });
+    const retryDelays = [0, 180, 420];
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+      }
+      res = await supabaseRestFetch('rpc/settle_trade_atomic', {
+        method: 'POST',
+        body: rpcBody,
+      });
+      if (res && res.ok) break;
+      if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        break;
+      }
+    }
     if (!res || !res.ok) return { ok: false };
     const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!data) return { ok: false };
+    if (!data || data.ok === false) return { ok: false };
     return {
       ok: true,
       alreadySettled: data.already_settled === true,
