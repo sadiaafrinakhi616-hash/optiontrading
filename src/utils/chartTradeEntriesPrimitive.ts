@@ -248,9 +248,7 @@ function drawBatchedConnectorLines(
   vpr: number
 ): void {
   const hLineWidthPx = Math.max(1, Math.round(1.25 * vpr));
-  const vLineWidthPx = Math.max(1, Math.round(1.25 * hpr));
   let hasHorz = false;
-  let hasVert = false;
 
   ctx.strokeStyle = color;
   ctx.beginPath();
@@ -258,39 +256,22 @@ function drawBatchedConnectorLines(
     const item = entries[i];
     if (item.direction !== direction) continue;
 
-    // Horizontal connector from pill to entry
-    const syBadge = snapBitmapLineCoord(item.badgeY, vpr, hLineWidthPx);
-    ctx.moveTo(Math.round(item.badgeLeftX * hpr), syBadge);
-    ctx.lineTo(Math.round(item.entryX * hpr), syBadge);
+    // Horizontal connector from pill to entry (only when pill aligns with entry price)
+    if (Math.abs(item.badgeY - item.entryY) <= 1) {
+      const syBadge = snapBitmapLineCoord(item.badgeY, vpr, hLineWidthPx);
+      ctx.moveTo(Math.round(item.badgeLeftX * hpr), syBadge);
+      ctx.lineTo(Math.round(item.entryX * hpr), syBadge);
+    }
 
     // Horizontal connector from entry to expiry
     const syEntry = snapBitmapLineCoord(item.entryY, vpr, hLineWidthPx);
     ctx.moveTo(Math.round(item.entryX * hpr), syEntry);
     ctx.lineTo(Math.round(item.endX * hpr), syEntry);
     hasHorz = true;
-
-    if (Math.abs(item.badgeY - item.entryY) > 1) {
-      hasVert = true;
-    }
   }
 
   if (hasHorz) {
     ctx.lineWidth = hLineWidthPx;
-    ctx.stroke();
-  }
-
-  if (hasVert) {
-    ctx.beginPath();
-    for (let i = 0; i < entries.length; i += 1) {
-      const item = entries[i];
-      if (item.direction !== direction) continue;
-      if (Math.abs(item.badgeY - item.entryY) > 1) {
-        const sxEntry = snapBitmapLineCoord(item.entryX, hpr, vLineWidthPx);
-        ctx.moveTo(sxEntry, Math.round(item.badgeY * vpr));
-        ctx.lineTo(sxEntry, Math.round(item.entryY * vpr));
-      }
-    }
-    ctx.lineWidth = vLineWidthPx;
     ctx.stroke();
   }
 }

@@ -422,8 +422,9 @@ export function detectSupportResistanceLevels(
 }
 
 export const CHART_ZOOM_STORAGE_KEY = 'ot_chart_zoom_v1';
-export const CHART_ZOOM_MIN_BAR_SPACING = 3.5;
-export const CHART_ZOOM_MAX_BAR_SPACING = 44;
+// Matched directly to Quotex min zoom (~5.5px/bar, ~152 candles) and max zoom (~56px/bar, ~15 candles)
+export const CHART_ZOOM_MIN_BAR_SPACING = 5.5;
+export const CHART_ZOOM_MAX_BAR_SPACING = 56;
 
 export function getDefaultChartZoom(isMobile: boolean): {
   barSpacing: number;
@@ -433,6 +434,11 @@ export function getDefaultChartZoom(isMobile: boolean): {
     barSpacing: isMobile ? 7.8 : 11,
     rightOffset: isMobile ? 14 : 11,
   };
+}
+
+export function getDefaultRightOffsetPixels(isMobile: boolean): number {
+  const defaults = getDefaultChartZoom(isMobile);
+  return Math.round(defaults.barSpacing * defaults.rightOffset);
 }
 
 export function clampBarSpacing(value: unknown, isMobile: boolean): number {

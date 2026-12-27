@@ -19,6 +19,7 @@ import {
   formatUtcClock,
   getCandleRemainingSeconds,
   layoutHorizontalEntryPills,
+  getDefaultRightOffsetPixels,
   parseSavedChartZoom,
   resolveCollisionFreeOffsets,
   resolveTimeCoordinateStable,
@@ -195,19 +196,36 @@ test('doesPointOverlapBoxes detects swing tag overlap against active trade pills
 });
 
 test('chart zoom helpers clamp barSpacing/rightOffset, step smoothly, and restore saved JSON safely', () => {
-  assert.equal(clampBarSpacing(1, false), CHART_ZOOM_MIN_BAR_SPACING);
-  assert.equal(clampBarSpacing(999, false), CHART_ZOOM_MAX_BAR_SPACING);
+  assert.equal(CHART_ZOOM_MIN_BAR_SPACING, 5.5);
+  assert.equal(CHART_ZOOM_MAX_BAR_SPACING, 56);
+  assert.equal(clampBarSpacing(1, false), 5.5);
+  assert.equal(clampBarSpacing(3.5, false), 5.5);
+  assert.equal(clampBarSpacing(999, false), 56);
   assert.equal(clampRightOffset(1, false), 2);
   assert.equal(clampRightOffset(120, true), 60);
+  assert.equal(getDefaultRightOffsetPixels(false), 121);
+  assert.equal(getDefaultRightOffsetPixels(true), 109);
 
   const zoomedIn = computeZoomStepSpacing(11, 'in', false);
   const zoomedOut = computeZoomStepSpacing(11, 'out', false);
   assert.ok(zoomedIn > 11 && zoomedOut < 11);
 
+  let minReached = 11;
+  let maxReached = 11;
+  for (let i = 0; i < 20; i += 1) {
+    minReached = computeZoomStepSpacing(minReached, 'out', false);
+    maxReached = computeZoomStepSpacing(maxReached, 'in', false);
+  }
+  assert.equal(minReached, 5.5);
+  assert.equal(maxReached, 56);
+
   const restored = parseSavedChartZoom(JSON.stringify({ barSpacing: 18.5, rightOffset: 15 }), false);
   assert.equal(restored.hasSaved, true);
   assert.equal(restored.barSpacing, 18.5);
   assert.equal(restored.rightOffset, 15);
+
+  const upgradedMin = parseSavedChartZoom(JSON.stringify({ barSpacing: 3.5, rightOffset: 11 }), false);
+  assert.equal(upgradedMin.barSpacing, 5.5);
 
   const corrupt = parseSavedChartZoom('not-json', true);
   assert.equal(corrupt.hasSaved, false);

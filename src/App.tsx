@@ -135,7 +135,12 @@ import {
   type PersistedAdminSnapshot,
   type PlatformVolumeStats,
 } from './utils/adminSharedStore';
-import { playTradeSound, primeTradeAudio } from './utils/sound';
+import {
+  playTradeOutcomeSound,
+  playTradeSound,
+  primeTradeAudio,
+  resolveBatchTradeOutcomeSound,
+} from './utils/sound';
 import {
   loadPlatformSettings,
   savePlatformSettings,
@@ -590,6 +595,8 @@ export default function App() {
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings>(() =>
     loadPlatformSettings()
   );
+  const platformSettingsRef = useRef<PlatformSettings>(platformSettings);
+  platformSettingsRef.current = platformSettings;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileStripVisible, setMobileStripVisible] = useState(true);
   const [mobileHelpOpen, setMobileHelpOpen] = useState(false);
@@ -4251,6 +4258,7 @@ export default function App() {
   const settleExpiredTradesLocally = useCallback(() => {
     const now = Date.now() + clockOffsetMsRef.current;
     ledgerUpdatedAtRef.current = Math.max(ledgerUpdatedAtRef.current + 1, now);
+    let settledBatch: ClosedTrade[] = [];
     setAccount((prev) => {
       if (prev.activeTrades.length === 0) return prev;
       const existingClosedIds = new Set(prev.closedTrades.map((t) => t.id));
@@ -4315,6 +4323,7 @@ export default function App() {
       }
 
       if (newlyClosed.length === 0) return prev;
+      settledBatch = newlyClosed;
       const nextDemo = prev.accountMode === 'DEMO' ? runningBalance : prev.demoBalance;
       const nextLive = prev.accountMode === 'LIVE' ? runningBalance : prev.liveBalance;
       const nextClosedList = mergeClosedTradesById(newlyClosed, prev.closedTrades, 400);
@@ -4353,6 +4362,12 @@ export default function App() {
       accountRef.current = nextAccount;
       return nextAccount;
     });
+    if (settledBatch.length > 0 && platformSettingsRef.current.soundEnabled) {
+      const outcomeSound = resolveBatchTradeOutcomeSound(settledBatch);
+      if (outcomeSound) {
+        playTradeOutcomeSound(outcomeSound);
+      }
+    }
   }, [mergeLiveClosedTradesList, syncDemoLedger]);
 
   // Instant 0ms expiry settlement + background atomic Firestore/server persistence
@@ -4706,6 +4721,15 @@ export default function App() {
             accountRef.current = updated;
             return updated;
           });
+
+          if (platformSettingsRef.current.soundEnabled) {
+            const outcomeSound = resolveBatchTradeOutcomeSound(
+              optimisticOutputs.map((s) => ({ outcome: s.result, profitLoss: s.pnl }))
+            );
+            if (outcomeSound) {
+              playTradeOutcomeSound(outcomeSound);
+            }
+          }
 
           // Immediately update shared root Admin state so switching to Admin shows exact balance & volume
           const settledVolumeDelta = roundUsd(

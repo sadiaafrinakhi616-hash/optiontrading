@@ -75,6 +75,7 @@ import {
   formatCandleCountdown,
   getCandleRemainingSeconds,
   getDefaultChartZoom,
+  getDefaultRightOffsetPixels,
   parseSavedChartZoom,
   shouldAutoScrollToLiveCandle,
   type OverlayBox,
@@ -576,6 +577,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         timeVisible: true,
         secondsVisible: true,
         rightOffset: initialZoom.rightOffset,
+        rightOffsetPixels: getDefaultRightOffsetPixels(lastIsMobile),
         barSpacing: initialZoom.barSpacing,
         minBarSpacing: CHART_ZOOM_MIN_BAR_SPACING,
         maxBarSpacing: CHART_ZOOM_MAX_BAR_SPACING,
@@ -729,6 +731,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 : {
                     timeScale: {
                       rightOffset: nextDefaults.rightOffset,
+                      rightOffsetPixels: getDefaultRightOffsetPixels(isMobile),
                       barSpacing: nextDefaults.barSpacing,
                     },
                   }),
@@ -966,6 +969,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         timeScale: {
           barSpacing: defaults.barSpacing,
           rightOffset: defaults.rightOffset,
+          rightOffsetPixels: getDefaultRightOffsetPixels(isMobile),
         },
       });
       chartGesturesLockedRef.current = false;
@@ -995,23 +999,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const currentSpacing =
       chart.timeScale().options().barSpacing ?? savedZoomRef.current.barSpacing;
     const nextSpacing = computeZoomStepSpacing(currentSpacing, direction, isMobile);
-    const currentOffset = clampRightOffset(
-      chart.timeScale().options().rightOffset ?? savedZoomRef.current.rightOffset,
-      isMobile
-    );
-    savedZoomRef.current = {
-      barSpacing: nextSpacing,
-      rightOffset: currentOffset,
-      hasSaved: true,
-    };
-    try {
-      window.localStorage.setItem(
-        CHART_ZOOM_STORAGE_KEY,
-        JSON.stringify({ barSpacing: nextSpacing, rightOffset: currentOffset })
-      );
-    } catch {
-      // Ignore storage errors
-    }
     suppressRangeEventsRef.current = true;
     try {
       chart.applyOptions({
@@ -1021,6 +1008,27 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       });
     } finally {
       suppressRangeEventsRef.current = false;
+    }
+    const rawScrollPos = chart.timeScale().scrollPosition();
+    const nextOffset =
+      Number.isFinite(rawScrollPos) && rawScrollPos >= 0
+        ? clampRightOffset(rawScrollPos, isMobile)
+        : clampRightOffset(
+            chart.timeScale().options().rightOffset ?? savedZoomRef.current.rightOffset,
+            isMobile
+          );
+    savedZoomRef.current = {
+      barSpacing: nextSpacing,
+      rightOffset: nextOffset,
+      hasSaved: true,
+    };
+    try {
+      window.localStorage.setItem(
+        CHART_ZOOM_STORAGE_KEY,
+        JSON.stringify({ barSpacing: nextSpacing, rightOffset: nextOffset })
+      );
+    } catch {
+      // Ignore storage errors
     }
     entriesPrimitiveRef.current?.requestUpdate();
     drawingsPrimitiveRef.current?.requestUpdate();
