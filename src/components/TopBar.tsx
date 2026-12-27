@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { Logo } from './Logo';
 import { NotificationsPopover } from './NotificationsPopover';
+import { AccountTierIcon, AccountTierModal } from './AccountBalanceBadge';
+import { getAccountTierProgress } from '../shared/accountTier';
 import {
   DEMO_REFILL_TARGET,
   formatCurrency,
@@ -71,6 +73,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleMobileMenu,
 }) => {
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [tierModalOpen, setTierModalOpen] = useState(false);
   const [refillingDemo, setRefillingDemo] = useState(false);
   const switcherRef = useRef<HTMLDivElement>(null);
   const notificationsRef = useRef<HTMLDivElement>(null);
@@ -118,6 +121,8 @@ export const TopBar: React.FC<TopBarProps> = ({
     : '';
 
   const isLive = accountMode === 'LIVE';
+  const liveTierProgress = getAccountTierProgress(liveBalance);
+  const liveTier = liveTierProgress.currentTier;
 
   const handleSelectMode = (mode: AccountMode) => {
     setSwitcherOpen(false);
@@ -170,26 +175,37 @@ export const TopBar: React.FC<TopBarProps> = ({
               isLive ? 'border-[#00c853]/45' : 'border-[#38bdf8]/45'
             }`}
           >
-            <div className="flex flex-col sm:flex-row sm:items-baseline sm:gap-2 text-left leading-none">
-              <span
-                data-testid="active-account-mode"
-                className={`inline-flex items-center gap-1 text-[9px] sm:text-[11px] font-bold uppercase tracking-wider whitespace-nowrap ${
-                  isLive ? 'text-[#00c853]' : 'text-[#38bdf8]'
-                }`}
-              >
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              {isLive && (
                 <span
-                  aria-hidden="true"
-                  className={`w-1.5 h-1.5 rounded-full ${isLive ? 'bg-[#00c853]' : 'bg-[#38bdf8]'}`}
-                />
-                <span className="sm:hidden">{isLive ? 'LIVE' : 'DEMO'}</span>
-                <span className="hidden sm:inline">{isLive ? 'Live Account' : 'Demo Account'}</span>
-              </span>
+                  data-testid="topbar-live-tier-badge"
+                  title={`${liveTier.title} Account Level`}
+                  className="inline-flex items-center justify-center shrink-0"
+                >
+                  <AccountTierIcon tierId={liveTier.id} size="xs" />
+                </span>
+              )}
+              <div className="flex flex-col sm:flex-row sm:items-baseline sm:gap-2 text-left leading-none">
+                <span
+                  data-testid="active-account-mode"
+                  className={`inline-flex items-center gap-1 text-[9px] sm:text-[11px] font-bold uppercase tracking-wider whitespace-nowrap ${
+                    isLive ? 'text-[#00c853]' : 'text-[#38bdf8]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`w-1.5 h-1.5 rounded-full ${isLive ? 'bg-[#00c853]' : 'bg-[#38bdf8]'}`}
+                  />
+                  <span className="sm:hidden">{isLive ? 'LIVE' : 'DEMO'}</span>
+                  <span className="hidden sm:inline">{isLive ? 'Live Account' : 'Demo Account'}</span>
+                </span>
               <span
                 data-testid="account-balance"
                 className="text-[11px] sm:text-[15px] font-semibold text-white font-mono tabular-nums whitespace-nowrap mt-0.5 sm:mt-0"
               >
                 {formatCurrency(balance)}
               </span>
+              </div>
             </div>
             <ChevronDown
               className={`w-3.5 h-3.5 text-slate-400 transition-transform shrink-0 ${
@@ -312,6 +328,60 @@ export const TopBar: React.FC<TopBarProps> = ({
                 )}
               </div>
 
+              {/* Live Account Level / Balance Badge Summary */}
+              <button
+                type="button"
+                data-testid="open-account-tier-modal-btn"
+                onClick={() => {
+                  setSwitcherOpen(false);
+                  setTierModalOpen(true);
+                }}
+                className="w-full rounded-xl border border-white/[0.08] bg-[#141923] hover:bg-[#1a2130] hover:border-white/[0.18] px-3 py-2.5 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AccountTierIcon tierId={liveTier.id} size="sm" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-extrabold tracking-wide text-white">
+                          {liveTier.title}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-full bg-[#1da1f2] text-white text-[9px] font-extrabold uppercase leading-none">
+                          ACTIVE
+                        </span>
+                        {liveTier.profitBonusPercent > 0 && (
+                          <span
+                            className="text-[10px] font-extrabold leading-none"
+                            style={{ color: liveTier.accentColor }}
+                          >
+                            +{liveTier.profitBonusPercent}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400 mt-0.5 truncate">
+                        {liveTierProgress.nextTier
+                          ? `${formatCurrency(liveTierProgress.remainingToNext)} to ${liveTierProgress.nextTier.title}`
+                          : 'Highest live level unlocked'}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[10.5px] font-semibold text-slate-300 shrink-0">
+                    Levels
+                  </span>
+                </div>
+                {liveTierProgress.nextTier && (
+                  <div className="mt-2 h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${liveTierProgress.progressPercent}%`,
+                        backgroundColor: liveTierProgress.nextTier.accentColor,
+                      }}
+                    />
+                  </div>
+                )}
+              </button>
+
               {isLive && liveBalance < 10 && (
                 <button
                   type="button"
@@ -328,6 +398,13 @@ export const TopBar: React.FC<TopBarProps> = ({
             </>
           )}
         </div>
+
+        <AccountTierModal
+          open={tierModalOpen}
+          liveBalance={liveBalance}
+          onClose={() => setTierModalOpen(false)}
+          onDeposit={onNavigateDeposit}
+        />
 
         {/* Notification Bell with Coral-Red Unread Pill Badge (Desktop & Phone) */}
         <div className="relative shrink-0" ref={notificationsRef}>

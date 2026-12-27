@@ -7715,6 +7715,7 @@ export default function App() {
             <ProfileView
               key={user.id}
               user={user}
+              liveBalance={account.liveBalance}
               onUpdateProfile={handleUpdateProfile}
               onUpdateAvatar={handleUpdateAvatar}
               onSubmitVerification={handleSubmitVerification}

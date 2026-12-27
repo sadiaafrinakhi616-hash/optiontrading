@@ -18,9 +18,13 @@ import {
   type IdDocumentType,
   type UserProfile,
 } from '../shared/auth';
+import { AccountTierCards } from './AccountBalanceBadge';
+import { getAccountTierProgress } from '../shared/accountTier';
+import { formatCurrency } from '../shared/trading';
 
 interface ProfileViewProps {
   user: UserProfile;
+  liveBalance?: number;
   onUpdateProfile: (params: {
     fullName: string;
     country: string;
@@ -140,6 +144,7 @@ async function compressImageToDataUrl(file: File): Promise<{
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
   user,
+  liveBalance = 0,
   onUpdateProfile,
   onUpdateAvatar,
   onSubmitVerification,
@@ -833,6 +838,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             )}
           </div>
         </div>
+
+        {/* Live Balance Account Level Badges (STANDARD / PRO / VIP) */}
+        <section className="rounded-2xl bg-[#131722] border border-white/[0.08] p-4 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div>
+              <h2 className="text-base font-bold text-white">Account Levels</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Automatically updated from your live trading balance.
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-2 rounded-lg bg-[#1c222e] border border-white/[0.08] px-3 py-1.5 text-xs">
+              <span className="text-slate-400">Live Balance:</span>
+              <span className="font-mono tabular-nums font-bold text-white">
+                {formatCurrency(getAccountTierProgress(liveBalance).safeBalance)}
+              </span>
+            </div>
+          </div>
+          <AccountTierCards liveBalance={liveBalance} />
+        </section>
       </div>
     </div>
   );
