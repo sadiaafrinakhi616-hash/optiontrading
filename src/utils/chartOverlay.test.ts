@@ -18,6 +18,7 @@ import {
   formatEntryPillAmount,
   formatUtcClock,
   getCandleRemainingSeconds,
+  getChartZoomBounds,
   layoutHorizontalEntryPills,
   getDefaultRightOffsetPixels,
   parseSavedChartZoom,
@@ -198,13 +199,18 @@ test('doesPointOverlapBoxes detects swing tag overlap against active trade pills
 test('chart zoom helpers clamp barSpacing/rightOffset, step smoothly, and restore saved JSON safely', () => {
   assert.equal(CHART_ZOOM_MIN_BAR_SPACING, 5.5);
   assert.equal(CHART_ZOOM_MAX_BAR_SPACING, 56);
+  assert.deepEqual(getChartZoomBounds(false), { minBarSpacing: 5.5, maxBarSpacing: 56 });
+  assert.deepEqual(getChartZoomBounds(true), { minBarSpacing: 4.7, maxBarSpacing: 50 });
   assert.equal(clampBarSpacing(1, false), 5.5);
   assert.equal(clampBarSpacing(3.5, false), 5.5);
   assert.equal(clampBarSpacing(999, false), 56);
+  assert.equal(clampBarSpacing(1, true), 4.7);
+  assert.equal(clampBarSpacing(999, true), 50);
   assert.equal(clampRightOffset(1, false), 2);
+  assert.equal(clampRightOffset(0.5, true), 1);
   assert.equal(clampRightOffset(120, true), 60);
   assert.equal(getDefaultRightOffsetPixels(false), 121);
-  assert.equal(getDefaultRightOffsetPixels(true), 109);
+  assert.equal(getDefaultRightOffsetPixels(true), 55);
 
   const zoomedIn = computeZoomStepSpacing(11, 'in', false);
   const zoomedOut = computeZoomStepSpacing(11, 'out', false);
@@ -212,12 +218,18 @@ test('chart zoom helpers clamp barSpacing/rightOffset, step smoothly, and restor
 
   let minReached = 11;
   let maxReached = 11;
+  let mobileMinReached = 7.8;
+  let mobileMaxReached = 7.8;
   for (let i = 0; i < 20; i += 1) {
     minReached = computeZoomStepSpacing(minReached, 'out', false);
     maxReached = computeZoomStepSpacing(maxReached, 'in', false);
+    mobileMinReached = computeZoomStepSpacing(mobileMinReached, 'out', true);
+    mobileMaxReached = computeZoomStepSpacing(mobileMaxReached, 'in', true);
   }
   assert.equal(minReached, 5.5);
   assert.equal(maxReached, 56);
+  assert.equal(mobileMinReached, 4.7);
+  assert.equal(mobileMaxReached, 50);
 
   const restored = parseSavedChartZoom(JSON.stringify({ barSpacing: 18.5, rightOffset: 15 }), false);
   assert.equal(restored.hasSaved, true);

@@ -422,9 +422,27 @@ export function detectSupportResistanceLevels(
 }
 
 export const CHART_ZOOM_STORAGE_KEY = 'ot_chart_zoom_v1';
-// Matched directly to Quotex min zoom (~5.5px/bar, ~152 candles) and max zoom (~56px/bar, ~15 candles)
+// Desktop matched to Quotex (~5.5px/bar ~152 candles min, ~56px/bar ~15 candles max)
 export const CHART_ZOOM_MIN_BAR_SPACING = 5.5;
 export const CHART_ZOOM_MAX_BAR_SPACING = 56;
+// Phone matched to Quotex mobile (~4.7px/bar ~57 candles min, ~50px/bar ~5.4 candles max)
+export const CHART_ZOOM_MOBILE_MIN_BAR_SPACING = 4.7;
+export const CHART_ZOOM_MOBILE_MAX_BAR_SPACING = 50;
+
+export function getChartZoomBounds(isMobile: boolean): {
+  minBarSpacing: number;
+  maxBarSpacing: number;
+} {
+  return isMobile
+    ? {
+        minBarSpacing: CHART_ZOOM_MOBILE_MIN_BAR_SPACING,
+        maxBarSpacing: CHART_ZOOM_MOBILE_MAX_BAR_SPACING,
+      }
+    : {
+        minBarSpacing: CHART_ZOOM_MIN_BAR_SPACING,
+        maxBarSpacing: CHART_ZOOM_MAX_BAR_SPACING,
+      };
+}
 
 export function getDefaultChartZoom(isMobile: boolean): {
   barSpacing: number;
@@ -432,7 +450,7 @@ export function getDefaultChartZoom(isMobile: boolean): {
 } {
   return {
     barSpacing: isMobile ? 7.8 : 11,
-    rightOffset: isMobile ? 14 : 11,
+    rightOffset: isMobile ? 7 : 11,
   };
 }
 
@@ -446,10 +464,8 @@ export function clampBarSpacing(value: unknown, isMobile: boolean): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     return fallback;
   }
-  const clamped = Math.max(
-    CHART_ZOOM_MIN_BAR_SPACING,
-    Math.min(CHART_ZOOM_MAX_BAR_SPACING, value)
-  );
+  const { minBarSpacing, maxBarSpacing } = getChartZoomBounds(isMobile);
+  const clamped = Math.max(minBarSpacing, Math.min(maxBarSpacing, value));
   return Math.round(clamped * 100) / 100;
 }
 
@@ -458,7 +474,8 @@ export function clampRightOffset(value: unknown, isMobile: boolean): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return fallback;
   }
-  const clamped = Math.max(2, Math.min(60, value));
+  const minOffset = isMobile ? 1 : 2;
+  const clamped = Math.max(minOffset, Math.min(60, value));
   return Math.round(clamped * 100) / 100;
 }
 

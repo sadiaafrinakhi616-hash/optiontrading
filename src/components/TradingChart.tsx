@@ -62,8 +62,6 @@ import {
   stepClientFallbackCandle,
 } from '../utils/apiClient';
 import {
-  CHART_ZOOM_MAX_BAR_SPACING,
-  CHART_ZOOM_MIN_BAR_SPACING,
   CHART_ZOOM_STORAGE_KEY,
   clampBarSpacing,
   clampRightOffset,
@@ -74,6 +72,7 @@ import {
   findVisibleSwingExtremes,
   formatCandleCountdown,
   getCandleRemainingSeconds,
+  getChartZoomBounds,
   getDefaultChartZoom,
   getDefaultRightOffsetPixels,
   parseSavedChartZoom,
@@ -579,8 +578,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         rightOffset: initialZoom.rightOffset,
         rightOffsetPixels: getDefaultRightOffsetPixels(lastIsMobile),
         barSpacing: initialZoom.barSpacing,
-        minBarSpacing: CHART_ZOOM_MIN_BAR_SPACING,
-        maxBarSpacing: CHART_ZOOM_MAX_BAR_SPACING,
+        minBarSpacing: getChartZoomBounds(lastIsMobile).minBarSpacing,
+        maxBarSpacing: getChartZoomBounds(lastIsMobile).maxBarSpacing,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
           const sec = typeof time === 'number' ? time : Number(time);
           if (!Number.isFinite(sec)) return '';
@@ -727,12 +726,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 minimumWidth: isMobile ? 64 : 68,
               },
               ...(savedZoomRef.current.hasSaved
-                ? {}
+                ? {
+                    timeScale: {
+                      minBarSpacing: getChartZoomBounds(isMobile).minBarSpacing,
+                      maxBarSpacing: getChartZoomBounds(isMobile).maxBarSpacing,
+                    },
+                  }
                 : {
                     timeScale: {
                       rightOffset: nextDefaults.rightOffset,
                       rightOffsetPixels: getDefaultRightOffsetPixels(isMobile),
                       barSpacing: nextDefaults.barSpacing,
+                      minBarSpacing: getChartZoomBounds(isMobile).minBarSpacing,
+                      maxBarSpacing: getChartZoomBounds(isMobile).maxBarSpacing,
                     },
                   }),
             });
@@ -970,6 +976,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           barSpacing: defaults.barSpacing,
           rightOffset: defaults.rightOffset,
           rightOffsetPixels: getDefaultRightOffsetPixels(isMobile),
+          minBarSpacing: getChartZoomBounds(isMobile).minBarSpacing,
+          maxBarSpacing: getChartZoomBounds(isMobile).maxBarSpacing,
         },
       });
       chartGesturesLockedRef.current = false;
