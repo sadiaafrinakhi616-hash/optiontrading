@@ -76,13 +76,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     id: NavTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
+    hoverIconClass: string;
   }[] = [
-    { id: 'trade', label: labels.trade, icon: CandlestickChart },
-    { id: 'deposit', label: labels.deposit, icon: ArrowDownToLine },
-    { id: 'withdraw', label: labels.withdraw, icon: ArrowUpFromLine },
-    { id: 'transactions', label: labels.transactions, icon: ReceiptText },
-    { id: 'leaderboard', label: labels.leaderboard, icon: Trophy },
-    { id: 'profile', label: labels.profile, icon: UserCheck },
+    { id: 'trade', label: labels.trade, icon: CandlestickChart, hoverIconClass: 'group-hover:text-[#00e676]' },
+    { id: 'deposit', label: labels.deposit, icon: ArrowDownToLine, hoverIconClass: 'group-hover:text-[#2ee68a]' },
+    { id: 'withdraw', label: labels.withdraw, icon: ArrowUpFromLine, hoverIconClass: 'group-hover:text-[#38bdf8]' },
+    { id: 'transactions', label: labels.transactions, icon: ReceiptText, hoverIconClass: 'group-hover:text-white' },
+    { id: 'leaderboard', label: labels.leaderboard, icon: Trophy, hoverIconClass: 'group-hover:text-amber-400' },
+    { id: 'profile', label: labels.profile, icon: UserCheck, hoverIconClass: 'group-hover:text-violet-300' },
   ];
 
   const handleSelect = (tab: NavTab) => {
@@ -91,7 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const navContent = (
-    <nav aria-label="Primary Navigation" className="flex flex-col gap-1 2xl:gap-1.5 p-1.5 2xl:p-2 flex-1 min-h-0">
+    <nav aria-label="Primary Navigation" className="flex flex-col gap-1.5 2xl:gap-2 p-1.5 2xl:p-2 flex-1 min-h-0">
       {navItems.map((item) => {
         const Icon = item.icon;
         const isActive =
@@ -107,25 +108,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={() => handleSelect(item.id)}
             aria-label={item.label}
             aria-current={isActive ? 'page' : undefined}
-            className={`group relative flex lg:flex-col items-center lg:justify-center gap-3 lg:gap-1 px-3.5 py-2.5 lg:px-1 lg:py-1.5 2xl:py-2.5 rounded-xl text-left lg:text-center transition-all cursor-pointer whitespace-nowrap lg:whitespace-normal shrink-0 ${
+            className={`group relative overflow-hidden flex lg:flex-col items-center lg:justify-center gap-3 lg:gap-1 px-3 py-2.5 lg:px-1 lg:py-2 2xl:py-2.5 rounded-xl text-left lg:text-center transition-all duration-150 cursor-pointer whitespace-nowrap lg:whitespace-normal shrink-0 active:translate-y-[0.5px] active:scale-[0.985] ${
               isActive
-                ? 'bg-gradient-to-b from-[#0b2316] to-[#05110a] text-[#00e676] border border-[#00c853]/45 shadow-[inset_0_1px_0_rgba(0,230,118,0.24),0_6px_16px_rgba(0,200,83,0.18)]'
-                : 'text-slate-400 hover:text-white hover:bg-gradient-to-b hover:from-[#151a24] hover:to-[#0a0d13] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_4px_10px_rgba(0,0,0,0.65)] border border-transparent hover:border-white/[0.08]'
+                ? 'bg-gradient-to-b from-[#103823] via-[#092115] to-[#05120b] text-[#00e676] border border-[#00e676]/55 shadow-[inset_0_1px_0_rgba(134,239,172,0.34),0_0_0_1px_rgba(0,200,83,0.12),0_8px_20px_rgba(0,200,83,0.2)]'
+                : 'bg-gradient-to-b from-[#161c26]/90 via-[#10141c]/90 to-[#0a0d12]/95 text-slate-300 border border-white/[0.065] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_3px_10px_rgba(0,0,0,0.48)] hover:from-[#1d2533] hover:via-[#141a24] hover:to-[#0d1118] hover:text-white hover:border-white/[0.15] hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_6px_14px_rgba(0,0,0,0.6)] hover:-translate-y-[0.5px]'
             }`}
           >
-            <Icon className="w-[18px] h-[18px] 2xl:w-5 2xl:h-5 shrink-0" aria-hidden="true" />
-            <span className="text-[13px] lg:text-[9px] 2xl:text-[10px] font-medium leading-none lg:leading-[1.12] whitespace-nowrap lg:whitespace-normal lg:text-center">
+            {/* Subtle top glass sheen */}
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-x-1.5 top-0 h-px rounded-full ${
+                isActive
+                  ? 'bg-gradient-to-r from-transparent via-[#69f0ae]/65 to-transparent'
+                  : 'bg-gradient-to-r from-transparent via-white/15 to-transparent opacity-60 group-hover:opacity-100'
+              }`}
+            />
+
+            {/* Crisp emerald edge bar for active state */}
+            {isActive && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute left-0 top-2 bottom-2 lg:top-2.5 lg:bottom-2.5 w-[2.5px] rounded-r-full bg-[#00e676] shadow-[0_0_10px_rgba(0,230,118,0.85)]"
+              />
+            )}
+
+            <span
+              className={`w-7 h-7 2xl:w-8 2xl:h-8 rounded-lg flex items-center justify-center shrink-0 transition-all duration-150 ${
+                isActive
+                  ? 'bg-[#00e676]/16 text-[#00e676] ring-1 ring-[#00e676]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]'
+                  : `bg-white/[0.035] text-slate-300 ring-1 ring-white/[0.05] group-hover:bg-white/[0.08] group-hover:ring-white/[0.12] ${item.hoverIconClass}`
+              }`}
+            >
+              <Icon className="w-[15px] h-[15px] 2xl:w-[17px] 2xl:h-[17px] shrink-0" aria-hidden="true" />
+            </span>
+
+            <span
+              className={`text-[13px] lg:text-[9px] 2xl:text-[10px] font-semibold tracking-[0.01em] leading-none lg:leading-[1.15] whitespace-nowrap lg:whitespace-normal lg:text-center transition-colors ${
+                isActive ? 'text-[#5cffad]' : 'text-slate-300 group-hover:text-white'
+              }`}
+            >
               {item.label}
             </span>
+
             {item.id === 'trade' && activeTradesCount > 0 && (
-              <span className="ml-auto lg:ml-0 lg:absolute lg:top-1 lg:right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#00c853] text-[#04140a] text-[10px] font-bold font-mono tabular-nums flex items-center justify-center ring-2 ring-[#151a21]">
+              <span className="ml-auto lg:ml-0 lg:absolute lg:top-1 lg:right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#00e676] text-[#04140a] text-[9.5px] font-extrabold font-mono tabular-nums flex items-center justify-center ring-2 ring-[#0b1610] shadow-[0_0_8px_rgba(0,230,118,0.45)]">
                 {activeTradesCount}
               </span>
             )}
             {item.id === 'profile' && user && user.kycStatus !== 'VERIFIED' && (
               <span
                 aria-hidden="true"
-                className={`ml-auto lg:ml-0 lg:absolute lg:top-1.5 lg:right-1.5 w-2 h-2 rounded-full ${
+                className={`ml-auto lg:ml-0 lg:absolute lg:top-1.5 lg:right-1.5 w-2 h-2 rounded-full ring-2 ring-[#10141c] ${
                   user.kycStatus === 'PENDING_REVIEW' ? 'bg-amber-400' : 'bg-slate-400'
                 }`}
               />
@@ -225,10 +258,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             }}
             title="Partner Program"
             aria-label="Open affiliate partner program"
-            className="w-full flex lg:flex-col items-center lg:justify-center gap-3 lg:gap-1 px-3.5 py-2.5 lg:px-1 lg:py-1.5 rounded-xl text-left lg:text-center text-slate-400 hover:text-[#00c853] hover:bg-white/[0.05] border border-transparent transition-colors cursor-pointer"
+            className="group w-full flex lg:flex-col items-center lg:justify-center gap-3 lg:gap-1 px-3 py-2 lg:px-1 lg:py-2 rounded-xl text-left lg:text-center bg-gradient-to-b from-[#161c26]/90 to-[#0a0d12]/95 hover:from-[#103823]/80 hover:to-[#06150d] text-slate-300 hover:text-[#5cffad] border border-white/[0.065] hover:border-[#00c853]/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_3px_10px_rgba(0,0,0,0.45)] transition-all duration-150 cursor-pointer active:scale-[0.985]"
           >
-            <Handshake className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="text-[13px] lg:text-[9px] font-medium leading-none whitespace-nowrap">
+            <span className="w-6 h-6 rounded-lg bg-white/[0.035] group-hover:bg-[#00e676]/15 ring-1 ring-white/[0.05] group-hover:ring-[#00e676]/30 flex items-center justify-center shrink-0 transition-all">
+              <Handshake className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            </span>
+            <span className="text-[13px] lg:text-[9px] font-semibold tracking-[0.01em] leading-none whitespace-nowrap">
               Partners
             </span>
           </button>
