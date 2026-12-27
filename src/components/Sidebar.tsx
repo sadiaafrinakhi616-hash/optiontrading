@@ -143,7 +143,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
 
             <span
-              className={`text-[13px] lg:text-[9px] 2xl:text-[10px] font-semibold tracking-[0.01em] leading-none lg:leading-[1.15] whitespace-nowrap lg:whitespace-normal lg:text-center transition-colors ${
+              className={`text-[13px] lg:text-[8.5px] 2xl:text-[9.5px] font-semibold tracking-tight lg:w-full lg:px-0.5 leading-none lg:leading-[1.14] whitespace-nowrap lg:whitespace-normal lg:text-center transition-colors ${
                 isActive ? 'text-[#5cffad]' : 'text-slate-300 group-hover:text-white'
               }`}
             >
@@ -292,7 +292,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <>
       {/* Desktop rail */}
-      <aside className="hidden lg:flex lg:flex-col w-[74px] 2xl:w-[84px] shrink-0 bg-gradient-to-r from-[#0b0e14] via-[#070a0f] to-[#050709] border-r border-white/[0.08] shadow-[6px_0_24px_rgba(0,0,0,0.8),inset_-1px_0_0_rgba(255,255,255,0.04)]">
+      <aside className="hidden lg:flex lg:flex-col w-[84px] 2xl:w-[94px] shrink-0 bg-gradient-to-r from-[#0b0e14] via-[#070a0f] to-[#050709] border-r border-white/[0.08] shadow-[6px_0_24px_rgba(0,0,0,0.8),inset_-1px_0_0_rgba(255,255,255,0.04)]">
         {navContent}
       </aside>
 

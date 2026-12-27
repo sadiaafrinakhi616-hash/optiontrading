@@ -64,6 +64,7 @@ interface AffiliatePortalProps {
   apiFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onBackToApp: () => void;
   onRequireAuth: (mode: 'login' | 'signup') => void;
+  onPartnerStatusChange?: (isPartner: boolean) => void;
 }
 
 type DashboardSection =
@@ -105,6 +106,7 @@ export const AffiliatePortal: React.FC<AffiliatePortalProps> = ({
   apiFetch,
   onBackToApp,
   onRequireAuth,
+  onPartnerStatusChange,
 }) => {
   const [loading, setLoading] = useState(true);
   const [programSettings, setProgramSettings] = useState<AffiliateProgramSettings>({
@@ -188,18 +190,21 @@ export const AffiliatePortal: React.FC<AffiliatePortalProps> = ({
         );
         if (meParsed.ok && meParsed.data) {
           setDashboard(meParsed.data);
+          onPartnerStatusChange?.(meParsed.data.isPartner === true);
         } else {
           setDashboard(null);
+          onPartnerStatusChange?.(false);
         }
       } else {
         setDashboard(null);
+        onPartnerStatusChange?.(false);
       }
     } catch {
       setDashboard(null);
     } finally {
       setLoading(false);
     }
-  }, [apiFetch, user]);
+  }, [apiFetch, user, onPartnerStatusChange]);
 
   useEffect(() => {
     void loadData();
@@ -437,15 +442,35 @@ export const AffiliatePortal: React.FC<AffiliatePortalProps> = ({
             </nav>
           )}
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {!user && (
+              <>
+                <button
+                  type="button"
+                  data-testid="affiliate-header-login"
+                  onClick={() => onRequireAuth('login')}
+                  className="h-9 px-3.5 rounded-lg bg-[#1c2434] hover:bg-[#242e42] border border-white/[0.1] text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Log in
+                </button>
+                <button
+                  type="button"
+                  data-testid="affiliate-header-signup"
+                  onClick={() => onRequireAuth('signup')}
+                  className="hidden sm:inline-flex h-9 px-3.5 rounded-lg bg-[#00c853] hover:bg-[#19d666] text-[#04140a] text-xs font-bold items-center transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Sign up
+                </button>
+              </>
+            )}
             <button
               type="button"
               data-testid="affiliate-back-btn"
               onClick={onBackToApp}
-              className="h-9 px-4 rounded-lg bg-[#1c2434] hover:bg-[#242e42] border border-white/[0.08] text-xs font-semibold text-white inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="h-9 px-3.5 sm:px-4 rounded-lg bg-[#1c2434] hover:bg-[#242e42] border border-white/[0.08] text-xs font-semibold text-slate-200 hover:text-white inline-flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Trading Terminal</span>
+              <span>{user ? 'Trading Terminal' : 'Home'}</span>
             </button>
           </div>
         </div>
@@ -1235,15 +1260,25 @@ export const AffiliatePortal: React.FC<AffiliatePortalProps> = ({
                       <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
                     </a>
                   ) : (
-                    <button
-                      type="button"
-                      data-testid="affiliate-hero-signup"
-                      onClick={() => onRequireAuth('signup')}
-                      className="h-11 px-6 rounded-lg bg-[#00c853] hover:bg-[#19d666] text-[#04140a] text-sm font-bold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <span>Create Account & Become a Partner</span>
-                      <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="affiliate-hero-signup"
+                        onClick={() => onRequireAuth('signup')}
+                        className="h-11 px-6 rounded-lg bg-[#00c853] hover:bg-[#19d666] text-[#04140a] text-sm font-bold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <span>Create Partner Account</span>
+                        <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="affiliate-hero-login"
+                        onClick={() => onRequireAuth('login')}
+                        className="h-11 px-5 rounded-lg bg-[#1c2434] hover:bg-[#242e42] border border-white/[0.1] text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <span>Partner Log In</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>

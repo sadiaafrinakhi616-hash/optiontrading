@@ -579,6 +579,8 @@ export default function App() {
   const [isAffiliateRoute, setIsAffiliateRoute] = useState<boolean>(
     () => typeof window !== 'undefined' && isAffiliatePath(window.location.pathname)
   );
+  const [isAffiliatePartner, setIsAffiliatePartner] = useState<boolean>(false);
+  const returnToAffiliateAfterAuthRef = useRef<boolean>(false);
   const [referralAttribution, setReferralAttribution] = useState<StoredReferralAttribution | null>(
     () => loadStoredReferralAttribution()
   );
@@ -1230,6 +1232,14 @@ export default function App() {
     }
   }, [authChecked, isAdminRoute, isOwnerAdmin, navigateToPath]);
 
+  // If user initiated Login/Sign Up from the standalone Partner Program, return them straight to /affiliate
+  useEffect(() => {
+    if (user && returnToAffiliateAfterAuthRef.current) {
+      returnToAffiliateAfterAuthRef.current = false;
+      navigateToPath('/affiliate');
+    }
+  }, [user, navigateToPath]);
+
   const apiFetch = useCallback((url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     if (!headers.has('X-Requested-With')) {
@@ -1259,6 +1269,36 @@ export default function App() {
       credentials: hasExternalApiBase() ? 'include' : 'same-origin',
     });
   }, []);
+
+  // Show the Trade screen Partners shortcut ONLY when this logged-in account has an opened Partner account
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!user?.id) {
+      setIsAffiliatePartner(false);
+      return;
+    }
+    if (isAffiliateRoute) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/affiliate/me');
+        const parsed = await parseApiResponse<{ isPartner?: boolean }>(
+          res,
+          'Failed to check partner status.'
+        );
+        if (!cancelled) {
+          setIsAffiliatePartner(parsed.ok && parsed.data?.isPartner === true);
+        }
+      } catch {
+        if (!cancelled) {
+          setIsAffiliatePartner(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authChecked, user?.id, isAffiliateRoute, apiFetch]);
 
   const apiAuthFetchWithRetry = useCallback(
     async (url: string, init: RequestInit = {}): Promise<Response> => {
@@ -7414,12 +7454,17 @@ export default function App() {
         paymentMethods={paymentMethods}
         subAffiliateCodeHint={subAffiliateCodeHint || undefined}
         apiFetch={apiFetch}
-        onBackToApp={() => navigateToPath('/')}
+        onBackToApp={() => {
+          returnToAffiliateAfterAuthRef.current = false;
+          navigateToPath('/');
+        }}
         onRequireAuth={(mode) => {
+          returnToAffiliateAfterAuthRef.current = true;
           setAuthMode(mode);
           setDemoAccessGranted(false);
           navigateToPath('/');
         }}
+        onPartnerStatusChange={setIsAffiliatePartner}
       />
     );
   }
@@ -7434,6 +7479,7 @@ export default function App() {
         topPayoutPercent={Math.max(92, ...Object.values(payouts))}
         onChangeLanguage={(language) => updatePlatformSettings({ language })}
         onEnterDemo={() => {
+          returnToAffiliateAfterAuthRef.current = false;
           setDemoAccessGranted(true);
           setActiveTab('trade');
         }}
@@ -7530,7 +7576,7 @@ export default function App() {
           language={platformSettings.language}
           onSelectTab={handleSelectTab}
           onOpenAdmin={() => navigateToPath('/admin')}
-          onOpenAffiliate={() => navigateToPath('/affiliate')}
+          onOpenAffiliate={isAffiliatePartner ? () => navigateToPath('/affiliate') : undefined}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
           activeTradesCount={account.activeTrades.length}
@@ -7932,18 +7978,20 @@ export default function App() {
                 <Settings className="w-4 h-4 text-[#0284c7] shrink-0" />
                 <span>Settings</span>
               </button>
-              <button
-                type="button"
-                data-testid="mobile-more-affiliate-btn"
-                onClick={() => {
-                  setMobileMoreOpen(false);
-                  navigateToPath('/affiliate');
-                }}
-                className="flex items-center justify-center gap-1.5 p-3 rounded-xl bg-[#0b0e11] border border-white/[0.08] text-xs font-semibold text-[#00c853] hover:text-white cursor-pointer"
-              >
-                <Handshake className="w-4 h-4 text-[#00c853] shrink-0" />
-                <span>Partners</span>
-              </button>
+              {isAffiliatePartner && (
+                <button
+                  type="button"
+                  data-testid="mobile-more-affiliate-btn"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    navigateToPath('/affiliate');
+                  }}
+                  className="flex items-center justify-center gap-1.5 p-3 rounded-xl bg-[#0b0e11] border border-white/[0.08] text-xs font-semibold text-[#00c853] hover:text-white cursor-pointer"
+                >
+                  <Handshake className="w-4 h-4 text-[#00c853] shrink-0" />
+                  <span>Partners</span>
+                </button>
+              )}
               {isOwnerAdmin && (
                 <button
                   type="button"
