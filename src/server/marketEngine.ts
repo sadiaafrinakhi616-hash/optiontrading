@@ -8,11 +8,13 @@ import {
   isOtcSymbol,
   type ActiveTrade,
   type AssetSymbol,
+  type BaseTimeframe,
   type MarketRegimePhase,
   type OtcCandleSizeMode,
   type OtcLiveExposure,
   type OtcSymbol,
   type Timeframe,
+  getTimeframeSeconds,
 } from '../shared/trading.ts';
 import {
   SmoothOTCEngine,
@@ -30,7 +32,7 @@ import {
   roundToDecimals,
   summarizeOtcExposure,
 } from '../shared/otcEngine.ts';
-import { mergeLiveTickIntoOtcCandles, type Candle } from '../utils/candles.ts';
+import { aggregateCandlesToInterval, mergeLiveTickIntoOtcCandles, type Candle } from '../utils/candles.ts';
 import { getOtcControl, getOtcControls } from './platformStore.ts';
 import { getRealForexTickers } from './realForexEngine.ts';
 import { getActiveExternalOtcPrice, isExternalOtcConfigured } from './otcExternalFeed.ts';
@@ -52,7 +54,7 @@ export interface PersistedOtcSymbolState {
   open24hPrice: number;
   change24h: number;
   updatedAt: number;
-  candles: Record<Timeframe, Candle[]>;
+  candles: Record<BaseTimeframe, Candle[]>;
   smoothState?: SmoothSymbolState;
 }
 
@@ -96,7 +98,7 @@ export const latestTickers: Record<AssetSymbol, LiveTickerEntry> = Object.fromEn
   ])
 ) as Record<AssetSymbol, LiveTickerEntry>;
 
-type CandleBook = Record<Timeframe, Candle[]>;
+type CandleBook = Record<BaseTimeframe, Candle[]>;
 const candleStore: Partial<Record<AssetSymbol, CandleBook>> = {};
 const phaseSeeds: Record<AssetSymbol, number> = Object.fromEntries(
   ASSETS.map((a, idx) => [a.symbol, (idx + 1) * 1.37])
@@ -104,7 +106,7 @@ const phaseSeeds: Record<AssetSymbol, number> = Object.fromEntries(
 
 type StreamListener = (payload: {
   tickers: Partial<Record<AssetSymbol, LiveTickerEntry>>;
-  bars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>>;
+  bars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>>;
   serverTime: number;
 }) => void;
 
@@ -630,7 +632,15 @@ export function getEngineCandles(
     return candles;
   }
   const book = ensureSymbolBook(symbol);
-  return book[interval].slice(-240);
+  if (interval === '15s' || interval === '1m' || interval === '5m') {
+    return book[interval].slice(-240);
+  }
+  const intervalSeconds = getTimeframeSeconds(interval);
+  if (intervalSeconds < 60) {
+    return book['15s'].slice(-240);
+  }
+  const source = intervalSeconds >= 300 ? book['5m'] : book['1m'];
+  return aggregateCandlesToInterval(source, intervalSeconds).slice(-240);
 }
 
 export async function refreshLiveFxAnchors(): Promise<void> {
@@ -716,7 +726,7 @@ export function stepSimulatedMarkets(getAllActiveTrades: () => ActiveTrade[]): v
   const useExternal = isExternalOtcConfigured();
 
   const updatedTickers: Partial<Record<AssetSymbol, LiveTickerEntry>> = {};
-  const updatedBars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>> = {};
+  const updatedBars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>> = {};
 
   for (const sym of STREAM_SYMBOLS) {
     if (!isOtcSymbol(sym)) continue;
@@ -878,7 +888,7 @@ export function applyExternalOtcTicks(
   timestampMs = Date.now()
 ): void {
   const updatedTickers: Partial<Record<AssetSymbol, LiveTickerEntry>> = {};
-  const updatedBars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>> = {};
+  const updatedBars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>> = {};
 
   for (const [symKey, rawPrice] of Object.entries(ticks)) {
     const sym = symKey as OtcSymbol;
@@ -960,7 +970,7 @@ export function applyExternalOtcTicks(
 
 export function broadcastExternalMarketUpdate(payload: {
   tickers: Partial<Record<AssetSymbol, LiveTickerEntry>>;
-  bars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>>;
+  bars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>>;
   serverTime: number;
 }): void {
   for (const [symKey, ticker] of Object.entries(payload.tickers)) {

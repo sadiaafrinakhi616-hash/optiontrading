@@ -194,6 +194,7 @@ import {
   type OtcLiveExposure,
   type PaymentMethodConfig,
   type PendingOptimisticTrade,
+  isValidTimeframe,
   type Timeframe,
   type TradeDirection,
   type WalletTransaction,
@@ -526,10 +527,7 @@ function loadTerminalPrefs(): TerminalPrefs {
       selectedSymbol: isValidAssetSymbol(parsed.selectedSymbol)
         ? parsed.selectedSymbol
         : defaults.selectedSymbol,
-      timeframe:
-        parsed.timeframe === '15s' || parsed.timeframe === '1m' || parsed.timeframe === '5m'
-          ? parsed.timeframe
-          : defaults.timeframe,
+      timeframe: isValidTimeframe(parsed.timeframe) ? parsed.timeframe : defaults.timeframe,
       durationSeconds: isValidExpiration(parsed.durationSeconds)
         ? parsed.durationSeconds
         : defaults.durationSeconds,

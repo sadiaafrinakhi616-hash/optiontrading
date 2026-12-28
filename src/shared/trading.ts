@@ -20,7 +20,22 @@ export type AssetSymbol = RealMarketSymbol | OtcSymbol;
 
 export type MarketSourceKind = 'LIVE_FX' | 'OTC';
 export type AssetCategory = 'REAL' | 'OTC';
-export type Timeframe = '15s' | '1m' | '5m';
+export type Timeframe =
+  | '5s'
+  | '10s'
+  | '15s'
+  | '30s'
+  | '1m'
+  | '2m'
+  | '3m'
+  | '5m'
+  | '10m'
+  | '15m'
+  | '30m'
+  | '1h'
+  | '4h'
+  | '1d';
+export type BaseTimeframe = '15s' | '1m' | '5m';
 export type ExpirationSeconds =
   | 30
   | 60
@@ -324,12 +339,41 @@ export function getTradingViewSymbol(symbol: AssetSymbol): string | null {
   return TRADINGVIEW_SYMBOL_ALLOWLIST[symbol];
 }
 
+export function getTradingViewInterval(timeframe: Timeframe): string {
+  switch (timeframe) {
+    case '5s':
+    case '10s':
+    case '15s':
+    case '30s':
+    case '1m':
+      return '1';
+    case '2m':
+      return '2';
+    case '3m':
+      return '3';
+    case '5m':
+      return '5';
+    case '10m':
+      return '10';
+    case '15m':
+      return '15';
+    case '30m':
+      return '30';
+    case '1h':
+      return '60';
+    case '4h':
+      return '240';
+    case '1d':
+      return 'D';
+  }
+}
+
 export function buildTradingViewWidgetUrl(
   symbol: RealMarketSymbol,
   timeframe: Timeframe
 ): string {
   const tvSymbol = TRADINGVIEW_SYMBOL_ALLOWLIST[symbol];
-  const tvInterval = timeframe === '5m' ? '5' : '1';
+  const tvInterval = getTradingViewInterval(timeframe);
   const settings = {
     autosize: true,
     symbol: tvSymbol,
@@ -386,10 +430,37 @@ export const EXPIRATION_OPTIONS: readonly { label: string; seconds: ExpirationSe
 ] as const;
 
 export const TIMEFRAME_OPTIONS: readonly { label: string; value: Timeframe; seconds: number }[] = [
+  { label: '5s', value: '5s', seconds: 5 },
+  { label: '10s', value: '10s', seconds: 10 },
   { label: '15s', value: '15s', seconds: 15 },
+  { label: '30s', value: '30s', seconds: 30 },
   { label: '1m', value: '1m', seconds: 60 },
+  { label: '2m', value: '2m', seconds: 120 },
+  { label: '3m', value: '3m', seconds: 180 },
   { label: '5m', value: '5m', seconds: 300 },
+  { label: '10m', value: '10m', seconds: 600 },
+  { label: '15m', value: '15m', seconds: 900 },
+  { label: '30m', value: '30m', seconds: 1800 },
+  { label: '1h', value: '1h', seconds: 3600 },
+  { label: '4h', value: '4h', seconds: 14400 },
+  { label: '1d', value: '1d', seconds: 86400 },
 ] as const;
+
+export const TIMEFRAME_SECONDS: Record<Timeframe, number> = Object.fromEntries(
+  TIMEFRAME_OPTIONS.map((opt) => [opt.value, opt.seconds])
+) as Record<Timeframe, number>;
+
+export function isValidTimeframe(value: unknown): value is Timeframe {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TIMEFRAME_SECONDS, value);
+}
+
+export function getTimeframeSeconds(timeframe: Timeframe): number {
+  return TIMEFRAME_SECONDS[timeframe] ?? 60;
+}
+
+export function isSubMinuteTimeframe(timeframe: Timeframe): boolean {
+  return getTimeframeSeconds(timeframe) < 60;
+}
 
 export const INVESTMENT_PRESETS: readonly number[] = [10, 50, 100, 500];
 

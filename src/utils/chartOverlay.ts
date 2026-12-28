@@ -22,6 +22,12 @@ export function getCandleRemainingSeconds(
 
 export function formatCandleCountdown(remainingSeconds: number): string {
   const safe = Math.max(0, Math.floor(remainingSeconds));
+  if (safe >= 3600) {
+    const hours = Math.floor(safe / 3600);
+    const mins = Math.floor((safe % 3600) / 60);
+    const secs = safe % 60;
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;

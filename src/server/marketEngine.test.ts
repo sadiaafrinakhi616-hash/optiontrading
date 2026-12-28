@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OTC_SYMBOLS, type Timeframe } from '../shared/trading';
+import { OTC_SYMBOLS, type BaseTimeframe } from '../shared/trading';
 import {
   getCombinedMarketTickers,
   getEngineCandles,
@@ -26,7 +26,7 @@ test('OTC market persistence saves all 9 OTC pairs and restores identical candle
   try {
     initializeMarketBooks();
 
-    const before: Record<string, Record<Timeframe, string>> = {};
+    const before: Record<string, Record<BaseTimeframe, string>> = {};
     const beforePrices: Record<string, number> = {};
     const tickersBefore = getCombinedMarketTickers();
 

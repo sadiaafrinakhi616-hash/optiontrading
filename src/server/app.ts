@@ -12,6 +12,7 @@ import {
   capTransactionsPreservingWalletHistory,
   evaluateFloatingOutcome,
   getDepositedMethodIds,
+  getTimeframeSeconds,
   isForexMarketOpenUtc,
   isOtcSymbol,
   isRealMarketSymbol,
@@ -20,6 +21,7 @@ import {
   isValidAssetSymbol,
   isValidClockExpiryTimestamp,
   isValidExpiration,
+  isValidTimeframe,
   isValidTradeDurationSeconds,
   mergeClosedTradesById,
   validateDepositForMethod,
@@ -44,6 +46,7 @@ import {
 } from '../shared/leaderboard.ts';
 import {
   buildOtcControlSignature,
+  computeDeterministicOtcLiveBar,
   resolveLedgerSettlementPrice,
   roundToDecimals,
 } from '../shared/otcEngine.ts';
@@ -272,6 +275,7 @@ import {
 import {
   ensureFreshRealForexQuotes,
   getRealForexCandles,
+  getRealForexLiveBar,
   getRealForexLivePrice,
   initializeRealForexEngine,
   pollRealForexMarkets,
@@ -3646,11 +3650,8 @@ export async function createBrokerApp(
   app.get('/api/market/tickers', async (req, res) => {
     maybeLazyStepMarkets();
     const symbolParam = req.query.symbol;
-    const intervalParam = req.query.interval as Timeframe | undefined;
-    const interval: Timeframe =
-      intervalParam === '15s' || intervalParam === '1m' || intervalParam === '5m'
-        ? intervalParam
-        : '1m';
+    const intervalParam = req.query.interval;
+    const interval: Timeframe = isValidTimeframe(intervalParam) ? intervalParam : '1m';
 
     let activeBar: Candle | null = null;
     const allLiveTrades = getAllPlatformLiveActiveTrades();
@@ -3746,12 +3747,9 @@ export async function createBrokerApp(
       return;
     }
     const symbolParam = req.query.symbol;
-    const intervalParam = req.query.interval as Timeframe | undefined;
+    const intervalParam = req.query.interval;
     const activeSymbol: AssetSymbol | null = isValidAssetSymbol(symbolParam) ? symbolParam : null;
-    const activeInterval: Timeframe =
-      intervalParam === '15s' || intervalParam === '1m' || intervalParam === '5m'
-        ? intervalParam
-        : '1m';
+    const activeInterval: Timeframe = isValidTimeframe(intervalParam) ? intervalParam : '1m';
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -3809,8 +3807,43 @@ export async function createBrokerApp(
         serverTime: payload.serverTime,
       };
       if (activeSymbol && payload.bars[activeSymbol]) {
+        const baseBars = payload.bars[activeSymbol]!;
+        let bar: Candle | undefined =
+          activeInterval === '15s' || activeInterval === '1m' || activeInterval === '5m'
+            ? baseBars[activeInterval]
+            : undefined;
+        if (!bar) {
+          if (isRealMarketSymbol(activeSymbol)) {
+            bar = getRealForexLiveBar(activeSymbol, activeInterval) ?? undefined;
+          } else {
+            const symTrades = getAllPlatformLiveActiveTrades().filter((t) => t.symbol === activeSymbol);
+            const otcControl = getOtcControl(activeSymbol);
+            bar = computeDeterministicOtcLiveBar({
+              symbol: activeSymbol,
+              timeframe: activeInterval,
+              nowMs: payload.serverTime,
+              control: otcControl,
+              activeTrades: symTrades,
+            });
+            // Keep bucket alignment guaranteed even if control switched externally
+            const sec = getTimeframeSeconds(activeInterval);
+            if (!bar || !Number.isFinite(bar.time)) {
+              const p = baseBars['15s']?.close ?? payload.tickers[activeSymbol]?.price;
+              if (typeof p === 'number' && p > 0) {
+                bar = {
+                  time: Math.floor(payload.serverTime / 1000 / sec) * sec,
+                  open: p,
+                  high: p,
+                  low: p,
+                  close: p,
+                  volume: 0,
+                };
+              }
+            }
+          }
+        }
         data.symbol = activeSymbol;
-        data.bar = payload.bars[activeSymbol]![activeInterval];
+        data.bar = bar;
         if (isOtcSymbol(activeSymbol)) {
           data.controlSig = buildOtcControlSignature(getOtcControl(activeSymbol));
         }
@@ -3841,10 +3874,7 @@ export async function createBrokerApp(
       return;
     }
 
-    const interval: Timeframe =
-      intervalParam === '15s' || intervalParam === '1m' || intervalParam === '5m'
-        ? intervalParam
-        : '1m';
+    const interval: Timeframe = isValidTimeframe(intervalParam) ? intervalParam : '1m';
 
     const forexMarketStatus = isForexMarketOpenUtc();
 

@@ -1,13 +1,16 @@
 import {
   ASSET_MAP,
   REAL_MARKET_SYMBOLS,
+  getTimeframeSeconds,
   isForexMarketOpenUtc,
+  isSubMinuteTimeframe,
   type AssetSymbol,
+  type BaseTimeframe,
   type RealMarketSymbol,
   type Timeframe,
 } from '../shared/trading.ts';
 import { roundToDecimals } from '../shared/otcEngine.ts';
-import { mergeLiveTickIntoCandles, type Candle } from '../utils/candles.ts';
+import { aggregateCandlesToInterval, mergeLiveTickIntoCandles, type Candle } from '../utils/candles.ts';
 import {
   TradingViewFxStream,
   fetchTradingViewHistorySnapshot,
@@ -92,7 +95,9 @@ interface SymbolFxState {
   change24h: number;
   updatedAt: number;
   provider: RealForexTicker['provider'];
-  candles: Record<Timeframe, Candle[]>;
+  candles: Record<BaseTimeframe, Candle[]>;
+  extraCandles: Partial<Record<Timeframe, Candle[]>>;
+  extraFetchedAt: Partial<Record<Timeframe, number>>;
   lastHistFetchAt: Record<'1m' | '5m', number>;
   tvExactLoaded: Record<'1m' | '5m', boolean>;
   lastTvWsAt: Record<'1m' | '5m', number>;
@@ -113,6 +118,8 @@ const fxStore = Object.fromEntries(
         '1m': [],
         '5m': [],
       },
+      extraCandles: {},
+      extraFetchedAt: {},
       lastHistFetchAt: {
         '1m': 0,
         '5m': 0,
@@ -130,9 +137,19 @@ const fxStore = Object.fromEntries(
   })
 ) as unknown as Record<RealMarketSymbol, SymbolFxState>;
 
+function updateExtraCandlesLive(state: SymbolFxState, price: number, nowMs: number): void {
+  const keys = Object.keys(state.extraCandles) as Timeframe[];
+  for (const tf of keys) {
+    const series = state.extraCandles[tf];
+    if (!series || series.length === 0) continue;
+    const merged = mergeLiveTickIntoCandles(series, price, nowMs, getTimeframeSeconds(tf));
+    state.extraCandles[tf] = merged.candles.slice(-240);
+  }
+}
+
 type RealForexBroadcastFn = (payload: {
   tickers: Partial<Record<AssetSymbol, RealForexTicker>>;
-  bars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>>;
+  bars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>>;
   serverTime: number;
 }) => void;
 
@@ -193,6 +210,7 @@ function applyExactTvBars(
       if (interval === '1m') {
         const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, nowMs, 15);
         state.candles['15s'] = m15.candles.slice(-240);
+        updateExtraCandlesLive(state, price, nowMs);
       }
 
       // Throttle SSE broadcast per symbol (~250ms) so live chart stays instant & silky smooth
@@ -1142,7 +1160,7 @@ function recordPriceTick(
   provider: RealForexTicker['provider'],
   prevCloseHint?: number,
   change24hHint?: number
-): Record<Timeframe, Candle> | null {
+): Record<BaseTimeframe, Candle> | null {
   if (!Number.isFinite(rawPrice) || rawPrice <= 0) return null;
   const decimals = ASSET_MAP[symbol].decimals;
   const price = roundToDecimals(rawPrice, decimals);
@@ -1171,6 +1189,7 @@ function recordPriceTick(
   state.candles['15s'] = m15.candles.slice(-240);
   state.candles['1m'] = m1.candles.slice(-240);
   state.candles['5m'] = m5.candles.slice(-240);
+  updateExtraCandlesLive(state, price, nowMs);
 
   return {
     '15s': m15.updatedBar,
@@ -1436,23 +1455,144 @@ export async function refreshRealForexHistory(
   return state.candles[interval];
 }
 
+export function getRealForexLiveBar(
+  symbol: RealMarketSymbol,
+  interval: Timeframe
+): Candle | null {
+  const state = fxStore[symbol];
+  if (interval === '15s' || interval === '1m' || interval === '5m') {
+    const arr = state.candles[interval];
+    return arr.length > 0 ? arr[arr.length - 1] : null;
+  }
+  const extra = state.extraCandles[interval];
+  if (extra && extra.length > 0) {
+    return extra[extra.length - 1];
+  }
+  const price = state.price;
+  if (!Number.isFinite(price) || price <= 0) return null;
+  const intervalSec = getTimeframeSeconds(interval);
+  const bucketTime = Math.floor(Date.now() / 1000 / intervalSec) * intervalSec;
+  return {
+    time: bucketTime,
+    open: price,
+    high: price,
+    low: price,
+    close: price,
+    volume: 0,
+  };
+}
+
+function buildSubMinuteCandlesFrom1m(
+  symbol: RealMarketSymbol,
+  interval: Timeframe,
+  candles1m: Candle[],
+  existing: Candle[],
+  nowSec: number
+): Candle[] {
+  if (candles1m.length === 0) return existing;
+  const decimals = ASSET_MAP[symbol].decimals;
+  const targetSec = getTimeframeSeconds(interval);
+  const maxBucket = Math.floor(nowSec / targetSec) * targetSec;
+  const current1mBucket = Math.floor(nowSec / 60) * 60;
+  const barsPerMinute = Math.max(1, Math.round(60 / targetSec));
+  const parentCount = Math.min(candles1m.length, Math.ceil(240 / barsPerMinute) + 2);
+  const seeded = buildSubCandlesFromHigherTf(
+    candles1m.slice(-parentCount),
+    targetSec,
+    60,
+    decimals,
+    symbol,
+    maxBucket
+  );
+  if (existing.length === 0) {
+    return seeded.slice(-240);
+  }
+  const byTime = new Map<number, Candle>();
+  for (const c of seeded) {
+    if (c.time <= maxBucket) byTime.set(c.time, c);
+  }
+  for (const c of existing) {
+    if (c.time >= current1mBucket && c.time <= maxBucket && c.high >= c.low) {
+      byTime.set(c.time, c);
+    }
+  }
+  return Array.from(byTime.values())
+    .sort((a, b) => a.time - b.time)
+    .slice(-240);
+}
+
 export async function getRealForexCandles(
   symbol: RealMarketSymbol,
   interval: Timeframe
 ): Promise<Candle[]> {
+  const state = fxStore[symbol];
   if (interval === '15s') {
     await refreshRealForexHistory(symbol, '1m');
-    if (fxStore[symbol].candles['15s'].length === 0 && fxStore[symbol].candles['1m'].length > 0) {
-      fxStore[symbol].candles['15s'] = build15sCandlesFrom1m(
-        fxStore[symbol].candles['1m'],
-        fxStore[symbol].candles['15s'],
+    if (state.candles['15s'].length === 0 && state.candles['1m'].length > 0) {
+      state.candles['15s'] = build15sCandlesFrom1m(
+        state.candles['1m'],
+        state.candles['15s'],
         symbol
       );
     }
-    return fxStore[symbol].candles['15s'].slice(-240);
+    return state.candles['15s'].slice(-240);
   }
-  await refreshRealForexHistory(symbol, interval);
-  return fxStore[symbol].candles[interval].slice(-240);
+  if (interval === '1m' || interval === '5m') {
+    await refreshRealForexHistory(symbol, interval);
+    return state.candles[interval].slice(-240);
+  }
+
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const intervalSec = getTimeframeSeconds(interval);
+
+  if (isSubMinuteTimeframe(interval)) {
+    await refreshRealForexHistory(symbol, '1m');
+    const rebuilt = buildSubMinuteCandlesFrom1m(
+      symbol,
+      interval,
+      state.candles['1m'],
+      state.extraCandles[interval] ?? [],
+      nowSec
+    );
+    state.extraCandles[interval] = rebuilt;
+    state.extraFetchedAt[interval] = nowMs;
+    return rebuilt.slice(-240);
+  }
+
+  // Higher timeframes (2m, 3m, 10m, 15m, 30m, 1h, 4h, 1d):
+  // Fetch exact verbatim TradingView FX:* bars with TTL cache; fall back to aggregating 1m/5m bars.
+  const cached = state.extraCandles[interval];
+  const lastFetched = state.extraFetchedAt[interval] ?? 0;
+  const ttlMs = intervalSec >= 3600 ? 300_000 : intervalSec >= 900 ? 120_000 : 60_000;
+  if (cached && cached.length > 0 && nowMs - lastFetched < ttlMs) {
+    return cached.slice(-240);
+  }
+
+  const decimals = ASSET_MAP[symbol].decimals;
+  const maxBucket = Math.floor(nowSec / intervalSec) * intervalSec;
+  const tvSnap = await fetchTradingViewHistorySnapshot(symbol, interval, 240, 4200);
+  if (tvSnap && tvSnap.length > 0) {
+    const exact = normalizeExactRealOhlcBars(tvSnap, decimals, maxBucket, 240);
+    if (exact.length > 0) {
+      state.extraCandles[interval] = exact;
+      state.extraFetchedAt[interval] = nowMs;
+      return exact.slice(-240);
+    }
+  }
+
+  if (cached && cached.length > 0) {
+    return cached.slice(-240);
+  }
+
+  const baseTf: '1m' | '5m' = intervalSec < 300 ? '1m' : '5m';
+  await refreshRealForexHistory(symbol, baseTf);
+  const aggregated = aggregateCandlesToInterval(state.candles[baseTf], intervalSec).slice(-240);
+  if (aggregated.length > 0) {
+    state.extraCandles[interval] = aggregated;
+    state.extraFetchedAt[interval] = nowMs;
+  }
+  return aggregated;
 }
 
 async function fetchBinanceBookSpot(symbol: RealMarketSymbol): Promise<number | null> {
@@ -1553,7 +1693,7 @@ export async function pollRealForexMarkets(
   pollInFlight = true;
   try {
     const tickersOut: Partial<Record<AssetSymbol, RealForexTicker>> = {};
-    const barsOut: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>> = {};
+    const barsOut: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>> = {};
     const nowMs = Date.now();
 
     // Primary: single fast batch call to TradingView FX/OANDA Scanner with live bid/ask midpoint

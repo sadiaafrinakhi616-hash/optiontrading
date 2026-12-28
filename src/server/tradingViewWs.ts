@@ -1,7 +1,9 @@
 import {
   ASSET_MAP,
   REAL_MARKET_SYMBOLS,
+  getTradingViewInterval,
   type RealMarketSymbol,
+  type Timeframe,
 } from '../shared/trading.ts';
 import { roundToDecimals } from '../shared/otcEngine.ts';
 import type { Candle } from '../utils/candles.ts';
@@ -415,7 +417,7 @@ export class TradingViewFxStream {
  */
 export async function fetchTradingViewHistorySnapshot(
   symbol: RealMarketSymbol,
-  interval: '1m' | '5m',
+  interval: Timeframe,
   count = 240,
   timeoutMs = 4200
 ): Promise<Candle[] | null> {
@@ -423,7 +425,7 @@ export async function fetchTradingViewHistorySnapshot(
   if (!socket) return null;
 
   const tvSym = TV_FX_WS_SYMBOLS[symbol];
-  const tvInterval = interval === '1m' ? '1' : '5';
+  const tvInterval = getTradingViewInterval(interval);
   const decimals = ASSET_MAP[symbol].decimals;
   const sessionId = `snap_${Math.random().toString(36).slice(2, 8)}`;
 

@@ -36,10 +36,12 @@ import {
   TIMEFRAME_OPTIONS,
   buildTradingViewWidgetUrl,
   formatAssetPrice,
+  getTimeframeSeconds,
   getTradingViewSymbol,
   isForexMarketOpenUtc,
   isOtcSymbol,
   isRealMarketSymbol,
+  isSubMinuteTimeframe,
   type AccountMode,
   type ActiveTrade,
   type AssetPayoutMap,
@@ -426,7 +428,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const isLightTheme = themeTemplate === 'light';
   const tvSymbol = getTradingViewSymbol(selectedSymbol);
   const showOfficialTvWidget = isRealPair && chartViewMode === 'tradingview';
-  const intervalSeconds = timeframe === '15s' ? 15 : timeframe === '5m' ? 300 : 60;
+  const intervalSeconds = getTimeframeSeconds(timeframe);
 
   const activeTradesForSymbol = useMemo(
     () => activeTrades.filter((t) => t.symbol === selectedSymbol),
@@ -935,7 +937,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           formatChartAxisTimestamp(time, timezoneOffsetMinutes, true),
       },
       timeScale: {
-        secondsVisible: timeframe === '15s',
+        secondsVisible: isSubMinuteTimeframe(timeframe),
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
           const sec = typeof time === 'number' ? time : Number(time);
           if (!Number.isFinite(sec)) return '';
@@ -946,11 +948,22 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             return formatTimeWithOffset(sec * 1000, timezoneOffsetMinutes, false);
           }
           const shifted = new Date(sec * 1000 + timezoneOffsetMinutes * 60_000);
+          if (tickMarkType === TickMarkType.Year) {
+            return `${shifted.getUTCFullYear()}`;
+          }
+          if (tickMarkType === TickMarkType.Month) {
+            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            return months[shifted.getUTCMonth()] ?? `${shifted.getUTCDate()}`;
+          }
+          if (intervalSeconds >= 86400) {
+            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            return `${months[shifted.getUTCMonth()]} ${shifted.getUTCDate()}`;
+          }
           return `${shifted.getUTCDate()}`;
         },
       },
     });
-  }, [timezoneOffsetMinutes, timeframe]);
+  }, [timezoneOffsetMinutes, timeframe, intervalSeconds]);
 
   const handleResetView = useCallback(() => {
     const chart = chartApiRef.current;
@@ -1173,7 +1186,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       chart.timeScale().scrollToPosition(savedZoomRef.current.rightOffset, false);
       chart.applyOptions({
         timeScale: {
-          secondsVisible: timeframe === '15s',
+          secondsVisible: isSubMinuteTimeframe(timeframe),
         },
       });
     } catch {
@@ -3052,7 +3065,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                 TradingView Live Sync ·{' '}
                 <span className="font-mono text-[#00e676]">{tvSymbol}</span>{' '}
                 <span className="text-slate-400">
-                  ({timeframe === '15s' ? '1m sync' : timeframe})
+                  ({isSubMinuteTimeframe(timeframe) ? '1m sync' : timeframe})
                 </span>
               </span>
               <button
@@ -3306,7 +3319,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                         setDrawingMenuOpen(false);
                         setChartTypeMenuOpen(false);
                       }}
-                      className={`w-9 h-9 rounded-[9px] border text-[12px] font-mono font-bold flex items-center justify-center shadow-lg cursor-pointer transition-colors ${
+                      className={`w-9 h-9 rounded-[9px] border ${
+                        timeframe.length >= 3 ? 'text-[10.5px]' : 'text-[12px]'
+                      } font-mono font-bold flex items-center justify-center shadow-lg cursor-pointer transition-colors ${
                         showQuickTfMenu
                           ? 'bg-white border-white text-[#1e2433]'
                           : 'bg-[#262e3d]/95 hover:bg-[#313b4f] border-white/[0.12] text-white'
@@ -3318,9 +3333,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                     {showQuickTfMenu && (
                       <div
                         data-testid="mobile-timeframe-menu"
-                        className="absolute left-11 -top-9 w-56 rounded-xl bg-[#2a303e] border border-white/[0.14] p-2 shadow-2xl z-30"
+                        className="absolute left-11 -top-12 w-[236px] rounded-[10px] bg-[#1c202a] border border-white/[0.08] p-2.5 shadow-[0_14px_32px_rgba(0,0,0,0.58)] z-30"
                       >
-                        <div className="grid grid-cols-3 gap-1.5">
+                        <div className="grid grid-cols-4 gap-1">
                           {TIMEFRAME_OPTIONS.map((tf) => {
                             const active = timeframe === tf.value;
                             return (
@@ -3333,10 +3348,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                                   setShowQuickTfMenu(false);
                                   setMobileToolsOpen(false);
                                 }}
-                                className={`h-9 rounded-lg text-xs font-mono font-semibold transition-colors cursor-pointer ${
+                                className={`h-9 rounded-[6px] text-[13px] font-semibold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${
                                   active
-                                    ? 'bg-[#3e4659] text-white border border-white/20'
-                                    : 'text-slate-200 hover:bg-white/[0.08]'
+                                    ? 'text-[#5b6476] hover:bg-white/[0.04]'
+                                    : 'text-white hover:bg-white/[0.08]'
                                 }`}
                               >
                                 {tf.label}
@@ -3666,7 +3681,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
               title="Candle timeframe"
               aria-label="Quick candle timeframe"
               aria-expanded={showQuickTfMenu}
-              className={`w-9 h-9 2xl:w-10 2xl:h-10 rounded-[8px] border text-[12px] 2xl:text-[13px] font-mono font-bold flex items-center justify-center transition-all cursor-pointer ${
+              className={`w-9 h-9 2xl:w-10 2xl:h-10 rounded-[8px] border ${
+                timeframe.length >= 3 ? 'text-[10.5px] 2xl:text-[11.5px]' : 'text-[12px] 2xl:text-[13px]'
+              } font-mono font-bold flex items-center justify-center transition-all cursor-pointer ${
                 showQuickTfMenu
                   ? 'bg-white border-white text-[#1e2433] shadow-lg'
                   : isLightTheme
@@ -3679,26 +3696,31 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             {showQuickTfMenu && (
               <div
                 data-testid="bottom-timeframe-menu"
-                className="absolute left-11 2xl:left-12 bottom-0 flex items-center gap-1 p-1 rounded-md bg-[#1f2634] border border-white/[0.12] shadow-xl z-20"
+                className="absolute left-11 2xl:left-12 bottom-0 w-[236px] rounded-[10px] bg-[#1c202a] border border-white/[0.08] p-2.5 shadow-[0_14px_32px_rgba(0,0,0,0.58)] z-20"
               >
-                {TIMEFRAME_OPTIONS.map((tf) => (
-                  <button
-                    key={`quick-${tf.value}`}
-                    type="button"
-                    data-testid={`bottom-timeframe-option-${tf.value}`}
-                    onClick={() => {
-                      onChangeTimeframe(tf.value);
-                      setShowQuickTfMenu(false);
-                    }}
-                    className={`px-2 py-1 rounded text-[11px] font-mono font-bold cursor-pointer ${
-                      timeframe === tf.value
-                        ? 'bg-[#00c853] text-black'
-                        : 'text-slate-300 hover:bg-white/[0.08]'
-                    }`}
-                  >
-                    {tf.label}
-                  </button>
-                ))}
+                <div className="grid grid-cols-4 gap-1">
+                  {TIMEFRAME_OPTIONS.map((tf) => {
+                    const active = timeframe === tf.value;
+                    return (
+                      <button
+                        key={`quick-${tf.value}`}
+                        type="button"
+                        data-testid={`bottom-timeframe-option-${tf.value}`}
+                        onClick={() => {
+                          onChangeTimeframe(tf.value);
+                          setShowQuickTfMenu(false);
+                        }}
+                        className={`h-9 rounded-[6px] text-[13px] font-semibold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${
+                          active
+                            ? 'text-[#5b6476] hover:bg-white/[0.04]'
+                            : 'text-white hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        {tf.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
