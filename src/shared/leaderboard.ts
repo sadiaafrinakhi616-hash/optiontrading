@@ -658,6 +658,131 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   return sortAndRankLeaderboardSummaries(merged);
 }
 
+export interface AuthoritativeDailyUserSummary {
+  tradesCount: number;
+  winCount: number;
+  winRate: number;
+  netProfit: number;
+  grossProfit24h: number;
+  grossLoss24h: number;
+  source: 'LOCAL_TRADES' | 'DAILY_BALANCE' | 'CLOUD_LEADERBOARD';
+  /** True when the displayed cloud leaderboard row differs from the authoritative total/count. */
+  hasCloudLeaderboardDrift: boolean;
+}
+
+/**
+ * Resolves the current user's authoritative 24h UTC leaderboard stats without letting
+ * truncated in-memory trade arrays (e.g. 400/500-trade caps) or previously overwritten
+ * leaderboard_daily rows hide earlier wins/losses from the same UTC day.
+ */
+export function resolveAuthoritativeDailyUserSummary(params: {
+  todayTrades: readonly ClosedTrade[];
+  dailyBalanceRow?: { netPnl: number; tradesCount: number } | null;
+  cloudLeaderboardRow?: { netProfitUsd: number; tradesCount: number; winCount: number } | null;
+}): AuthoritativeDailyUserSummary {
+  const dedupedById = new Map<string, ClosedTrade>();
+  for (const t of params.todayTrades) {
+    if (!t || !t.id) continue;
+    const prev = dedupedById.get(t.id);
+    if (!prev || t.settledAt >= prev.settledAt) {
+      dedupedById.set(t.id, t);
+    }
+  }
+  const dedupedTrades = Array.from(dedupedById.values());
+  let localGrossProfit = 0;
+  let localGrossLoss = 0;
+  let localWins = 0;
+  for (const t of dedupedTrades) {
+    if (t.outcome === 'WON') localWins += 1;
+    if (t.profitLoss > 0) localGrossProfit += t.profitLoss;
+    else if (t.profitLoss < 0) localGrossLoss += Math.abs(t.profitLoss);
+  }
+  localGrossProfit = roundProfit2(localGrossProfit);
+  localGrossLoss = roundProfit2(localGrossLoss);
+  const localNetProfit = roundProfit2(localGrossProfit - localGrossLoss);
+  const localCount = dedupedTrades.length;
+
+  const dailyCount =
+    params.dailyBalanceRow && Number.isFinite(params.dailyBalanceRow.tradesCount)
+      ? Math.max(0, Math.floor(params.dailyBalanceRow.tradesCount))
+      : 0;
+  const dailyNet =
+    params.dailyBalanceRow && Number.isFinite(params.dailyBalanceRow.netPnl)
+      ? roundProfit2(params.dailyBalanceRow.netPnl)
+      : 0;
+
+  const cloudCount =
+    params.cloudLeaderboardRow && Number.isFinite(params.cloudLeaderboardRow.tradesCount)
+      ? Math.max(0, Math.floor(params.cloudLeaderboardRow.tradesCount))
+      : 0;
+  const cloudNet =
+    params.cloudLeaderboardRow && Number.isFinite(params.cloudLeaderboardRow.netProfitUsd)
+      ? roundProfit2(params.cloudLeaderboardRow.netProfitUsd)
+      : 0;
+  const cloudWins =
+    params.cloudLeaderboardRow && Number.isFinite(params.cloudLeaderboardRow.winCount)
+      ? Math.max(0, Math.floor(params.cloudLeaderboardRow.winCount))
+      : 0;
+
+  // Pick the most complete source:
+  // 1) If atomic daily_balances has STRICTLY more trades than local array (e.g. client capped at 400/500),
+  //    daily_balances wins unless cloud leaderboard has even more trades.
+  // 2) If daily_balances and cloud leaderboard have the same highest count (> local),
+  //    daily_balances wins because client upserts never overwrite daily_balances.
+  // 3) If local trades has at least as many trades as both DB rows, local trades is exact & real-time
+  //    (includes just-settled optimistic trades too).
+  const checkDrift = (authCount: number, authNet: number): boolean => {
+    if (!params.cloudLeaderboardRow) return authCount > 0;
+    return cloudCount !== authCount || Math.abs(cloudNet - authNet) >= 0.01;
+  };
+
+  if (dailyCount > localCount && dailyCount >= cloudCount) {
+    const winCount = cloudCount === dailyCount ? cloudWins : 0;
+    const winRate =
+      cloudCount === dailyCount && dailyCount > 0
+        ? Math.round((cloudWins / dailyCount) * 1000) / 10
+        : dailyNet > 0
+          ? 100
+          : 0;
+    return {
+      tradesCount: dailyCount,
+      winCount,
+      winRate,
+      netProfit: dailyNet,
+      grossProfit24h: dailyNet > 0 ? dailyNet : 0,
+      grossLoss24h: dailyNet < 0 ? Math.abs(dailyNet) : 0,
+      source: 'DAILY_BALANCE',
+      hasCloudLeaderboardDrift: checkDrift(dailyCount, dailyNet),
+    };
+  }
+
+  if (cloudCount > localCount && cloudCount > dailyCount) {
+    const winRate = cloudCount > 0 ? Math.round((cloudWins / cloudCount) * 1000) / 10 : 0;
+    return {
+      tradesCount: cloudCount,
+      winCount: cloudWins,
+      winRate,
+      netProfit: cloudNet,
+      grossProfit24h: cloudNet > 0 ? cloudNet : 0,
+      grossLoss24h: cloudNet < 0 ? Math.abs(cloudNet) : 0,
+      source: 'CLOUD_LEADERBOARD',
+      hasCloudLeaderboardDrift: false,
+    };
+  }
+
+  const localWinRate = localCount > 0 ? Math.round((localWins / localCount) * 1000) / 10 : 0;
+  return {
+    tradesCount: localCount,
+    winCount: localWins,
+    winRate: localWinRate,
+    netProfit: localNetProfit,
+    grossProfit24h: localGrossProfit,
+    grossLoss24h: localGrossLoss,
+    source: 'LOCAL_TRADES',
+    hasCloudLeaderboardDrift: checkDrift(localCount, localNetProfit),
+  };
+}
+
 /** Convenience single-user live leaderboard wrapper preserving existing test ergonomics. */
 export function buildDailyLeaderboard(
   liveClosedTrades: readonly ClosedTrade[],

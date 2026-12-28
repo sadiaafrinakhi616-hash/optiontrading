@@ -2015,8 +2015,8 @@ export async function loadUserSubcollectionsFromSupabase(
             .from('trades')
             .select(TRADE_COLUMNS)
             .or(tradeFilters.join(','))
-            .order('created_at', { ascending: false })
             .order('settled_at', { ascending: false })
+            .order('created_at', { ascending: false })
             .limit(500)
         : Promise.resolve({ data: [], error: null }),
     ]);
@@ -2366,34 +2366,133 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
   const nowMs = params.nowMs ?? Date.now();
   const bounds = getLeaderboardWindowBounds(nowMs);
   const dayKey = getUtcDayKey(bounds.periodStartMs);
+
   const todaysTradesById = new Map<string, ClosedTrade>();
   for (const t of params.liveClosedTrades) {
+    if (!t || !t.id) continue;
     if (t.settledAt < bounds.periodStartMs || t.settledAt >= bounds.nextResetAtMs) continue;
     const prev = todaysTradesById.get(t.id);
     if (!prev || t.settledAt >= prev.settledAt) {
       todaysTradesById.set(t.id, t);
     }
   }
-  const todaysTrades = Array.from(todaysTradesById.values());
-  if (todaysTrades.length === 0) return null;
-
-  let netProfitUsd = 0;
-  let winCount = 0;
-  let turnoverUsd = 0;
-  for (const t of todaysTrades) {
-    netProfitUsd += t.profitLoss;
-    turnoverUsd += t.amount;
-    if (t.outcome === 'WON') winCount += 1;
-  }
 
   try {
     const cleanEmail = normalizeEmail(params.email);
-    const resolved = await resolveProfileRow(client, { uid: params.uid, email: cleanEmail });
+    const { primary: resolved, allIds, allEmails } = await resolveProfileRows(client, {
+      uid: params.uid,
+      email: cleanEmail,
+    });
     const canonicalUid =
       typeof resolved?.id === 'string' && resolved.id.trim()
         ? resolved.id.trim()
         : params.uid.trim();
     if (!canonicalUid) return null;
+
+    // Fetch ALL settled trades for today's UTC window using pagination (zero 400/500 truncation!)
+    // so leaderboard_daily always reflects the exact sum of every trade settled today.
+    const tradeFilters: string[] = [];
+    const targetIds = allIds.length > 0 ? allIds : [canonicalUid];
+    tradeFilters.push(`user_id.in.(${encodePostgrestInList(targetIds)})`);
+    if (allEmails.length > 0) {
+      tradeFilters.push(`email.in.(${encodePostgrestInList(allEmails)})`);
+    }
+
+    const dbDayTradesById = new Map<
+      string,
+      { pnl: number; amount: number; isWin: boolean; settledAt: number }
+    >();
+    const PAGE_SIZE = 1000;
+    const MAX_PAGES = 20;
+    let dbFetchFailed = false;
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const from = page * PAGE_SIZE;
+      const to = from + PAGE_SIZE - 1;
+      const { data: pageRows, error: pageErr } = await client
+        .from('trades')
+        .select('id,amount,result,pnl,settled_at')
+        .or(tradeFilters.join(','))
+        .gte('settled_at', bounds.periodStartMs)
+        .lt('settled_at', bounds.nextResetAtMs)
+        .order('settled_at', { ascending: false })
+        .range(from, to);
+
+      if (pageErr || !Array.isArray(pageRows)) {
+        dbFetchFailed = true;
+        break;
+      }
+
+      for (const row of pageRows as Record<string, unknown>[]) {
+        const id = typeof row.id === 'string' ? row.id.trim() : '';
+        if (!id) continue;
+        const settledAt = toNum(row.settled_at, 0);
+        const prev = dbDayTradesById.get(id);
+        if (!prev || settledAt >= prev.settledAt) {
+          dbDayTradesById.set(id, {
+            pnl: toNum(row.pnl, 0),
+            amount: Math.max(0, toNum(row.amount, 0)),
+            isWin: String(row.result || '').toUpperCase() === 'WIN',
+            settledAt,
+          });
+        }
+      }
+
+      if (pageRows.length < PAGE_SIZE) {
+        break;
+      }
+      if (page === MAX_PAGES - 1) {
+        // Reached safety ceiling; do not overwrite DB row with partial sum
+        dbFetchFailed = true;
+      }
+    }
+
+    // Abort upsert if full DB pagination failed — never overwrite leaderboard_daily with a
+    // potentially truncated browser-memory slice!
+    if (dbFetchFailed) {
+      return null;
+    }
+
+    // Merge any unsynced local trades settled today (deduped by trade ID)
+    for (const [id, t] of todaysTradesById.entries()) {
+      if (!dbDayTradesById.has(id)) {
+        dbDayTradesById.set(id, {
+          pnl: t.profitLoss,
+          amount: Math.max(0, t.amount),
+          isWin: t.outcome === 'WON',
+          settledAt: t.settledAt,
+        });
+      }
+    }
+
+    // Guard against stale/partial writes: verify against atomic daily_balances row too
+    const { data: dailyCheckRows } = await client
+      .from('daily_balances')
+      .select('net_pnl,trades_count')
+      .in('user_id', targetIds)
+      .eq('date_key', dayKey)
+      .limit(10);
+
+    let maxDailyTradesCount = 0;
+    if (Array.isArray(dailyCheckRows)) {
+      for (const d of dailyCheckRows as Record<string, unknown>[]) {
+        const cnt = Math.max(0, Math.floor(toNum(d.trades_count, 0)));
+        if (cnt > maxDailyTradesCount) maxDailyTradesCount = cnt;
+      }
+    }
+
+    if (dbDayTradesById.size === 0 || dbDayTradesById.size < maxDailyTradesCount) {
+      // Never clobber leaderboard_daily when fewer trades are visible than daily_balances recorded
+      return null;
+    }
+
+    let netProfitUsd = 0;
+    let winCount = 0;
+    let turnoverUsd = 0;
+    for (const item of dbDayTradesById.values()) {
+      netProfitUsd += item.pnl;
+      turnoverUsd += item.amount;
+      if (item.isWin) winCount += 1;
+    }
 
     const resolvedName =
       typeof resolved?.display_name === 'string' && resolved.display_name.trim()
@@ -2415,6 +2514,8 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
         : resolvedCountry || requestedCountry || 'BD';
 
     const rowId = `${dayKey}_${canonicalUid}`;
+    const roundedNet = roundUsd(netProfitUsd);
+    const roundedTurnover = roundUsd(turnoverUsd);
     const { error } = await client.from('leaderboard_daily').upsert(
       {
         id: rowId,
@@ -2422,10 +2523,10 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
         user_id: canonicalUid,
         display_name: cleanName,
         country: cleanCountry,
-        net_profit_usd: roundUsd(netProfitUsd),
-        trades_count: todaysTrades.length,
+        net_profit_usd: roundedNet,
+        trades_count: dbDayTradesById.size,
         win_count: winCount,
-        turnover_usd: roundUsd(turnoverUsd),
+        turnover_usd: roundedTurnover,
         is_public_leaderboard: true,
         updated_at: new Date().toISOString(),
       },
@@ -2438,10 +2539,10 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
       dayKey,
       displayName: cleanName,
       country: cleanCountry,
-      netProfitUsd: roundUsd(netProfitUsd),
-      tradesCount: todaysTrades.length,
+      netProfitUsd: roundedNet,
+      tradesCount: dbDayTradesById.size,
       winCount,
-      turnoverUsd: roundUsd(turnoverUsd),
+      turnoverUsd: roundedTurnover,
     };
   } catch {
     return null;
@@ -4523,8 +4624,8 @@ export function subscribeSupabaseTradesRealtime(
         .from('trades')
         .select(TRADE_COLUMNS)
         .or(filters.join(','))
-        .order('created_at', { ascending: false })
         .order('settled_at', { ascending: false })
+        .order('created_at', { ascending: false })
         .limit(500);
       if (error || !Array.isArray(data)) return;
 

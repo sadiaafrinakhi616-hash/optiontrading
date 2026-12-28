@@ -46,6 +46,7 @@ import {
   buildLiveDailyLeaderboard,
   getLeaderboardWindowBounds,
   reconcileCurrentUserLeaderboardEntries,
+  resolveAuthoritativeDailyUserSummary,
 } from './shared/leaderboard';
 import {
   hasExternalApiBase,
@@ -700,6 +701,7 @@ export default function App() {
   dailyBalancesRef.current = dailyBalances;
   const [quotexLeaderboardUsers, setQuotexLeaderboardUsers] = useState<QuotexUserDoc[]>([]);
   const [dailyLeaderboardEntries, setDailyLeaderboardEntries] = useState<CloudRestoredLeaderboardDailyEntry[]>([]);
+  const lastHealedLeaderboardSigRef = useRef<string>('');
   const [utcDayKey, setUtcDayKey] = useState<string>(() => getUtcDayKey(Date.now()));
   const quotexHydratedUidRef = useRef<string | null>(null);
   const quotexAccountModeRef = useRef<AccountMode | null>(null);
@@ -4159,7 +4161,7 @@ export default function App() {
       ) {
         return;
       }
-      await syncUserLiveLeaderboardDailyToSupabase({
+      const healed = await syncUserLiveLeaderboardDailyToSupabase({
         uid: payload.uid,
         email: currentUserRef.current?.email,
         displayName: payload.displayName,
@@ -4167,6 +4169,14 @@ export default function App() {
         liveClosedTrades: payload.liveClosedTrades,
         nowMs: payload.nowMs,
       });
+      if (healed) {
+        setDailyLeaderboardEntries((prev) => {
+          const filtered = prev.filter(
+            (row) => !(row.dayKey === healed.dayKey && row.uid === healed.uid)
+          );
+          return [...filtered, healed].sort((a, b) => b.netProfitUsd - a.netProfitUsd);
+        });
+      }
     },
     onSessionSynced: (saved, sent) => {
       ensuredCloudAccountUidRef.current = sent.uid;
@@ -7167,11 +7177,12 @@ export default function App() {
     const quotexClosed = quotexTrades.map(quotexTradeDocToClosedTrade);
     const liveTrades = mergeClosedTradesById(
       quotexClosed,
-      mergeLiveClosedTradesList(
+      mergeClosedTradesById(
         latestLiveClosedTradesRef.current,
-        account.accountMode === 'LIVE' ? account.closedTrades : []
+        account.accountMode === 'LIVE' ? account.closedTrades : [],
+        5000
       ),
-      400
+      5000
     );
 
     const supabaseConfigured = getSupabaseConfig().configured;
@@ -7242,27 +7253,13 @@ export default function App() {
           (firebaseActiveUser?.uid && d.uid === firebaseActiveUser.uid))
     );
 
-    if (
-      todayTrades.length === 0 &&
-      ((todayCloudLeaderboardRow && todayCloudLeaderboardRow.tradesCount > 0) ||
-        (todayDailyRow && todayDailyRow.tradesCount > 0))
-    ) {
-      const useCloudRow = Boolean(
-        todayCloudLeaderboardRow && todayCloudLeaderboardRow.tradesCount > 0
-      );
-      const syntheticNetProfit = useCloudRow
-        ? todayCloudLeaderboardRow!.netProfitUsd
-        : todayDailyRow!.netPnl;
-      const syntheticTradesCount = useCloudRow
-        ? todayCloudLeaderboardRow!.tradesCount
-        : todayDailyRow!.tradesCount;
-      const syntheticWinRate = useCloudRow
-        ? Math.round(
-            (todayCloudLeaderboardRow!.winCount / todayCloudLeaderboardRow!.tradesCount) * 1000
-          ) / 10
-        : syntheticNetProfit > 0
-          ? 100
-          : 0;
+    const authSummary = resolveAuthoritativeDailyUserSummary({
+      todayTrades,
+      dailyBalanceRow: todayDailyRow ?? null,
+      cloudLeaderboardRow: todayCloudLeaderboardRow ?? null,
+    });
+
+    if (authSummary.source !== 'LOCAL_TRADES') {
       const base = reconcileCurrentUserLeaderboardEntries({
         entries: combinedOtherEntries,
         userId: user?.id || activeUid || 'current-user',
@@ -7278,11 +7275,11 @@ export default function App() {
         entry.isCurrentUser
           ? {
               ...entry,
-              tradesCount: syntheticTradesCount,
-              winRate: syntheticWinRate,
-              netProfit: roundUsd(syntheticNetProfit),
-              grossProfit24h: syntheticNetProfit > 0 ? roundUsd(syntheticNetProfit) : 0,
-              grossLoss24h: syntheticNetProfit < 0 ? roundUsd(Math.abs(syntheticNetProfit)) : 0,
+              tradesCount: authSummary.tradesCount,
+              winRate: authSummary.winRate,
+              netProfit: authSummary.netProfit,
+              grossProfit24h: authSummary.grossProfit24h,
+              grossLoss24h: authSummary.grossLoss24h,
             }
           : entry
       );
@@ -7324,6 +7321,60 @@ export default function App() {
     quotexUser,
     user,
   ]);
+
+  // One-shot automatic self-heal for any drifted/corrupted leaderboard_daily row
+  // (e.g. previously overwritten by a truncated 400-trade client slice).
+  useEffect(() => {
+    if (!getSupabaseConfig().configured) return;
+    if (!user || !hasHydratedUserAccountRef.current) return;
+    const activeUid = firebaseActiveUser?.uid ?? quotexUser?.uid ?? user.id;
+    if (!activeUid) return;
+    if (
+      pendingCloudOpenIdsRef.current.size > 0 ||
+      pendingCloudSettlementIdsRef.current.size > 0 ||
+      settlingRef.current
+    ) {
+      return;
+    }
+    const adjustedNowMs = Date.now() + clockOffsetMs;
+    const todayKey = getUtcDayKey(adjustedNowMs);
+    const todayDailyRow = dailyBalances.find((d) => d.dateKey === todayKey);
+    const todayCloudRow = dailyLeaderboardEntries.find(
+      (d) =>
+        d.dayKey === todayKey &&
+        (d.uid === activeUid || d.uid === user.id || d.uid === quotexUser?.uid)
+    );
+    const hasDrift = Boolean(
+      todayDailyRow &&
+        todayDailyRow.tradesCount > 0 &&
+        (!todayCloudRow ||
+          todayCloudRow.tradesCount !== todayDailyRow.tradesCount ||
+          Math.abs(todayCloudRow.netProfitUsd - todayDailyRow.netPnl) >= 0.01)
+    );
+    if (!hasDrift) return;
+    const sig = `${activeUid}:${todayKey}:${todayDailyRow!.tradesCount}:${todayDailyRow!.netPnl}:${todayCloudRow?.tradesCount ?? -1}:${todayCloudRow?.netProfitUsd ?? 'none'}`;
+    if (lastHealedLeaderboardSigRef.current === sig) return;
+    lastHealedLeaderboardSigRef.current = sig;
+
+    void syncUserLiveLeaderboardDailyToSupabase({
+      uid: activeUid,
+      email: user.email,
+      displayName: user.fullName || quotexUser?.displayName || 'Trader',
+      country: user.country || quotexUser?.country || 'BD',
+      liveClosedTrades: latestLiveClosedTradesRef.current,
+      nowMs: adjustedNowMs,
+    })
+      .then((healed) => {
+        if (!healed) return;
+        setDailyLeaderboardEntries((prev) => {
+          const filtered = prev.filter(
+            (row) => !(row.dayKey === healed.dayKey && row.uid === healed.uid)
+          );
+          return [...filtered, healed].sort((a, b) => b.netProfitUsd - a.netProfitUsd);
+        });
+      })
+      .catch(() => undefined);
+  }, [clockOffsetMs, dailyBalances, dailyLeaderboardEntries, firebaseActiveUser?.uid, quotexUser, user]);
 
   const effectiveLeaderboardResetAt = useMemo(() => {
     const adjustedNow = Date.now() + clockOffsetMs;

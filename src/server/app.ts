@@ -696,6 +696,12 @@ export async function createBrokerApp(
       (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
     );
     const normName = user.fullName.trim().toLowerCase();
+    const existingCloudRow = cloudDailyLeaderboardCache.entries.find(
+      (row) => row.uid === uid || row.displayName.trim().toLowerCase() === normName
+    );
+    if (existingCloudRow && todayLive.length < existingCloudRow.tradesCount) {
+      return;
+    }
     const filtered = cloudDailyLeaderboardCache.entries.filter(
       (row) => row.uid !== uid && row.displayName.trim().toLowerCase() !== normName
     );
@@ -765,15 +771,49 @@ export async function createBrokerApp(
       }
     }
 
-    const participants: LiveTraderParticipant[] = Array.from(dedupedUsers.values()).map((entry) => ({
-      id: entry.user.id,
-      cloudUid: userFirebaseUidByEmail.get(canonicalizeEmail(entry.user.email)),
-      traderName: entry.user.fullName,
-      country: entry.user.country || 'BD',
-      avatarUrl: entry.user.avatarUrl || undefined,
-      liveClosedTrades: entry.liveClosedTrades,
-      isCurrentUser: entry.isCurrentUser,
-    }));
+    const bounds = getLeaderboardWindowBounds(nowMs);
+    const currentDayKey = getLeaderboardUtcDayKey(nowMs);
+    const cloudEntries =
+      cloudDailyLeaderboardCache.dayKey === currentDayKey
+        ? cloudDailyLeaderboardCache.entries
+        : [];
+    if (
+      cloudDailyLeaderboardCache.dayKey !== currentDayKey ||
+      Date.now() - cloudDailyLeaderboardCache.fetchedAt >= 120_000
+    ) {
+      void hydrateDailyLeaderboardFromCloud(currentDayKey);
+    }
+
+    // Build lookup so a truncated server 400-trade closedTrades slice never masks a fuller
+    // cloud leaderboard_daily row (which has all UTC-day trades summed accurately).
+    const cloudByUid = new Map(cloudEntries.map((r) => [r.uid, r]));
+    const cloudByName = new Map(cloudEntries.map((r) => [r.displayName.trim().toLowerCase(), r]));
+
+    const participants: LiveTraderParticipant[] = [];
+    for (const entry of dedupedUsers.values()) {
+      const cloudUid = userFirebaseUidByEmail.get(canonicalizeEmail(entry.user.email));
+      const todayLocalCount = entry.liveClosedTrades.filter(
+        (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
+      ).length;
+      const matchingCloud =
+        (cloudUid ? cloudByUid.get(cloudUid) : undefined) ??
+        cloudByUid.get(entry.user.id) ??
+        cloudByName.get(entry.user.fullName.trim().toLowerCase());
+      const useCloudInstead = Boolean(matchingCloud && matchingCloud.tradesCount > todayLocalCount);
+      if (useCloudInstead && !entry.isCurrentUser) {
+        // Skip truncated non-current server slice so buildLiveDailyLeaderboard renders the full cloudRow directly
+        continue;
+      }
+      participants.push({
+        id: entry.user.id,
+        cloudUid,
+        traderName: entry.user.fullName,
+        country: entry.user.country || 'BD',
+        avatarUrl: entry.user.avatarUrl || undefined,
+        liveClosedTrades: useCloudInstead ? [] : entry.liveClosedTrades,
+        isCurrentUser: entry.isCurrentUser,
+      });
+    }
 
     if (!matchedUser) {
       participants.push({
@@ -793,24 +833,47 @@ export async function createBrokerApp(
       });
     }
 
-    const currentDayKey = getLeaderboardUtcDayKey(nowMs);
-    const cloudEntries =
-      cloudDailyLeaderboardCache.dayKey === currentDayKey
-        ? cloudDailyLeaderboardCache.entries
-        : [];
-    if (
-      cloudDailyLeaderboardCache.dayKey !== currentDayKey ||
-      Date.now() - cloudDailyLeaderboardCache.fetchedAt >= 120_000
-    ) {
-      void hydrateDailyLeaderboardFromCloud(currentDayKey);
-    }
-
-    return buildLiveDailyLeaderboard(
+    const built = buildLiveDailyLeaderboard(
       participants,
       nowMs,
       cloudEntries,
       getAdminLeaderboardSettings()
     );
+
+    // Ensure any participant whose truncated server list was bypassed still displays the exact
+    // cloud row (with isCurrentUser preserved cleanly).
+    const patchedEntries = built.entries.map((row) => {
+      if (!row.isCurrentUser || row.tradesCount > 0) return row;
+      const matchingParticipant = matchedUser
+        ? cloudByUid.get(userFirebaseUidByEmail.get(canonicalizeEmail(matchedUser.email)) || '') ??
+          cloudByUid.get(matchedUser.id) ??
+          cloudByName.get(matchedUser.fullName.trim().toLowerCase())
+        : undefined;
+      if (!matchingParticipant || matchingParticipant.tradesCount <= 0) return row;
+      const winRate =
+        Math.round((matchingParticipant.winCount / matchingParticipant.tradesCount) * 1000) / 10;
+      const netProfit = Math.round(matchingParticipant.netProfitUsd * 100) / 100;
+      return {
+        ...row,
+        tradesCount: matchingParticipant.tradesCount,
+        winRate,
+        netProfit,
+        grossProfit24h: netProfit > 0 ? netProfit : 0,
+        grossLoss24h: netProfit < 0 ? Math.abs(netProfit) : 0,
+      };
+    });
+    const winners = patchedEntries
+      .filter((e) => e.tradesCount > 0 && e.netProfit > 0)
+      .sort((a, b) => b.netProfit - a.netProfit)
+      .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
+    const others = patchedEntries
+      .filter((e) => !(e.tradesCount > 0 && e.netProfit > 0))
+      .map((entry) => ({ ...entry, rank: 0 }));
+
+    return {
+      ...built,
+      entries: [...winners, ...others],
+    };
   }
 
   function toAccountState(target: UserAccountData = store, userLabel = 'You (Active Trader)'): AccountState {

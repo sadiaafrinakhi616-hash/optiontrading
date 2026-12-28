@@ -9,6 +9,7 @@ import {
   getLeaderboardWindowBounds,
   normalizeLeaderboardCountryCode,
   reconcileCurrentUserLeaderboardEntries,
+  resolveAuthoritativeDailyUserSummary,
 } from './leaderboard';
 import type { ClosedTrade } from './trading';
 
@@ -602,4 +603,69 @@ test('leaderboard maxDisplayCount defaults to 15 and validates admin overrides (
     customEntries: [],
   });
   assert.equal(invalidHigh.ok, false);
+});
+
+test('resolveAuthoritativeDailyUserSummary prevents 30k->70k->30k truncated 400-trade slices from showing fake +19k profit', () => {
+  const now = Date.UTC(2026, 11, 28, 12, 0, 0);
+  // Simulate newest 400 trades summing to +$19,000 while full day (650 trades: +40k then -40k) nets $0.00
+  const truncatedRecentWins = Array.from({ length: 400 }, (_, i) =>
+    makeClosedTrade({
+      id: `recent-${i}`,
+      amount: 100,
+      outcome: 'WON',
+      profitLoss: 47.5, // 400 * 47.5 = +19,000
+      settledAt: now - (400 - i) * 1000,
+    })
+  );
+
+  // Case 1: daily_balances has exact 650 trades & $0.00 net, while leaderboard_daily was overwritten to +19k (400 trades)
+  const resolved = resolveAuthoritativeDailyUserSummary({
+    todayTrades: truncatedRecentWins,
+    dailyBalanceRow: { netPnl: 0, tradesCount: 650 },
+    cloudLeaderboardRow: { netProfitUsd: 19000, tradesCount: 400, winCount: 400 },
+  });
+  assert.equal(resolved.source, 'DAILY_BALANCE');
+  assert.equal(resolved.tradesCount, 650);
+  assert.equal(resolved.netProfit, 0);
+  assert.equal(resolved.hasCloudLeaderboardDrift, true);
+
+  // Case 2: Equal counts (650 vs 650) where leaderboard_daily drifted to +19k -> atomic daily_balances wins
+  const resolvedTie = resolveAuthoritativeDailyUserSummary({
+    todayTrades: truncatedRecentWins,
+    dailyBalanceRow: { netPnl: 0, tradesCount: 650 },
+    cloudLeaderboardRow: { netProfitUsd: 19000, tradesCount: 650, winCount: 330 },
+  });
+  assert.equal(resolvedTie.source, 'DAILY_BALANCE');
+  assert.equal(resolvedTie.netProfit, 0);
+  assert.equal(resolvedTie.winCount, 330);
+  assert.equal(resolvedTie.hasCloudLeaderboardDrift, true);
+
+  // Case 3: Fresh local trade just settled (651 local vs 650 DB) -> local real-time sum wins
+  const allLocal = [
+    ...Array.from({ length: 650 }, (_, i) =>
+      makeClosedTrade({
+        id: `full-${i}`,
+        amount: 100,
+        outcome: i % 2 === 0 ? 'WON' : 'LOST',
+        profitLoss: i % 2 === 0 ? 100 : -100,
+        settledAt: now - (651 - i) * 1000,
+      })
+    ),
+    makeClosedTrade({
+      id: 'brand-new-loss',
+      amount: 500,
+      outcome: 'LOST',
+      profitLoss: -500,
+      settledAt: now,
+    }),
+  ];
+  const resolvedFresh = resolveAuthoritativeDailyUserSummary({
+    todayTrades: allLocal,
+    dailyBalanceRow: { netPnl: 0, tradesCount: 650 },
+    cloudLeaderboardRow: { netProfitUsd: 0, tradesCount: 650, winCount: 325 },
+  });
+  assert.equal(resolvedFresh.source, 'LOCAL_TRADES');
+  assert.equal(resolvedFresh.tradesCount, 651);
+  assert.equal(resolvedFresh.netProfit, -500);
+  assert.equal(resolvedFresh.hasCloudLeaderboardDrift, true);
 });
