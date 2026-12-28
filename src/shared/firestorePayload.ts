@@ -7,6 +7,7 @@ import {
   inferPaymentMethodCategory,
   isValidAccountMode,
   isValidExpiration,
+  isValidTradeDurationSeconds,
   isValidNotificationCategory,
   isValidOtcCandleSizeMode,
   isValidOtcControlMode,
@@ -1640,7 +1641,11 @@ export function encodePendingTradesJson(trades: readonly ActiveTrade[]): string 
       entryPrice,
       openedAt,
       expiresAt,
-      durationSeconds: isValidExpiration(tr.durationSeconds) ? tr.durationSeconds : 60,
+      durationSeconds: isValidTradeDurationSeconds(tr.durationSeconds)
+        ? tr.durationSeconds
+        : isValidExpiration(tr.durationSeconds)
+          ? tr.durationSeconds
+          : 60,
       ...(tr.stakeDeducted === true ? { stakeDeducted: true } : {}),
     });
     if (compact.length >= 30) break;
@@ -1696,7 +1701,11 @@ export function decodePendingTradesJson(raw: unknown): ActiveTrade[] {
         entryPrice,
         openedAt,
         expiresAt,
-        durationSeconds: isValidExpiration(tr.durationSeconds) ? tr.durationSeconds : 60,
+        durationSeconds: isValidTradeDurationSeconds(tr.durationSeconds)
+          ? tr.durationSeconds
+          : isValidExpiration(tr.durationSeconds)
+            ? tr.durationSeconds
+            : 60,
         ...(tr.stakeDeducted === true ? { stakeDeducted: true } : {}),
       });
       if (result.length >= 30) break;

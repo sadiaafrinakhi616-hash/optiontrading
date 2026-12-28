@@ -1209,6 +1209,115 @@ export function isValidAssetSymbol(value: unknown): value is AssetSymbol {
   return typeof value === 'string' && value in ASSET_MAP;
 }
 
+export type ExpiryMode = 'timer' | 'clock';
+
+export const CLOCK_EXPIRY_CUTOFF_SECONDS = 30;
+// 13 slots matching Quotex 4x3 + 1 full-width clock grid:
+// Before 30s of running candle (e.g. 12:36:00..12:36:29) -> starts at running candle close (12:37)
+export const CLOCK_EXPIRY_OFFSETS_BEFORE_CUTOFF = [
+  0, 1, 2, 3, 4, 5, 10, 15, 30, 45, 60, 120, 240,
+] as const;
+// At/after 30s of running candle (e.g. 12:36:30..12:36:59) -> starts at next candle close (12:38)
+export const CLOCK_EXPIRY_OFFSETS_AFTER_CUTOFF = [
+  1, 2, 3, 4, 5, 10, 15, 30, 45, 60, 120, 180, 240,
+] as const;
+
+export const MIN_CLOCK_EXPIRY_DURATION_SECONDS = 25;
+export const MAX_CLOCK_EXPIRY_DURATION_SECONDS = 245 * 60;
+
+export function getRunningCandleCloseMs(nowMs: number): number {
+  return (Math.floor(nowMs / 60_000) + 1) * 60_000;
+}
+
+/**
+ * Quotex 30-second rule:
+ * - Before 30s elapsed in the current 1m candle (including opening at :00): closes at END of running candle.
+ * - At or after 30s elapsed in the current 1m candle: closes at END of next candle.
+ */
+export function getFirstAvailableClockExpiryMs(
+  nowMs: number,
+  cutoffSeconds: number = CLOCK_EXPIRY_CUTOFF_SECONDS
+): number {
+  const candleStartMs = Math.floor(nowMs / 60_000) * 60_000;
+  const elapsedSeconds = (nowMs - candleStartMs) / 1000;
+  return elapsedSeconds < cutoffSeconds
+    ? candleStartMs + 60_000
+    : candleStartMs + 120_000;
+}
+
+export interface ClockExpirySlot {
+  expiresAtMs: number;
+  offsetMinutesFromCandleClose: number;
+}
+
+export function getClockExpirySlots(
+  nowMs: number,
+  cutoffSeconds: number = CLOCK_EXPIRY_CUTOFF_SECONDS
+): ClockExpirySlot[] {
+  const candleCloseMs = getRunningCandleCloseMs(nowMs);
+  const candleStartMs = candleCloseMs - 60_000;
+  const elapsedSeconds = (nowMs - candleStartMs) / 1000;
+  const offsets =
+    elapsedSeconds < cutoffSeconds
+      ? CLOCK_EXPIRY_OFFSETS_BEFORE_CUTOFF
+      : CLOCK_EXPIRY_OFFSETS_AFTER_CUTOFF;
+  return offsets.map((offset) => ({
+    expiresAtMs: candleCloseMs + offset * 60_000,
+    offsetMinutesFromCandleClose: offset,
+  }));
+}
+
+export function resolveClockExpiryFromSelection(params: {
+  nowMs: number;
+  selectedExpiresAtMs?: number | null;
+  cutoffSeconds?: number;
+}): { expiresAtMs: number; durationSeconds: ExpirationSeconds } {
+  const minExpiryMs = getFirstAvailableClockExpiryMs(params.nowMs, params.cutoffSeconds);
+  const maxExpiryMs = getRunningCandleCloseMs(params.nowMs) + 240 * 60_000;
+  const candidate =
+    typeof params.selectedExpiresAtMs === 'number' && Number.isFinite(params.selectedExpiresAtMs)
+      ? Math.round(params.selectedExpiresAtMs / 60_000) * 60_000
+      : minExpiryMs;
+  const expiresAtMs = Math.max(minExpiryMs, Math.min(maxExpiryMs, candidate));
+  const durationSeconds = Math.max(
+    MIN_CLOCK_EXPIRY_DURATION_SECONDS,
+    Math.round((expiresAtMs - params.nowMs) / 1000)
+  ) as ExpirationSeconds;
+  return { expiresAtMs, durationSeconds };
+}
+
+export function formatClockExpiryHHMM(
+  expiresAtMs: number,
+  timezoneOffsetMinutes = 0
+): string {
+  const shiftedMs = expiresAtMs + timezoneOffsetMinutes * 60_000;
+  const d = new Date(shiftedMs);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function isValidTradeDurationSeconds(value: unknown): value is ExpirationSeconds {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= MIN_CLOCK_EXPIRY_DURATION_SECONDS &&
+    value <= MAX_CLOCK_EXPIRY_DURATION_SECONDS
+  );
+}
+
+export function isValidClockExpiryTimestamp(
+  expiresAt: unknown,
+  nowMs: number = Date.now(),
+  graceMs = 3_000
+): expiresAt is number {
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return false;
+  if (Math.abs(expiresAt % 60_000) !== 0) return false;
+  const minAllowed = getFirstAvailableClockExpiryMs(Math.max(0, nowMs - graceMs));
+  const maxAllowed = getRunningCandleCloseMs(nowMs) + 245 * 60_000;
+  return expiresAt >= minAllowed && expiresAt <= maxAllowed && expiresAt >= nowMs + 20_000;
+}
+
 const VALID_EXPIRATION_SET = new Set<number>(EXPIRATION_OPTIONS.map((o) => o.seconds));
 
 export function isValidExpiration(value: unknown): value is ExpirationSeconds {
@@ -1503,6 +1612,8 @@ export function validateTradeOrder(params: {
   direction: unknown;
   amount: unknown;
   durationSeconds: unknown;
+  expiresAt?: unknown;
+  nowMs?: number;
   entryPrice: unknown;
   balance: number;
   marketEnabled?: boolean;
@@ -1523,7 +1634,14 @@ export function validateTradeOrder(params: {
   if (params.direction !== 'UP' && params.direction !== 'DOWN') {
     return { valid: false, error: 'Direction must be UP or DOWN.' };
   }
-  if (!isValidExpiration(params.durationSeconds)) {
+  const hasValidClockExpiry =
+    params.expiresAt !== undefined &&
+    params.expiresAt !== null &&
+    isValidClockExpiryTimestamp(params.expiresAt, params.nowMs);
+  if (!hasValidClockExpiry && !isValidExpiration(params.durationSeconds)) {
+    return { valid: false, error: 'Invalid expiration duration.' };
+  }
+  if (hasValidClockExpiry && !isValidTradeDurationSeconds(params.durationSeconds)) {
     return { valid: false, error: 'Invalid expiration duration.' };
   }
   if (typeof params.amount !== 'number' || !Number.isFinite(params.amount) || params.amount < 1) {

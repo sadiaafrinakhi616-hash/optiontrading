@@ -163,6 +163,7 @@ import {
   calculateDemoRefillAmount,
   evaluateFloatingOutcome,
   generateClientTradeId,
+  getFirstAvailableClockExpiryMs,
   isForexMarketOpenUtc,
   isOtcSymbol,
   isValidAssetSymbol,
@@ -172,6 +173,7 @@ import {
   mergeWalletTransactionsById,
   reconcileAccountStateWithPendingTrades,
   reconcileTransactionsWithWalletRequests,
+  resolveClockExpiryFromSelection,
   rollbackOptimisticTradeFromState,
   validateTradeOrder,
   type AccountMode,
@@ -186,6 +188,7 @@ import {
   type CryptoDepositRequest,
   type CryptoWithdrawalRequest,
   type ExpirationSeconds,
+  type ExpiryMode,
   type OtcControlMap,
   type OtcLiveExposure,
   type PaymentMethodConfig,
@@ -501,6 +504,7 @@ interface TerminalPrefs {
   selectedSymbol: AssetSymbol;
   timeframe: Timeframe;
   durationSeconds: ExpirationSeconds;
+  expiryMode: ExpiryMode;
   investment: number;
 }
 
@@ -509,6 +513,7 @@ function loadTerminalPrefs(): TerminalPrefs {
     selectedSymbol: 'EURUSD_OTC',
     timeframe: '1m',
     durationSeconds: 60,
+    expiryMode: 'timer',
     investment: 100,
   };
   if (typeof window === 'undefined') return defaults;
@@ -527,6 +532,7 @@ function loadTerminalPrefs(): TerminalPrefs {
       durationSeconds: isValidExpiration(parsed.durationSeconds)
         ? parsed.durationSeconds
         : defaults.durationSeconds,
+      expiryMode: parsed.expiryMode === 'clock' ? 'clock' : 'timer',
       investment:
         typeof parsed.investment === 'number' &&
         Number.isFinite(parsed.investment) &&
@@ -762,6 +768,16 @@ export default function App() {
   const [durationSeconds, setDurationSeconds] = useState<ExpirationSeconds>(
     initialPrefsRef.current.durationSeconds
   );
+  const [expiryMode, setExpiryMode] = useState<ExpiryMode>(
+    initialPrefsRef.current.expiryMode
+  );
+  const [selectedClockExpiryMs, setSelectedClockExpiryMs] = useState<number | null>(() =>
+    getFirstAvailableClockExpiryMs(Date.now())
+  );
+  const expiryModeRef = useRef<ExpiryMode>(expiryMode);
+  expiryModeRef.current = expiryMode;
+  const selectedClockExpiryMsRef = useRef<number | null>(selectedClockExpiryMs);
+  selectedClockExpiryMsRef.current = selectedClockExpiryMs;
   const [investment, setInvestment] = useState<number>(
     initialPrefsRef.current.investment
   );
@@ -880,12 +896,26 @@ export default function App() {
     try {
       window.localStorage.setItem(
         TERMINAL_PREFS_KEY,
-        JSON.stringify({ selectedSymbol, timeframe, durationSeconds, investment })
+        JSON.stringify({ selectedSymbol, timeframe, durationSeconds, expiryMode, investment })
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [selectedSymbol, timeframe, durationSeconds, investment]);
+  }, [selectedSymbol, timeframe, durationSeconds, expiryMode, investment]);
+
+  useEffect(() => {
+    if (expiryMode !== 'clock') return;
+    const syncMinSlot = () => {
+      const alignedNow = Date.now() + clockOffsetMsRef.current;
+      const minExpiry = getFirstAvailableClockExpiryMs(alignedNow);
+      setSelectedClockExpiryMs((prev) =>
+        prev === null || prev < minExpiry ? minExpiry : prev
+      );
+    };
+    syncMinSlot();
+    const id = window.setInterval(syncMinSlot, 1000);
+    return () => window.clearInterval(id);
+  }, [expiryMode]);
 
   useEffect(() => {
     savePlatformSettings(platformSettings);
@@ -6063,11 +6093,29 @@ export default function App() {
         ? (otcControls[selectedSymbol]?.enabled ?? true)
         : true;
 
+      const clientNowMs = Date.now();
+      const serverAlignedNowMs = clientNowMs + clockOffsetMsRef.current;
+      const isClockMode = expiryModeRef.current === 'clock';
+      const resolvedClock = isClockMode
+        ? resolveClockExpiryFromSelection({
+            nowMs: serverAlignedNowMs,
+            selectedExpiresAtMs: selectedClockExpiryMsRef.current,
+          })
+        : null;
+      const effectiveDurationSeconds: ExpirationSeconds = resolvedClock
+        ? resolvedClock.durationSeconds
+        : durationSeconds;
+      const effectiveExpiresAt: number = resolvedClock
+        ? resolvedClock.expiresAtMs
+        : serverAlignedNowMs + durationSeconds * 1000;
+
       const orderCheck = validateTradeOrder({
         symbol: selectedSymbol,
         direction,
         amount: investment,
-        durationSeconds,
+        durationSeconds: effectiveDurationSeconds,
+        expiresAt: resolvedClock ? effectiveExpiresAt : undefined,
+        nowMs: serverAlignedNowMs,
         entryPrice,
         balance: currentModeBalance,
         marketEnabled,
@@ -6081,8 +6129,6 @@ export default function App() {
 
       isSubmittingTradeRef.current = true;
 
-      const clientNowMs = Date.now();
-      const serverAlignedNowMs = clientNowMs + clockOffsetMsRef.current;
       const payoutPct = payouts[selectedSymbol] ?? ASSET_MAP[selectedSymbol].payoutPercent;
       const localTrade: ActiveTrade = {
         id: generateClientTradeId(serverAlignedNowMs),
@@ -6093,8 +6139,8 @@ export default function App() {
         payoutPercent: payoutPct,
         entryPrice,
         openedAt: serverAlignedNowMs,
-        expiresAt: serverAlignedNowMs + durationSeconds * 1000,
-        durationSeconds,
+        expiresAt: effectiveExpiresAt,
+        durationSeconds: effectiveDurationSeconds,
         stakeDeducted: true,
       };
       if (mode === 'LIVE') {
@@ -6495,6 +6541,7 @@ export default function App() {
             direction: localTrade.direction,
             amount: localTrade.amount,
             durationSeconds: localTrade.durationSeconds,
+            expiresAt: localTrade.expiresAt,
             entryPrice: localTrade.entryPrice,
             clientTradeId: localTrade.id,
             clientOpenedAt: localTrade.openedAt,
@@ -7702,6 +7749,17 @@ export default function App() {
                 balance={account.balance}
                 durationSeconds={durationSeconds}
                 onChangeDuration={setDurationSeconds}
+                expiryMode={expiryMode}
+                onChangeExpiryMode={(mode) => {
+                  setExpiryMode(mode);
+                  if (mode === 'clock') {
+                    setSelectedClockExpiryMs(
+                      getFirstAvailableClockExpiryMs(Date.now() + clockOffsetMsRef.current)
+                    );
+                  }
+                }}
+                selectedClockExpiryMs={selectedClockExpiryMs}
+                onChangeClockExpiryMs={setSelectedClockExpiryMs}
                 investment={investment}
                 onChangeInvestment={(amt) => {
                   setTradeError(null);

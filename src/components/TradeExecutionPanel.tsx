@@ -15,8 +15,11 @@ import {
   calculatePayout,
   evaluateFloatingOutcome,
   formatAssetPrice,
+  formatClockExpiryHHMM,
   formatCountdown,
   formatCurrency,
+  getClockExpirySlots,
+  getFirstAvailableClockExpiryMs,
   isForexMarketOpenUtc,
   isRealMarketSymbol,
   type AccountMode,
@@ -24,6 +27,7 @@ import {
   type AssetSymbol,
   type ClosedTrade,
   type ExpirationSeconds,
+  type ExpiryMode,
   type TradeDirection,
 } from '../shared/trading';
 import type { TickerQuote } from './AssetSelector';
@@ -42,6 +46,10 @@ interface TradeExecutionPanelProps {
   balance: number;
   durationSeconds: ExpirationSeconds;
   onChangeDuration: (seconds: ExpirationSeconds) => void;
+  expiryMode?: ExpiryMode;
+  onChangeExpiryMode?: (mode: ExpiryMode) => void;
+  selectedClockExpiryMs?: number | null;
+  onChangeClockExpiryMs?: (expiresAtMs: number) => void;
   investment: number;
   onChangeInvestment: (amount: number) => void;
   onPlaceTrade: (direction: TradeDirection) => Promise<void>;
@@ -93,6 +101,10 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   balance,
   durationSeconds,
   onChangeDuration,
+  expiryMode = 'timer',
+  onChangeExpiryMode,
+  selectedClockExpiryMs = null,
+  onChangeClockExpiryMs,
   investment,
   onChangeInvestment,
   onPlaceTrade,
@@ -164,6 +176,30 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
     second: '2-digit',
   });
 
+  const alignedNowMs = nowMs + clockOffsetMs;
+  const clockSlots = getClockExpirySlots(alignedNowMs);
+  const firstClockExpiryMs = getFirstAvailableClockExpiryMs(alignedNowMs);
+  const effectiveClockExpiryMs =
+    selectedClockExpiryMs !== null && selectedClockExpiryMs >= firstClockExpiryMs
+      ? selectedClockExpiryMs
+      : firstClockExpiryMs;
+  const isClockMode = expiryMode === 'clock';
+  const displayedClockLabel = formatClockExpiryHHMM(
+    effectiveClockExpiryMs,
+    timezoneOffsetMinutes
+  );
+
+  const handleToggleExpiryMode = (openMenu = false) => {
+    const nextMode: ExpiryMode = isClockMode ? 'timer' : 'clock';
+    onChangeExpiryMode?.(nextMode);
+    if (nextMode === 'clock') {
+      onChangeClockExpiryMs?.(getFirstAvailableClockExpiryMs(Date.now() + clockOffsetMs));
+      if (openMenu) {
+        setDesktopTimeMenuOpen(true);
+      }
+    }
+  };
+
   const handleStep = (delta: number) => {
     const next = Math.max(1, Math.min(50000, Math.round((investment + delta) * 100) / 100));
     onChangeInvestment(next);
@@ -186,6 +222,13 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
   };
 
   const handleStepDuration = (dir: -1 | 1) => {
+    if (isClockMode) {
+      const idx = clockSlots.findIndex((s) => s.expiresAtMs === effectiveClockExpiryMs);
+      const currentIdx = idx >= 0 ? idx : 0;
+      const nextIdx = Math.max(0, Math.min(clockSlots.length - 1, currentIdx + dir));
+      onChangeClockExpiryMs?.(clockSlots[nextIdx].expiresAtMs);
+      return;
+    }
     const idx = EXPIRATION_OPTIONS.findIndex((o) => o.seconds === durationSeconds);
     const currentIdx = idx >= 0 ? idx : 0;
     const nextIdx = (currentIdx + dir + EXPIRATION_OPTIONS.length) % EXPIRATION_OPTIONS.length;
@@ -292,7 +335,7 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 <span className="text-[9px] uppercase tracking-wider text-slate-400">Time</span>
                 <span className="text-[14px] font-mono tabular-nums font-bold text-white mt-0.5 flex items-center gap-1">
                   <Clock className="w-3 h-3 text-slate-400" aria-hidden="true" />
-                  {formatDurationClock(durationSeconds)}
+                  {isClockMode ? displayedClockLabel : formatDurationClock(durationSeconds)}
                 </span>
               </div>
               <ChevronDown
@@ -308,72 +351,133 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 data-testid="mobile-time-menu"
                 className="absolute left-0 bottom-full mb-1.5 w-[264px] bg-[#252b38] border border-white/[0.14] rounded-xl p-2 shadow-2xl z-30 flex flex-col gap-1.5"
               >
-                <div className="grid grid-cols-4 gap-1.5">
-                  {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
-                    const active = durationSeconds === opt.seconds;
-                    return (
+                <div className="flex items-center justify-between px-0.5 pb-1 border-b border-white/[0.08]">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    {isClockMode ? 'Candle Close Time' : 'Duration'}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="mobile-switch-time"
+                    onClick={() => handleToggleExpiryMode(false)}
+                    className="text-[10px] font-bold uppercase tracking-wider text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    SWITCH TIME
+                  </button>
+                </div>
+
+                {isClockMode ? (
+                  <>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {clockSlots.slice(0, 12).map((slot) => {
+                        const active = slot.expiresAtMs === effectiveClockExpiryMs;
+                        return (
+                          <button
+                            key={`mob-clk-${slot.expiresAtMs}`}
+                            type="button"
+                            data-testid={`mobile-clock-slot-${formatClockExpiryHHMM(slot.expiresAtMs, timezoneOffsetMinutes)}`}
+                            onClick={() => {
+                              onChangeClockExpiryMs?.(slot.expiresAtMs);
+                              setMobileTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {formatClockExpiryHHMM(slot.expiresAtMs, timezoneOffsetMinutes)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {clockSlots[12] && (
                       <button
-                        key={`mob-dur-${opt.seconds}`}
                         type="button"
+                        data-testid={`mobile-clock-slot-${formatClockExpiryHHMM(clockSlots[12].expiresAtMs, timezoneOffsetMinutes)}`}
                         onClick={() => {
-                          onChangeDuration(opt.seconds);
+                          onChangeClockExpiryMs?.(clockSlots[12].expiresAtMs);
                           setMobileTimeMenuOpen(false);
                         }}
-                        className={`h-9 rounded-md text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
-                          active
+                        className={`h-9 w-full rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                          clockSlots[12].expiresAtMs === effectiveClockExpiryMs
                             ? 'bg-[#2563eb] text-white'
                             : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
                         }`}
                       >
-                        {opt.label}
+                        {formatClockExpiryHHMM(clockSlots[12].expiresAtMs, timezoneOffsetMinutes)}
                       </button>
-                    );
-                  })}
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {EXPIRATION_PRESET_GRID.slice(8, 11).map((opt) => {
-                    const active = durationSeconds === opt.seconds;
-                    return (
-                      <button
-                        key={`mob-dur-${opt.seconds}`}
-                        type="button"
-                        onClick={() => {
-                          onChangeDuration(opt.seconds);
-                          setMobileTimeMenuOpen(false);
-                        }}
-                        className={`h-9 rounded-md text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2563eb] text-white'
-                            : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {EXPIRATION_PRESET_GRID.slice(11, 13).map((opt) => {
-                    const active = durationSeconds === opt.seconds;
-                    return (
-                      <button
-                        key={`mob-dur-${opt.seconds}`}
-                        type="button"
-                        onClick={() => {
-                          onChangeDuration(opt.seconds);
-                          setMobileTimeMenuOpen(false);
-                        }}
-                        className={`h-9 rounded-md text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2563eb] text-white'
-                            : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
+                        const active = durationSeconds === opt.seconds;
+                        return (
+                          <button
+                            key={`mob-dur-${opt.seconds}`}
+                            type="button"
+                            onClick={() => {
+                              onChangeDuration(opt.seconds);
+                              setMobileTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {EXPIRATION_PRESET_GRID.slice(8, 11).map((opt) => {
+                        const active = durationSeconds === opt.seconds;
+                        return (
+                          <button
+                            key={`mob-dur-${opt.seconds}`}
+                            type="button"
+                            onClick={() => {
+                              onChangeDuration(opt.seconds);
+                              setMobileTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {EXPIRATION_PRESET_GRID.slice(11, 13).map((opt) => {
+                        const active = durationSeconds === opt.seconds;
+                        return (
+                          <button
+                            key={`mob-dur-${opt.seconds}`}
+                            type="button"
+                            onClick={() => {
+                              onChangeDuration(opt.seconds);
+                              setMobileTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -575,10 +679,14 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                   data-testid="desktop-time-value"
                   aria-expanded={desktopTimeMenuOpen}
                   onClick={() => setDesktopTimeMenuOpen((prev) => !prev)}
-                  title="Select expiration preset"
+                  title={
+                    isClockMode
+                      ? 'Select candle close expiry time'
+                      : 'Select expiration preset'
+                  }
                   className="flex-1 h-full flex items-center justify-center text-[13px] 2xl:text-sm font-mono tabular-nums font-bold text-white hover:text-sky-300 transition-colors cursor-pointer"
                 >
-                  {formatDurationHms(durationSeconds)}
+                  {isClockMode ? displayedClockLabel : formatDurationHms(durationSeconds)}
                 </button>
                 <button
                   type="button"
@@ -593,8 +701,8 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
             <button
               type="button"
               data-testid="desktop-switch-time"
-              aria-expanded={desktopTimeMenuOpen}
-              onClick={() => setDesktopTimeMenuOpen((prev) => !prev)}
+              aria-pressed={isClockMode}
+              onClick={() => handleToggleExpiryMode(true)}
               className="text-[10px] font-bold uppercase tracking-wider text-sky-400 hover:text-sky-300 cursor-pointer"
             >
               SWITCH TIME
@@ -605,75 +713,123 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                 data-testid="desktop-time-menu"
                 className="card-3d-black absolute left-0 right-0 top-full mt-1.5 rounded-xl p-2 shadow-2xl z-30 flex flex-col gap-1.5"
               >
-                <div className="grid grid-cols-4 gap-1.5">
-                  {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
-                    const active = durationSeconds === opt.seconds;
-                    return (
+                {isClockMode ? (
+                  <>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {clockSlots.slice(0, 12).map((slot) => {
+                        const active = slot.expiresAtMs === effectiveClockExpiryMs;
+                        const label = formatClockExpiryHHMM(slot.expiresAtMs, timezoneOffsetMinutes);
+                        return (
+                          <button
+                            key={`desk-clk-${slot.expiresAtMs}`}
+                            type="button"
+                            data-testid={`desktop-clock-slot-${label}`}
+                            onClick={() => {
+                              onChangeClockExpiryMs?.(slot.expiresAtMs);
+                              setDesktopTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {clockSlots[12] && (
                       <button
-                        key={`desk-dur-${opt.seconds}`}
                         type="button"
-                        data-testid={`desktop-time-preset-${opt.seconds}`}
+                        data-testid={`desktop-clock-slot-${formatClockExpiryHHMM(clockSlots[12].expiresAtMs, timezoneOffsetMinutes)}`}
                         onClick={() => {
-                          onChangeDuration(opt.seconds);
+                          onChangeClockExpiryMs?.(clockSlots[12].expiresAtMs);
                           setDesktopTimeMenuOpen(false);
                         }}
-                        className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
-                          active
+                        className={`h-9 w-full rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                          clockSlots[12].expiresAtMs === effectiveClockExpiryMs
                             ? 'bg-[#2563eb] text-white'
                             : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
                         }`}
                       >
-                        {opt.label}
+                        {formatClockExpiryHHMM(clockSlots[12].expiresAtMs, timezoneOffsetMinutes)}
                       </button>
-                    );
-                  })}
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {EXPIRATION_PRESET_GRID.slice(8, 11).map((opt) => {
-                    const active = durationSeconds === opt.seconds;
-                    return (
-                      <button
-                        key={`desk-dur-${opt.seconds}`}
-                        type="button"
-                        data-testid={`desktop-time-preset-${opt.seconds}`}
-                        onClick={() => {
-                          onChangeDuration(opt.seconds);
-                          setDesktopTimeMenuOpen(false);
-                        }}
-                        className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2563eb] text-white'
-                            : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {EXPIRATION_PRESET_GRID.slice(11, 13).map((opt) => {
-                    const active = durationSeconds === opt.seconds;
-                    return (
-                      <button
-                        key={`desk-dur-${opt.seconds}`}
-                        type="button"
-                        data-testid={`desktop-time-preset-${opt.seconds}`}
-                        onClick={() => {
-                          onChangeDuration(opt.seconds);
-                          setDesktopTimeMenuOpen(false);
-                        }}
-                        className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2563eb] text-white'
-                            : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
+                        const active = durationSeconds === opt.seconds;
+                        return (
+                          <button
+                            key={`desk-dur-${opt.seconds}`}
+                            type="button"
+                            data-testid={`desktop-time-preset-${opt.seconds}`}
+                            onClick={() => {
+                              onChangeDuration(opt.seconds);
+                              setDesktopTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {EXPIRATION_PRESET_GRID.slice(8, 11).map((opt) => {
+                        const active = durationSeconds === opt.seconds;
+                        return (
+                          <button
+                            key={`desk-dur-${opt.seconds}`}
+                            type="button"
+                            data-testid={`desktop-time-preset-${opt.seconds}`}
+                            onClick={() => {
+                              onChangeDuration(opt.seconds);
+                              setDesktopTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {EXPIRATION_PRESET_GRID.slice(11, 13).map((opt) => {
+                        const active = durationSeconds === opt.seconds;
+                        return (
+                          <button
+                            key={`desk-dur-${opt.seconds}`}
+                            type="button"
+                            data-testid={`desktop-time-preset-${opt.seconds}`}
+                            onClick={() => {
+                              onChangeDuration(opt.seconds);
+                              setDesktopTimeMenuOpen(false);
+                            }}
+                            className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2563eb] text-white'
+                                : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>

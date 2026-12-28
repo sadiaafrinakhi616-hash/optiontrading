@@ -18,7 +18,9 @@ import {
   isUpDownModeEnabled,
   isValidAccountMode,
   isValidAssetSymbol,
+  isValidClockExpiryTimestamp,
   isValidExpiration,
+  isValidTradeDurationSeconds,
   mergeClosedTradesById,
   validateDepositForMethod,
   validateTradeOrder,
@@ -28,6 +30,7 @@ import {
   type ActiveTrade,
   type AssetSymbol,
   type ClosedTrade,
+  type ExpirationSeconds,
   type OtcSymbol,
   type Timeframe,
   type WalletTransaction,
@@ -3824,6 +3827,7 @@ export async function createBrokerApp(
       direction,
       amount,
       durationSeconds,
+      expiresAt: clientExpiresAt,
       entryPrice,
       clientTradeId,
       clientOpenedAt,
@@ -3884,11 +3888,24 @@ export async function createBrokerApp(
           ) / 100
         : ctx.ledger.balance;
 
+    const serverNow = Date.now();
+    const openedAt =
+      typeof clientOpenedAt === 'number' && Number.isFinite(clientOpenedAt)
+        ? Math.max(serverNow - 4000, Math.min(serverNow + 500, Math.round(clientOpenedAt)))
+        : serverNow;
+    const validClockExpiresAt =
+      typeof clientExpiresAt === 'number' &&
+      isValidClockExpiryTimestamp(clientExpiresAt, openedAt, 3_000)
+        ? Math.round(clientExpiresAt / 60_000) * 60_000
+        : undefined;
+
     const validation = validateTradeOrder({
       symbol,
       direction,
       amount: parsedAmount,
       durationSeconds,
+      expiresAt: validClockExpiresAt,
+      nowMs: openedAt,
       entryPrice: parsedEntry,
       balance: balanceForValidation,
       marketEnabled,
@@ -3899,7 +3916,8 @@ export async function createBrokerApp(
       !validation.valid ||
       !isValidAssetSymbol(symbol) ||
       (direction !== 'UP' && direction !== 'DOWN') ||
-      !isValidExpiration(durationSeconds)
+      (validClockExpiresAt === undefined && !isValidExpiration(durationSeconds)) ||
+      (validClockExpiresAt !== undefined && !isValidTradeDurationSeconds(durationSeconds))
     ) {
       if (settled.changed) {
         await persistTradeMutationToCloudIfVerified(
@@ -3916,11 +3934,15 @@ export async function createBrokerApp(
     const asset = ASSET_MAP[symbol];
     const payoutPercent = getAssetPayout(symbol);
     const authoritativeEntry = await getAuthoritativePrice(symbol, parsedEntry, isRealMarketSymbol(symbol));
-    const serverNow = Date.now();
-    const openedAt =
-      typeof clientOpenedAt === 'number' && Number.isFinite(clientOpenedAt)
-        ? Math.max(serverNow - 4000, Math.min(serverNow + 500, Math.round(clientOpenedAt)))
-        : serverNow;
+    const finalExpiresAt =
+      validClockExpiresAt !== undefined
+        ? validClockExpiresAt
+        : openedAt + durationSeconds * 1000;
+    const finalDurationSeconds = (
+      validClockExpiresAt !== undefined
+        ? Math.max(25, Math.round((finalExpiresAt - openedAt) / 1000))
+        : durationSeconds
+    ) as ExpirationSeconds;
     const trade: ActiveTrade = {
       id: validClientTradeId ?? `tr-${crypto.randomUUID()}`,
       symbol,
@@ -3930,8 +3952,8 @@ export async function createBrokerApp(
       payoutPercent,
       entryPrice: authoritativeEntry,
       openedAt,
-      expiresAt: openedAt + durationSeconds * 1000,
-      durationSeconds,
+      expiresAt: finalExpiresAt,
+      durationSeconds: finalDurationSeconds,
       stakeDeducted: true,
     };
 
