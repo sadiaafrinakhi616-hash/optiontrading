@@ -13,8 +13,16 @@ export interface RealForexTicker {
   price: number;
   change24h: number;
   updatedAt: number;
-  provider: 'twelvedata' | 'tradingview_fx' | 'yahoo_fx' | 'binance_fx' | 'er_api';
+  provider: 'twelvedata' | 'tradingview_fx' | 'kraken_fx' | 'yahoo_fx' | 'binance_fx' | 'er_api';
 }
+
+const TV_OANDA_TICKERS: Record<RealMarketSymbol, string> = {
+  EURUSD: 'OANDA:EURUSD',
+  GBPUSD: 'OANDA:GBPUSD',
+  USDJPY: 'OANDA:USDJPY',
+  EURJPY: 'OANDA:EURJPY',
+  CADJPY: 'OANDA:CADJPY',
+};
 
 const TV_FX_TICKERS: Record<RealMarketSymbol, string> = {
   EURUSD: 'FX:EURUSD',
@@ -24,12 +32,22 @@ const TV_FX_TICKERS: Record<RealMarketSymbol, string> = {
   CADJPY: 'FX:CADJPY',
 };
 
-const TV_TO_SYMBOL: Record<string, RealMarketSymbol> = {
-  'FX:EURUSD': 'EURUSD',
-  'FX:GBPUSD': 'GBPUSD',
-  'FX:USDJPY': 'USDJPY',
-  'FX:EURJPY': 'EURJPY',
-  'FX:CADJPY': 'CADJPY',
+const TV_TO_SYMBOL: Record<string, { symbol: RealMarketSymbol; priority: number }> = {
+  'OANDA:EURUSD': { symbol: 'EURUSD', priority: 2 },
+  'OANDA:GBPUSD': { symbol: 'GBPUSD', priority: 2 },
+  'OANDA:USDJPY': { symbol: 'USDJPY', priority: 2 },
+  'OANDA:EURJPY': { symbol: 'EURJPY', priority: 2 },
+  'OANDA:CADJPY': { symbol: 'CADJPY', priority: 2 },
+  'FX:EURUSD': { symbol: 'EURUSD', priority: 1 },
+  'FX:GBPUSD': { symbol: 'GBPUSD', priority: 1 },
+  'FX:USDJPY': { symbol: 'USDJPY', priority: 1 },
+  'FX:EURJPY': { symbol: 'EURJPY', priority: 1 },
+  'FX:CADJPY': { symbol: 'CADJPY', priority: 1 },
+};
+
+const KRAKEN_FX_PAIRS: Partial<Record<RealMarketSymbol, string>> = {
+  EURUSD: 'EURUSD',
+  GBPUSD: 'GBPUSD',
 };
 
 const YAHOO_FX_TICKERS: Record<RealMarketSymbol, string> = {
@@ -48,9 +66,9 @@ const TWELVE_DATA_SYMBOLS: Record<RealMarketSymbol, string> = {
   CADJPY: 'CAD/JPY',
 };
 
+// Binance GBPUSDT is delisted/zeroed; keep only active EURUSDT as last-resort spot fallback.
 const BINANCE_FX_SPOT: Partial<Record<RealMarketSymbol, string>> = {
   EURUSD: 'EURUSDT',
-  GBPUSD: 'GBPUSDT',
 };
 
 interface TvQuote {
@@ -58,6 +76,7 @@ interface TvQuote {
   change24h: number;
   bar1m?: { open: number; high: number; low: number; close: number };
   bar5m?: { open: number; high: number; low: number; close: number };
+  priority: number;
 }
 
 interface SymbolFxState {
@@ -192,7 +211,8 @@ export function buildSubCandlesFromHigherTf(
   targetSec: number,
   sourceSec: number,
   decimals: number,
-  symbol: string
+  symbol: string,
+  maxTimeSec?: number
 ): Candle[] {
   const ratio = Math.max(2, Math.round(sourceSec / targetSec));
   if (parentBars.length === 0) return [];
@@ -203,6 +223,9 @@ export function buildSubCandlesFromHigherTf(
 
   for (const bar of parentBars) {
     const alignedBase = Math.floor(bar.time / sourceSec) * sourceSec;
+    if (typeof maxTimeSec === 'number' && alignedBase > maxTimeSec) {
+      continue;
+    }
     const rawRange = Math.max(bar.high - bar.low, 0);
     const highIdx = Math.floor(seededUnit(`${symbol}:hi:${alignedBase}`) * ratio);
     let lowIdx = Math.floor(seededUnit(`${symbol}:lo:${alignedBase}`) * ratio);
@@ -215,7 +238,12 @@ export function buildSubCandlesFromHigherTf(
 
     for (let i = 0; i < ratio; i++) {
       const subTime = alignedBase + i * targetSec;
-      const isLast = i === ratio - 1;
+      if (typeof maxTimeSec === 'number' && subTime > maxTimeSec) {
+        break;
+      }
+      const isLast =
+        i === ratio - 1 ||
+        (typeof maxTimeSec === 'number' && subTime + targetSec > maxTimeSec);
       const progress = (i + 1) / ratio;
       const baseLinear = bar.open + (bar.close - bar.open) * progress;
 
@@ -285,7 +313,8 @@ export function repairAndNormalizeRealCandles(
 ): Candle[] {
   if (rawCandles.length === 0) return [];
 
-  // 1. Align timestamps to timeframe buckets and merge duplicates cleanly
+  // 1. Align timestamps to timeframe buckets, reject future buckets, and merge duplicates cleanly
+  const nowBucket = Math.floor(nowSec / intervalSec) * intervalSec;
   const byBucket = new Map<number, Candle>();
   for (const raw of rawCandles) {
     if (
@@ -299,6 +328,9 @@ export function repairAndNormalizeRealCandles(
       continue;
     }
     const bucket = Math.floor(raw.time / intervalSec) * intervalSec;
+    if (bucket > nowBucket) {
+      continue;
+    }
     const existing = byBucket.get(bucket);
     if (!existing) {
       byBucket.set(bucket, {
@@ -430,7 +462,6 @@ export function repairAndNormalizeRealCandles(
   }
 
   // 4. Bridge stale trailing bars smoothly using realistic multi-swing FX structure
-  const nowBucket = Math.floor(nowSec / intervalSec) * intervalSec;
   const lastBar = contiguous[contiguous.length - 1];
   const anchorSpot = hasAnchorSpot ? roundToDecimals(targetSpot, decimals) : lastBar.close;
 
@@ -486,33 +517,86 @@ export function repairAndNormalizeRealCandles(
     }
   }
 
-  // 5. Align the very last bar strictly with TradingView's authoritative bar OHLC when available
+  // 5. Align the very last bar with TradingView's authoritative bar OHLC when non-flat or tail matches
   const trimmed = contiguous.slice(-240);
   if (latestBarHint && trimmed.length > 0) {
     const tail = trimmed[trimmed.length - 1];
-    tail.open = roundToDecimals(latestBarHint.open, decimals);
-    tail.close = roundToDecimals(latestBarHint.close, decimals);
-    tail.high = roundToDecimals(
-      Math.max(latestBarHint.high, tail.open, tail.close),
-      decimals
-    );
-    tail.low = roundToDecimals(
-      Math.min(latestBarHint.low, tail.open, tail.close),
-      decimals
-    );
+    const hintIsNonFlat = latestBarHint.high > latestBarHint.low;
+    const hintClose = roundToDecimals(latestBarHint.close, decimals);
+    if (hintIsNonFlat) {
+      tail.open = roundToDecimals(latestBarHint.open, decimals);
+      tail.close = hintClose;
+      tail.high = roundToDecimals(
+        Math.max(latestBarHint.high, tail.open, tail.close),
+        decimals
+      );
+      tail.low = roundToDecimals(
+        Math.min(latestBarHint.low, tail.open, tail.close),
+        decimals
+      );
+    } else if (hintClose > 0 && Math.abs(hintClose - tail.close) / Math.max(tail.close, 1e-6) <= 0.01) {
+      tail.close = hintClose;
+      tail.high = roundToDecimals(Math.max(tail.high, tail.open, tail.close), decimals);
+      tail.low = roundToDecimals(Math.min(tail.low, tail.open, tail.close), decimals);
+    }
   }
 
   return trimmed;
 }
 
+/**
+ * Preserve the accumulated live current-bucket candle across periodic history refreshes
+ * so live ticks and intra-minute wicks never reset or jump backwards.
+ */
+export function mergePreservingCurrentLiveBar(
+  nextCandles: Candle[],
+  prevCandles: Candle[],
+  nowBucket: number,
+  decimals: number
+): Candle[] {
+  if (nextCandles.length === 0) return prevCandles;
+  const prevLive = prevCandles.find((c) => c.time === nowBucket);
+  if (!prevLive) return nextCandles;
+
+  const out = nextCandles.slice();
+  const nextIdx = out.findIndex((c) => c.time === nowBucket);
+  if (nextIdx === -1) return out;
+
+  const fresh = out[nextIdx];
+  const mergedClose = prevLive.close > 0 ? prevLive.close : fresh.close;
+  const mergedOpen = prevLive.open > 0 ? prevLive.open : fresh.open;
+  if (Math.abs(mergedClose - fresh.close) / Math.max(fresh.close, 1e-6) > 0.01) {
+    return out;
+  }
+  out[nextIdx] = {
+    time: nowBucket,
+    open: roundToDecimals(mergedOpen, decimals),
+    high: roundToDecimals(Math.max(fresh.high, prevLive.high, mergedOpen, mergedClose), decimals),
+    low: roundToDecimals(Math.min(fresh.low, prevLive.low, mergedOpen, mergedClose), decimals),
+    close: roundToDecimals(mergedClose, decimals),
+    volume: Math.max(fresh.volume ?? 0, prevLive.volume ?? 0),
+  };
+  return out;
+}
+
 function build15sCandlesFrom1m(
   candles1m: Candle[],
   existing15s: Candle[],
-  symbol: RealMarketSymbol
+  symbol: RealMarketSymbol,
+  nowSec: number = Math.floor(Date.now() / 1000)
 ): Candle[] {
   if (candles1m.length === 0) return existing15s;
   const decimals = ASSET_MAP[symbol].decimals;
-  const seeded = buildSubCandlesFromHigherTf(candles1m.slice(-60), 15, 60, decimals, symbol);
+  const max15sBucket = Math.floor(nowSec / 15) * 15;
+  const current1mBucket = Math.floor(nowSec / 60) * 60;
+  const seeded = buildSubCandlesFromHigherTf(
+    candles1m.slice(-60),
+    15,
+    60,
+    decimals,
+    symbol,
+    max15sBucket
+  );
 
   if (existing15s.length === 0) {
     return seeded.slice(-240);
@@ -520,11 +604,12 @@ function build15sCandlesFrom1m(
 
   const byTime = new Map<number, Candle>();
   for (const c of seeded) {
-    byTime.set(c.time, c);
+    if (c.time <= max15sBucket) {
+      byTime.set(c.time, c);
+    }
   }
-  const latestSeedTime = seeded[seeded.length - 1]?.time ?? 0;
   for (const c of existing15s) {
-    if (c.time >= latestSeedTime && c.high >= c.low) {
+    if (c.time >= current1mBucket && c.time <= max15sBucket && c.high >= c.low) {
       byTime.set(c.time, c);
     }
   }
@@ -560,90 +645,219 @@ async function fetchJsonWithTimeout<T>(
 }
 
 /**
- * Authoritative TradingView FX Scanner batch fetch — matches TradingView FX:EURUSD,
- * FX:GBPUSD, FX:USDJPY, FX:EURJPY, FX:CADJPY exact close & latest 1m/5m OHLC.
+ * Compute authoritative real-time FX spot price from bid/ask midpoint when valid,
+ * falling back to last close. Avoids TradingView's stale lagging `close` field.
  */
-async function fetchTradingViewFxQuotes(): Promise<Partial<Record<RealMarketSymbol, TvQuote>>> {
-  interface TvScanResp {
-    data?: Array<{
-      s?: string;
-      d?: Array<number | null>;
-    }>;
+export function resolveLiveFxSpotPrice(
+  close: number | null | undefined,
+  bid: number | null | undefined,
+  ask: number | null | undefined,
+  decimals: number
+): number | null {
+  const hasClose = typeof close === 'number' && Number.isFinite(close) && close > 0;
+  const hasBidAsk =
+    typeof bid === 'number' &&
+    typeof ask === 'number' &&
+    Number.isFinite(bid) &&
+    Number.isFinite(ask) &&
+    bid > 0 &&
+    ask > 0 &&
+    ask >= bid * 0.999;
+
+  if (hasBidAsk) {
+    const mid = (bid + ask) / 2;
+    const spreadRatio = Math.abs(ask - bid) / mid;
+    const closeOk = !hasClose || Math.abs(mid - close) / close <= 0.005;
+    if (spreadRatio <= 0.005 && closeOk) {
+      return roundToDecimals(mid, decimals);
+    }
+  }
+  return hasClose ? roundToDecimals(close, decimals) : null;
+}
+
+let cachedTvQuotes: Partial<Record<RealMarketSymbol, TvQuote>> = {};
+let cachedTvQuotesAt = 0;
+let tvQuotesInFlight: Promise<Partial<Record<RealMarketSymbol, TvQuote>>> | null = null;
+
+/**
+ * Authoritative TradingView FX Scanner batch fetch — queries OANDA:* (tightest live
+ * bid/ask & real 5-decimal OHLC) with FX:* fallback in a single fast request.
+ */
+async function fetchTradingViewFxQuotes(
+  maxCacheAgeMs = 800
+): Promise<Partial<Record<RealMarketSymbol, TvQuote>>> {
+  const now = Date.now();
+  if (now - cachedTvQuotesAt < maxCacheAgeMs && Object.keys(cachedTvQuotes).length > 0) {
+    return cachedTvQuotes;
+  }
+  if (tvQuotesInFlight) {
+    return tvQuotesInFlight;
   }
 
-  const data = await fetchJsonWithTimeout<TvScanResp>(
-    'https://scanner.tradingview.com/forex/scan',
-    4000,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        symbols: { tickers: Object.values(TV_FX_TICKERS) },
-        columns: [
-          'close',
-          'change',
-          'open|1',
-          'high|1',
-          'low|1',
-          'close|1',
-          'open|5',
-          'high|5',
-          'low|5',
-          'close|5',
-        ],
-      }),
+  tvQuotesInFlight = (async () => {
+    interface TvScanResp {
+      data?: Array<{
+        s?: string;
+        d?: Array<number | null>;
+      }>;
     }
+
+    const tickers = [...Object.values(TV_OANDA_TICKERS), ...Object.values(TV_FX_TICKERS)];
+    const data = await fetchJsonWithTimeout<TvScanResp>(
+      'https://scanner.tradingview.com/forex/scan',
+      4000,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbols: { tickers },
+          columns: [
+            'close',
+            'bid',
+            'ask',
+            'change',
+            'open|1',
+            'high|1',
+            'low|1',
+            'close|1',
+            'open|5',
+            'high|5',
+            'low|5',
+            'close|5',
+          ],
+        }),
+      }
+    );
+
+    const out: Partial<Record<RealMarketSymbol, TvQuote>> = {};
+    if (!data?.data || !Array.isArray(data.data)) return out;
+
+    for (const row of data.data) {
+      const mapping = row.s ? TV_TO_SYMBOL[row.s] : undefined;
+      const d = row.d;
+      if (!mapping || !Array.isArray(d)) continue;
+      const { symbol: sym, priority } = mapping;
+      const decimals = ASSET_MAP[sym].decimals;
+      const price = resolveLiveFxSpotPrice(d[0], d[1], d[2], decimals);
+      if (price === null) continue;
+
+      const existing = out[sym];
+      if (existing && existing.priority > priority) {
+        continue;
+      }
+
+      const change = typeof d[3] === 'number' && Number.isFinite(d[3]) ? d[3] : 0;
+      const quote: TvQuote = {
+        price,
+        change24h: Math.round(change * 100) / 100,
+        priority,
+      };
+
+      if (
+        typeof d[4] === 'number' &&
+        typeof d[5] === 'number' &&
+        typeof d[6] === 'number' &&
+        typeof d[7] === 'number'
+      ) {
+        quote.bar1m = {
+          open: roundToDecimals(d[4], decimals),
+          high: roundToDecimals(d[5], decimals),
+          low: roundToDecimals(d[6], decimals),
+          close: roundToDecimals(d[7], decimals),
+        };
+      }
+
+      if (
+        typeof d[8] === 'number' &&
+        typeof d[9] === 'number' &&
+        typeof d[10] === 'number' &&
+        typeof d[11] === 'number'
+      ) {
+        quote.bar5m = {
+          open: roundToDecimals(d[8], decimals),
+          high: roundToDecimals(d[9], decimals),
+          low: roundToDecimals(d[10], decimals),
+          close: roundToDecimals(d[11], decimals),
+        };
+      }
+
+      out[sym] = quote;
+    }
+
+    if (Object.keys(out).length > 0) {
+      cachedTvQuotes = out;
+      cachedTvQuotesAt = Date.now();
+    }
+    return out;
+  })();
+
+  try {
+    return await tvQuotesInFlight;
+  } finally {
+    tvQuotesInFlight = null;
+  }
+}
+
+/**
+ * Real 5-decimal 1m/5m OHLC candles from Kraken public API for EURUSD & GBPUSD
+ * (zero API key required, non-flat active bars).
+ */
+async function fetchKrakenOhlc(
+  symbol: RealMarketSymbol,
+  interval: '1m' | '5m'
+): Promise<{ candles: Candle[]; price?: number } | null> {
+  const pair = KRAKEN_FX_PAIRS[symbol];
+  if (!pair) return null;
+  const krakenInterval = interval === '1m' ? 1 : 5;
+  interface KrakenOhlcResp {
+    error?: string[];
+    result?: Record<string, Array<Array<number | string>> | number>;
+  }
+  const data = await fetchJsonWithTimeout<KrakenOhlcResp>(
+    `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(pair)}&interval=${krakenInterval}`,
+    4500
   );
-
-  const out: Partial<Record<RealMarketSymbol, TvQuote>> = {};
-  if (!data?.data || !Array.isArray(data.data)) return out;
-
-  for (const row of data.data) {
-    const sym = row.s ? TV_TO_SYMBOL[row.s] : undefined;
-    const d = row.d;
-    if (!sym || !Array.isArray(d)) continue;
-    const decimals = ASSET_MAP[sym].decimals;
-    const close = d[0];
-    if (typeof close !== 'number' || !Number.isFinite(close) || close <= 0) continue;
-
-    const change = typeof d[1] === 'number' && Number.isFinite(d[1]) ? d[1] : 0;
-    const quote: TvQuote = {
-      price: roundToDecimals(close, decimals),
-      change24h: Math.round(change * 100) / 100,
-    };
-
-    if (
-      typeof d[2] === 'number' &&
-      typeof d[3] === 'number' &&
-      typeof d[4] === 'number' &&
-      typeof d[5] === 'number'
-    ) {
-      quote.bar1m = {
-        open: roundToDecimals(d[2], decimals),
-        high: roundToDecimals(d[3], decimals),
-        low: roundToDecimals(d[4], decimals),
-        close: roundToDecimals(d[5], decimals),
-      };
-    }
-
-    if (
-      typeof d[6] === 'number' &&
-      typeof d[7] === 'number' &&
-      typeof d[8] === 'number' &&
-      typeof d[9] === 'number'
-    ) {
-      quote.bar5m = {
-        open: roundToDecimals(d[6], decimals),
-        high: roundToDecimals(d[7], decimals),
-        low: roundToDecimals(d[8], decimals),
-        close: roundToDecimals(d[9], decimals),
-      };
-    }
-
-    out[sym] = quote;
+  if (!data || (Array.isArray(data.error) && data.error.length > 0) || !data.result) {
+    return null;
   }
+  const seriesKey = Object.keys(data.result).find((k) => k !== 'last');
+  const rows = seriesKey ? data.result[seriesKey] : null;
+  if (!Array.isArray(rows) || rows.length === 0) return null;
 
-  return out;
+  const decimals = ASSET_MAP[symbol].decimals;
+  const candles: Candle[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 7) continue;
+    const ts = Number(row[0]);
+    const o = Number(row[1]);
+    const h = Number(row[2]);
+    const l = Number(row[3]);
+    const c = Number(row[4]);
+    const v = Number(row[6]);
+    if (
+      !Number.isFinite(ts) ||
+      !Number.isFinite(o) ||
+      !Number.isFinite(h) ||
+      !Number.isFinite(l) ||
+      !Number.isFinite(c) ||
+      c <= 0
+    ) {
+      continue;
+    }
+    candles.push({
+      time: ts,
+      open: roundToDecimals(o, decimals),
+      high: roundToDecimals(Math.max(o, h, c), decimals),
+      low: roundToDecimals(Math.min(o, l, c), decimals),
+      close: roundToDecimals(c, decimals),
+      volume: Number.isFinite(v) && v > 0 ? Math.max(1, Math.round(v)) : 10,
+    });
+  }
+  if (candles.length === 0) return null;
+  return {
+    candles,
+    price: candles[candles.length - 1].close,
+  };
 }
 
 async function fetchYahooChart(
@@ -859,13 +1073,15 @@ export async function refreshRealForexHistory(
   const decimals = ASSET_MAP[symbol].decimals;
   const intervalSec = interval === '1m' ? 60 : 300;
   const nowMs = Date.now();
-  const minCooldown = interval === '1m' ? 12_000 : 25_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const nowBucket = Math.floor(nowSec / intervalSec) * intervalSec;
+  const minCooldown = interval === '1m' ? 45_000 : 90_000;
 
   if (state.candles[interval].length > 0 && nowMs - state.lastHistFetchAt[interval] < minCooldown) {
     return state.candles[interval];
   }
 
-  // Fetch authoritative TradingView FX quote in parallel so candles align EXACTLY with TradingView
+  // Fetch authoritative TradingView OANDA/FX live quote in parallel so candles align with live spot
   const tvQuotesPromise = fetchTradingViewFxQuotes();
 
   // 1. Prefer Twelve Data if API key is configured
@@ -884,13 +1100,23 @@ export async function refreshRealForexHistory(
       decimals,
       symbol,
       spot,
-      Math.floor(nowMs / 1000),
+      nowSec,
       latestHint
     );
-    state.candles[interval] = repaired;
+    state.candles[interval] = mergePreservingCurrentLiveBar(
+      repaired,
+      state.candles[interval],
+      nowBucket,
+      decimals
+    );
     state.lastHistFetchAt[interval] = nowMs;
     if (interval === '1m') {
-      state.candles['15s'] = build15sCandlesFrom1m(repaired, state.candles['15s'], symbol);
+      state.candles['15s'] = build15sCandlesFrom1m(
+        state.candles['1m'],
+        state.candles['15s'],
+        symbol,
+        nowSec
+      );
     }
     if (typeof spot === 'number') {
       recordPriceTick(symbol, spot, tvQuote ? 'tradingview_fx' : 'twelvedata', undefined, tvQuote?.change24h);
@@ -898,7 +1124,48 @@ export async function refreshRealForexHistory(
     return state.candles[interval];
   }
 
-  // 2. Yahoo Finance historical FX OHLC rebased precisely to TradingView FX live price
+  // 2. Real non-flat Kraken 5-decimal OHLC for EURUSD & GBPUSD (rebased smoothly to OANDA/FX live spot)
+  const kraken = await fetchKrakenOhlc(symbol, interval);
+  if (kraken && kraken.candles.length > 0 && getFlatCandleRatio(kraken.candles.slice(-60)) < 0.4) {
+    const spotPrice = tvQuote?.price ?? kraken.price;
+    const latestHint = interval === '1m' ? tvQuote?.bar1m : tvQuote?.bar5m;
+    const repaired = repairAndNormalizeRealCandles(
+      kraken.candles,
+      intervalSec,
+      decimals,
+      symbol,
+      spotPrice,
+      nowSec,
+      latestHint
+    );
+    state.candles[interval] = mergePreservingCurrentLiveBar(
+      repaired,
+      state.candles[interval],
+      nowBucket,
+      decimals
+    );
+    state.lastHistFetchAt[interval] = nowMs;
+    if (interval === '1m') {
+      state.candles['15s'] = build15sCandlesFrom1m(
+        state.candles['1m'],
+        state.candles['15s'],
+        symbol,
+        nowSec
+      );
+    }
+    if (typeof spotPrice === 'number') {
+      recordPriceTick(
+        symbol,
+        spotPrice,
+        tvQuote ? 'tradingview_fx' : 'kraken_fx',
+        undefined,
+        tvQuote?.change24h
+      );
+    }
+    return state.candles[interval];
+  }
+
+  // 3. Yahoo Finance historical FX OHLC rebased precisely to TradingView OANDA/FX live price
   const yahoo = await fetchYahooChart(symbol, interval);
   const yahooFlatRatio = yahoo ? getFlatCandleRatio(yahoo.candles) : 1;
 
@@ -911,13 +1178,15 @@ export async function refreshRealForexHistory(
         yahoo5m.price ??
         yahoo5m.candles[yahoo5m.candles.length - 1]?.close;
       const prevClose = yahoo?.prevClose ?? yahoo5m.prevClose;
+      const now5mBucket = Math.floor(nowSec / 300) * 300;
+      const now1mBucket = Math.floor(nowSec / 60) * 60;
       const clean5m = repairAndNormalizeRealCandles(
         yahoo5m.candles,
         300,
         decimals,
         symbol,
         spotPrice,
-        Math.floor(nowMs / 1000),
+        nowSec,
         tvQuote?.bar5m
       );
       const derived1m = buildSubCandlesFromHigherTf(
@@ -925,7 +1194,8 @@ export async function refreshRealForexHistory(
         60,
         300,
         decimals,
-        symbol
+        symbol,
+        now1mBucket
       );
       const final1m = repairAndNormalizeRealCandles(
         derived1m,
@@ -933,15 +1203,30 @@ export async function refreshRealForexHistory(
         decimals,
         symbol,
         spotPrice,
-        Math.floor(nowMs / 1000),
+        nowSec,
         tvQuote?.bar1m
       );
 
-      state.candles['5m'] = clean5m;
+      state.candles['5m'] = mergePreservingCurrentLiveBar(
+        clean5m,
+        state.candles['5m'],
+        now5mBucket,
+        decimals
+      );
       state.lastHistFetchAt['5m'] = nowMs;
-      state.candles['1m'] = final1m;
+      state.candles['1m'] = mergePreservingCurrentLiveBar(
+        final1m,
+        state.candles['1m'],
+        now1mBucket,
+        decimals
+      );
       state.lastHistFetchAt['1m'] = nowMs;
-      state.candles['15s'] = build15sCandlesFrom1m(final1m, state.candles['15s'], symbol);
+      state.candles['15s'] = build15sCandlesFrom1m(
+        state.candles['1m'],
+        state.candles['15s'],
+        symbol,
+        nowSec
+      );
 
       if (typeof spotPrice === 'number') {
         recordPriceTick(
@@ -966,13 +1251,23 @@ export async function refreshRealForexHistory(
       decimals,
       symbol,
       spotPrice,
-      Math.floor(nowMs / 1000),
+      nowSec,
       latestHint
     );
-    state.candles[interval] = repaired;
+    state.candles[interval] = mergePreservingCurrentLiveBar(
+      repaired,
+      state.candles[interval],
+      nowBucket,
+      decimals
+    );
     state.lastHistFetchAt[interval] = nowMs;
     if (interval === '1m') {
-      state.candles['15s'] = build15sCandlesFrom1m(repaired, state.candles['15s'], symbol);
+      state.candles['15s'] = build15sCandlesFrom1m(
+        state.candles['1m'],
+        state.candles['15s'],
+        symbol,
+        nowSec
+      );
     }
     if (typeof spotPrice === 'number') {
       recordPriceTick(
@@ -1085,6 +1380,17 @@ async function pollOpenErApiRates(): Promise<Partial<Record<RealMarketSymbol, nu
 }
 
 let pollInFlight = false;
+let lastFreshPollAt = 0;
+
+/**
+ * Throttled on-demand real forex quote refresh for serverless deployments
+ * (where background setInterval loops do not run) and ticker requests.
+ */
+export async function ensureFreshRealForexQuotes(minIntervalMs = 1000): Promise<void> {
+  if (!isForexMarketOpenUtc().open) return;
+  if (Date.now() - lastFreshPollAt < minIntervalMs) return;
+  await pollRealForexMarkets();
+}
 
 export async function pollRealForexMarkets(
   onUpdate?: (payload: {
@@ -1101,8 +1407,8 @@ export async function pollRealForexMarkets(
     const tickersOut: Partial<Record<AssetSymbol, RealForexTicker>> = {};
     const barsOut: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>> = {};
 
-    // Primary: single fast batch call to TradingView FX Scanner matching FX:EURUSD etc.
-    const tvQuotes = await fetchTradingViewFxQuotes();
+    // Primary: single fast batch call to TradingView OANDA/FX Scanner with live bid/ask midpoint
+    const tvQuotes = await fetchTradingViewFxQuotes(500);
 
     const results = await Promise.all(
       REAL_MARKET_SYMBOLS.map(async (sym) => {
@@ -1149,6 +1455,8 @@ export async function pollRealForexMarkets(
         barsOut[r.sym] = r.bars;
       }
     }
+
+    lastFreshPollAt = Date.now();
 
     if (onUpdate && Object.keys(tickersOut).length > 0) {
       onUpdate({

@@ -31,7 +31,7 @@ async function startServer() {
     }, 1500),
     setInterval(() => {
       void pollRealForex().catch(() => {});
-    }, 2000),
+    }, 1200),
     setInterval(() => {
       void settleTradesOnly().catch(() => {});
     }, 1000),

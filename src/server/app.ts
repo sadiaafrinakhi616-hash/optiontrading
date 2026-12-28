@@ -267,6 +267,7 @@ import {
   verifyIngestApiKey,
 } from './otcExternalFeed.ts';
 import {
+  ensureFreshRealForexQuotes,
   getRealForexCandles,
   getRealForexLivePrice,
   initializeRealForexEngine,
@@ -3586,12 +3587,18 @@ export async function createBrokerApp(
     const allLiveTrades = getAllPlatformLiveActiveTrades();
     if (isValidAssetSymbol(symbolParam)) {
       if (isRealMarketSymbol(symbolParam)) {
+        await ensureFreshRealForexQuotes(1000).catch(() => {});
         const realCandles = await getRealForexCandles(symbolParam, interval);
         activeBar = realCandles.length > 0 ? realCandles[realCandles.length - 1] : null;
       } else {
+        if (isServerless) {
+          await ensureFreshRealForexQuotes(3000).catch(() => {});
+        }
         const otcCandles = getEngineCandles(symbolParam, interval, allLiveTrades);
         activeBar = otcCandles.length > 0 ? otcCandles[otcCandles.length - 1] : null;
       }
+    } else if (isServerless) {
+      await ensureFreshRealForexQuotes(3000).catch(() => {});
     }
 
     res.json({
@@ -3773,6 +3780,9 @@ export async function createBrokerApp(
     const forexMarketStatus = isForexMarketOpenUtc();
 
     if (isRealMarketSymbol(symbolParam)) {
+      if (forexMarketStatus.open) {
+        await ensureFreshRealForexQuotes(1000).catch(() => {});
+      }
       const candles = await getRealForexCandles(symbolParam, interval);
       res.json({
         symbol: symbolParam,
