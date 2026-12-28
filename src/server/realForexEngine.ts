@@ -8,6 +8,12 @@ import {
 } from '../shared/trading.ts';
 import { roundToDecimals } from '../shared/otcEngine.ts';
 import { mergeLiveTickIntoCandles, type Candle } from '../utils/candles.ts';
+import {
+  TradingViewFxStream,
+  fetchTradingViewHistorySnapshot,
+  mergeExactRealOhlcBars,
+  normalizeExactRealOhlcBars,
+} from './tradingViewWs.ts';
 
 export interface RealForexTicker {
   price: number;
@@ -32,17 +38,18 @@ const TV_FX_TICKERS: Record<RealMarketSymbol, string> = {
   CADJPY: 'FX:CADJPY',
 };
 
+// Prefer FX:* (FXCM) to match the TradingView Live Sync iframe candle-for-candle & pip-for-pip.
 const TV_TO_SYMBOL: Record<string, { symbol: RealMarketSymbol; priority: number }> = {
-  'OANDA:EURUSD': { symbol: 'EURUSD', priority: 2 },
-  'OANDA:GBPUSD': { symbol: 'GBPUSD', priority: 2 },
-  'OANDA:USDJPY': { symbol: 'USDJPY', priority: 2 },
-  'OANDA:EURJPY': { symbol: 'EURJPY', priority: 2 },
-  'OANDA:CADJPY': { symbol: 'CADJPY', priority: 2 },
-  'FX:EURUSD': { symbol: 'EURUSD', priority: 1 },
-  'FX:GBPUSD': { symbol: 'GBPUSD', priority: 1 },
-  'FX:USDJPY': { symbol: 'USDJPY', priority: 1 },
-  'FX:EURJPY': { symbol: 'EURJPY', priority: 1 },
-  'FX:CADJPY': { symbol: 'CADJPY', priority: 1 },
+  'FX:EURUSD': { symbol: 'EURUSD', priority: 2 },
+  'FX:GBPUSD': { symbol: 'GBPUSD', priority: 2 },
+  'FX:USDJPY': { symbol: 'USDJPY', priority: 2 },
+  'FX:EURJPY': { symbol: 'EURJPY', priority: 2 },
+  'FX:CADJPY': { symbol: 'CADJPY', priority: 2 },
+  'OANDA:EURUSD': { symbol: 'EURUSD', priority: 1 },
+  'OANDA:GBPUSD': { symbol: 'GBPUSD', priority: 1 },
+  'OANDA:USDJPY': { symbol: 'USDJPY', priority: 1 },
+  'OANDA:EURJPY': { symbol: 'EURJPY', priority: 1 },
+  'OANDA:CADJPY': { symbol: 'CADJPY', priority: 1 },
 };
 
 const KRAKEN_FX_PAIRS: Partial<Record<RealMarketSymbol, string>> = {
@@ -87,6 +94,8 @@ interface SymbolFxState {
   provider: RealForexTicker['provider'];
   candles: Record<Timeframe, Candle[]>;
   lastHistFetchAt: Record<'1m' | '5m', number>;
+  tvExactLoaded: Record<'1m' | '5m', boolean>;
+  lastTvWsAt: Record<'1m' | '5m', number>;
 }
 
 const fxStore = Object.fromEntries(
@@ -108,10 +117,115 @@ const fxStore = Object.fromEntries(
         '1m': 0,
         '5m': 0,
       },
+      tvExactLoaded: {
+        '1m': false,
+        '5m': false,
+      },
+      lastTvWsAt: {
+        '1m': 0,
+        '5m': 0,
+      },
     };
     return [sym, entry] as const;
   })
 ) as unknown as Record<RealMarketSymbol, SymbolFxState>;
+
+type RealForexBroadcastFn = (payload: {
+  tickers: Partial<Record<AssetSymbol, RealForexTicker>>;
+  bars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>>;
+  serverTime: number;
+}) => void;
+
+let tvStream: TradingViewFxStream | null = null;
+let tvStreamBroadcastFn: RealForexBroadcastFn | null = null;
+const lastWsBroadcastAt: Partial<Record<RealMarketSymbol, number>> = {};
+
+function applyExactTvBars(
+  symbol: RealMarketSymbol,
+  interval: '1m' | '5m',
+  incomingBars: Candle[],
+  isInitialHistory: boolean
+): void {
+  if (incomingBars.length === 0) return;
+  const state = fxStore[symbol];
+  const decimals = ASSET_MAP[symbol].decimals;
+  const intervalSec = interval === '1m' ? 60 : 300;
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const maxBucket = Math.floor(nowSec / intervalSec) * intervalSec;
+
+  if (isInitialHistory) {
+    const exact = normalizeExactRealOhlcBars(incomingBars, decimals, maxBucket, 240);
+    if (exact.length === 0) return;
+    state.candles[interval] = exact;
+    state.tvExactLoaded[interval] = true;
+    state.lastHistFetchAt[interval] = nowMs;
+    if (interval === '1m') {
+      state.candles['15s'] = build15sCandlesFrom1m(exact, state.candles['15s'], symbol, nowSec);
+    }
+  } else {
+    const merged = mergeExactRealOhlcBars(
+      state.candles[interval],
+      incomingBars,
+      decimals,
+      maxBucket,
+      240
+    );
+    state.candles[interval] = merged.candles;
+    state.tvExactLoaded[interval] = true;
+  }
+
+  state.lastTvWsAt[interval] = nowMs;
+
+  if (interval === '1m' || !state.tvExactLoaded['1m']) {
+    const latest = state.candles[interval][state.candles[interval].length - 1];
+    if (latest && latest.close > 0) {
+      const price = roundToDecimals(latest.close, decimals);
+      state.price = price;
+      state.updatedAt = nowMs;
+      state.provider = 'tradingview_fx';
+      if (state.prevClose > 0) {
+        const pct = ((price - state.prevClose) / state.prevClose) * 100;
+        if (Number.isFinite(pct)) {
+          state.change24h = Math.round(pct * 100) / 100;
+        }
+      }
+      if (interval === '1m') {
+        const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, nowMs, 15);
+        state.candles['15s'] = m15.candles.slice(-240);
+      }
+
+      // Throttle SSE broadcast per symbol (~250ms) so live chart stays instant & silky smooth
+      const prevSent = lastWsBroadcastAt[symbol] ?? 0;
+      if (tvStreamBroadcastFn && !isInitialHistory && nowMs - prevSent >= 220) {
+        const bar15s = state.candles['15s'][state.candles['15s'].length - 1];
+        const bar1m = state.candles['1m'][state.candles['1m'].length - 1];
+        const bar5m = state.candles['5m'][state.candles['5m'].length - 1];
+        if (bar15s && bar1m && bar5m) {
+          lastWsBroadcastAt[symbol] = nowMs;
+          tvStreamBroadcastFn({
+            tickers: {
+              [symbol]: {
+                price: state.price,
+                change24h: state.change24h,
+                updatedAt: state.updatedAt,
+                provider: 'tradingview_fx',
+              },
+            },
+            bars: {
+              [symbol]: {
+                '15s': bar15s,
+                '1m': bar1m,
+                '5m': bar5m,
+              },
+            },
+            serverTime: nowMs,
+          });
+        }
+      }
+    }
+  }
+}
 
 /** Deterministic signed hash in [-1, 1] so repaired/bridged bars never jump on refresh. */
 function seededSigned(key: string): number {
@@ -1075,16 +1189,54 @@ export async function refreshRealForexHistory(
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const nowBucket = Math.floor(nowSec / intervalSec) * intervalSec;
-  const minCooldown = interval === '1m' ? 45_000 : 90_000;
+  const minCooldown = state.tvExactLoaded[interval]
+    ? interval === '1m'
+      ? 60_000
+      : 120_000
+    : interval === '1m'
+      ? 35_000
+      : 60_000;
+
+  // If TradingView FXCM WebSocket is actively streaming this series, return verbatim FXCM candles directly!
+  if (
+    state.tvExactLoaded[interval] &&
+    state.candles[interval].length > 0 &&
+    nowMs - state.lastTvWsAt[interval] < 30_000
+  ) {
+    return state.candles[interval];
+  }
 
   if (state.candles[interval].length > 0 && nowMs - state.lastHistFetchAt[interval] < minCooldown) {
     return state.candles[interval];
   }
 
-  // Fetch authoritative TradingView OANDA/FX live quote in parallel so candles align with live spot
+  // 1. Primary authoritative exact source: TradingView FX:* (FXCM) snapshot via WebSocket
+  // Matches the TradingView Live Sync iframe candle-for-candle, wick-for-wick, and gap-for-gap!
+  const tvSnap = await fetchTradingViewHistorySnapshot(symbol, interval, 240, 4200);
+  if (tvSnap && tvSnap.length > 0) {
+    const exact = normalizeExactRealOhlcBars(tvSnap, decimals, nowBucket, 240);
+    if (exact.length > 0) {
+      state.candles[interval] = exact;
+      state.tvExactLoaded[interval] = true;
+      state.lastHistFetchAt[interval] = nowMs;
+      state.lastTvWsAt[interval] = nowMs;
+      if (interval === '1m') {
+        state.candles['15s'] = build15sCandlesFrom1m(exact, state.candles['15s'], symbol, nowSec);
+      }
+      const last = exact[exact.length - 1];
+      if (last && last.close > 0) {
+        state.price = last.close;
+        state.updatedAt = nowMs;
+        state.provider = 'tradingview_fx';
+      }
+      return state.candles[interval];
+    }
+  }
+
+  // Fetch authoritative TradingView FX/OANDA live quote in parallel for fallback sources
   const tvQuotesPromise = fetchTradingViewFxQuotes();
 
-  // 1. Prefer Twelve Data if API key is configured
+  // 2. Prefer Twelve Data if API key is configured
   const [td, tvQuotes] = await Promise.all([
     fetchTwelveDataChart(symbol, interval),
     tvQuotesPromise,
@@ -1393,11 +1545,7 @@ export async function ensureFreshRealForexQuotes(minIntervalMs = 1000): Promise<
 }
 
 export async function pollRealForexMarkets(
-  onUpdate?: (payload: {
-    tickers: Partial<Record<AssetSymbol, RealForexTicker>>;
-    bars: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>>;
-    serverTime: number;
-  }) => void
+  onUpdate?: RealForexBroadcastFn
 ): Promise<void> {
   if (pollInFlight) return;
   if (!isForexMarketOpenUtc().open) return;
@@ -1406,13 +1554,32 @@ export async function pollRealForexMarkets(
   try {
     const tickersOut: Partial<Record<AssetSymbol, RealForexTicker>> = {};
     const barsOut: Partial<Record<AssetSymbol, Record<Timeframe, Candle>>> = {};
+    const nowMs = Date.now();
 
-    // Primary: single fast batch call to TradingView OANDA/FX Scanner with live bid/ask midpoint
+    // Primary: single fast batch call to TradingView FX/OANDA Scanner with live bid/ask midpoint
     const tvQuotes = await fetchTradingViewFxQuotes(500);
 
     const results = await Promise.all(
       REAL_MARKET_SYMBOLS.map(async (sym) => {
+        const state = fxStore[sym];
+        const wsFresh = state.tvExactLoaded['1m'] && nowMs - state.lastTvWsAt['1m'] < 6_000;
         const tv = tvQuotes[sym];
+
+        // When exact TradingView FXCM WebSocket is live, never overwrite its exact OHLC bars/gaps
+        // with scanner ticks; only sync change24h metadata.
+        if (wsFresh) {
+          if (tv && Number.isFinite(tv.change24h)) {
+            state.change24h = tv.change24h;
+          }
+          const bar15s = state.candles['15s'][state.candles['15s'].length - 1];
+          const bar1m = state.candles['1m'][state.candles['1m'].length - 1];
+          const bar5m = state.candles['5m'][state.candles['5m'].length - 1];
+          return {
+            sym,
+            bars: bar15s && bar1m && bar5m ? { '15s': bar15s, '1m': bar1m, '5m': bar5m } : null,
+          };
+        }
+
         if (tv) {
           const bars = recordPriceTick(sym, tv.price, 'tradingview_fx', undefined, tv.change24h);
           return { sym, bars };
@@ -1470,13 +1637,50 @@ export async function pollRealForexMarkets(
   }
 }
 
-export async function initializeRealForexEngine(): Promise<void> {
+export async function initializeRealForexEngine(options?: {
+  serverless?: boolean;
+  onUpdate?: RealForexBroadcastFn;
+}): Promise<void> {
+  if (options?.onUpdate) {
+    tvStreamBroadcastFn = options.onUpdate;
+  }
+
+  // Start persistent TradingView FXCM WebSocket stream on long-running Node servers
+  // for exact sub-second FX:EURUSD, FX:GBPUSD, FX:USDJPY, FX:EURJPY, FX:CADJPY candles & gaps.
+  if (!options?.serverless) {
+    if (!tvStream) {
+      tvStream = new TradingViewFxStream(applyExactTvBars);
+    }
+    tvStream.start();
+    await tvStream.waitForInitialHistory(3000);
+  }
+
+  // Warm change24h metadata from scanner and fill any series not yet received from WS
+  const tvQuotes = await fetchTradingViewFxQuotes(500).catch(() => ({} as Partial<Record<RealMarketSymbol, TvQuote>>));
   await Promise.all(
     REAL_MARKET_SYMBOLS.map(async (sym) => {
-      await refreshRealForexHistory(sym, '1m');
-      await refreshRealForexHistory(sym, '5m');
+      const tv = tvQuotes[sym];
+      if (tv && Number.isFinite(tv.change24h)) {
+        fxStore[sym].change24h = tv.change24h;
+        if (tv.change24h !== 0 && fxStore[sym].price > 0) {
+          fxStore[sym].prevClose = fxStore[sym].price / (1 + tv.change24h / 100);
+        }
+      }
+      if (!fxStore[sym].tvExactLoaded['1m']) {
+        await refreshRealForexHistory(sym, '1m');
+      }
+      if (!fxStore[sym].tvExactLoaded['5m']) {
+        await refreshRealForexHistory(sym, '5m');
+      }
     })
   );
+}
+
+export function stopRealForexStream(): void {
+  if (tvStream) {
+    tvStream.stop();
+    tvStream = null;
+  }
 }
 
 export async function getRealForexLivePrice(
@@ -1485,7 +1689,8 @@ export async function getRealForexLivePrice(
 ): Promise<number> {
   const state = fxStore[symbol];
   const ageMs = Date.now() - state.updatedAt;
-  if (forceFresh || ageMs > 2500 || state.updatedAt === 0) {
+  const wsFresh = state.tvExactLoaded['1m'] && Date.now() - state.lastTvWsAt['1m'] < 3500;
+  if (!wsFresh && (forceFresh || ageMs > 2500 || state.updatedAt === 0)) {
     const tvQuotes = await fetchTradingViewFxQuotes();
     const tv = tvQuotes[symbol];
     if (tv) {

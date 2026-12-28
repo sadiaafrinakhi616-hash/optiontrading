@@ -3,6 +3,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import { createBrokerApp } from './src/server/app.ts';
 import { flushOtcMarketsToDisk } from './src/server/marketEngine.ts';
+import { stopRealForexStream } from './src/server/realForexEngine.ts';
 
 dotenv.config();
 
@@ -108,6 +109,7 @@ async function startServer() {
 
   const handleShutdown = () => {
     for (const timer of timers) clearInterval(timer);
+    stopRealForexStream();
     flushOtcMarketsToDisk();
     server.closeAllConnections?.();
     server.close(() => process.exit(0));

@@ -1769,6 +1769,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           return;
         }
 
+        if (isRealMarketSymbol(selectedSymbol) && !usedClientFallback) {
+          return;
+        }
+
         const nextBar = stepClientFallbackCandle({
           engine: fallbackEngine,
           symbol: selectedSymbol,

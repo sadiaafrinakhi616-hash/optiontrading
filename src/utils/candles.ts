@@ -119,13 +119,13 @@ export function mergeCandleBar(
 
   if (bar.time === last.time) {
     const next = candles.slice();
-    const open = last.open;
+    const open = continuous ? last.open : bar.open;
     const close = bar.close;
     next[next.length - 1] = {
       time: bar.time,
       open,
-      high: continuous ? Math.max(open, close, bar.high) : Math.max(last.high, bar.high),
-      low: continuous ? Math.min(open, close, bar.low) : Math.min(last.low, bar.low),
+      high: continuous ? Math.max(open, close, bar.high) : Math.max(bar.high, open, close),
+      low: continuous ? Math.min(open, close, bar.low) : Math.min(bar.low, open, close),
       close,
       volume: bar.volume ?? last.volume,
     };

@@ -2141,7 +2141,10 @@ export async function createBrokerApp(
   const initBoot = Promise.all([
     hydratePlatformFromCloud(true).catch(() => {}),
     refreshLiveFxAnchors().catch(() => {}),
-    initializeRealForexEngine().catch(() => {}),
+    initializeRealForexEngine({
+      serverless: isServerless,
+      onUpdate: broadcastExternalMarketUpdate,
+    }).catch(() => {}),
     pollExternalOtcFeed(applyExternalOtcTicks).catch(() => {}),
   ]);
   await Promise.race([
