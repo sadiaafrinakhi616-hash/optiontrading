@@ -163,7 +163,8 @@ export function reconcileRealBarPair(
     Number.isFinite(prevBar.low) &&
     Number.isFinite(prevBar.close) &&
     prevBar.close > 0 &&
-    prevBar.high >= prevBar.low
+    prevBar.high >= prevBar.low &&
+    prevBar.time < currentBar.time
   ) {
     const lastIdx = next.length - 1;
     let matchIdx = -1;
@@ -174,18 +175,23 @@ export function reconcileRealBarPair(
       }
     }
     if (matchIdx >= 0 && !barsOhlcEqual(next[matchIdx], prevBar)) {
-      if (next === candles) next = candles.slice();
-      next[matchIdx] = {
-        time: prevBar.time,
-        open: prevBar.open,
-        high: Math.max(prevBar.high, prevBar.open, prevBar.close),
-        low: Math.min(prevBar.low, prevBar.open, prevBar.close),
-        close: prevBar.close,
-        volume: prevBar.volume ?? next[matchIdx].volume,
-      };
-      changed = true;
-      if (matchIdx < lastIdx) {
-        needsFullSync = true;
+      const existingVol = next[matchIdx].volume ?? 0;
+      const incomingVol = prevBar.volume ?? 0;
+      // Never let a quote-only fallback bar (volume: 0) overwrite an authoritative bar with real tick volume.
+      if (!(existingVol > 0 && incomingVol === 0)) {
+        if (next === candles) next = candles.slice();
+        next[matchIdx] = {
+          time: prevBar.time,
+          open: prevBar.open,
+          high: Math.max(prevBar.high, prevBar.open, prevBar.close),
+          low: Math.min(prevBar.low, prevBar.open, prevBar.close),
+          close: prevBar.close,
+          volume: prevBar.volume ?? next[matchIdx].volume,
+        };
+        changed = true;
+        if (matchIdx < lastIdx) {
+          needsFullSync = true;
+        }
       }
     } else if (matchIdx < 0 && prevBar.time > next[lastIdx].time) {
       if (next === candles) next = candles.slice();
@@ -199,7 +205,10 @@ export function reconcileRealBarPair(
   const last = next[next.length - 1];
   const isNewCandle = currentBar.time > last.time;
   if (currentBar.time === last.time) {
-    if (!barsOhlcEqual(last, currentBar)) {
+    const existingVol = last.volume ?? 0;
+    const incomingVol = currentBar.volume ?? 0;
+    // Never let a stale volume:0 fallback overwrite an authoritative forming candle with real tick volume.
+    if (!barsOhlcEqual(last, currentBar) && !(existingVol > 0 && incomingVol === 0)) {
       if (next === candles) next = candles.slice();
       next[next.length - 1] = {
         time: currentBar.time,

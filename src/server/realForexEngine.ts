@@ -137,12 +137,42 @@ const fxStore = Object.fromEntries(
   })
 ) as unknown as Record<RealMarketSymbol, SymbolFxState>;
 
-function updateExtraCandlesLive(state: SymbolFxState, price: number, nowMs: number): void {
+function updateExtraCandlesLive(
+  state: SymbolFxState,
+  price: number,
+  nowMs: number,
+  rolloverGapOpen?: { minuteBucketSec: number; open: number }
+): void {
   const keys = Object.keys(state.extraCandles) as Timeframe[];
+  const nowSec = Math.floor(nowMs / 1000);
   for (const tf of keys) {
     const series = state.extraCandles[tf];
     if (!series || series.length === 0) continue;
-    const merged = mergeLiveTickIntoCandles(series, price, nowMs, getTimeframeSeconds(tf));
+    const tfSec = getTimeframeSeconds(tf);
+    const bucket = Math.floor(nowSec / tfSec) * tfSec;
+    if (
+      rolloverGapOpen &&
+      tfSec < 60 &&
+      bucket === rolloverGapOpen.minuteBucketSec
+    ) {
+      const gapBar: Candle = {
+        time: bucket,
+        open: rolloverGapOpen.open,
+        high: Math.max(rolloverGapOpen.open, price),
+        low: Math.min(rolloverGapOpen.open, price),
+        close: price,
+        volume: 0,
+      };
+      if (series[series.length - 1].time === bucket) {
+        const next = series.slice();
+        next[next.length - 1] = gapBar;
+        state.extraCandles[tf] = next.slice(-240);
+      } else {
+        state.extraCandles[tf] = [...series, gapBar].slice(-240);
+      }
+      continue;
+    }
+    const merged = mergeLiveTickIntoCandles(series, price, nowMs, tfSec);
     state.extraCandles[tf] = merged.candles.slice(-240);
   }
 }
@@ -275,7 +305,14 @@ function applyExactTvBars(
           const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, nowMs, 15);
           state.candles['15s'] = m15.candles.slice(-240);
         }
-        updateExtraCandlesLive(state, price, nowMs);
+        updateExtraCandlesLive(
+          state,
+          price,
+          nowMs,
+          rolledOver
+            ? { minuteBucketSec: latest.time, open: roundToDecimals(latest.open, decimals) }
+            : undefined
+        );
       }
     }
 
@@ -1561,18 +1598,8 @@ export function getRealForexLiveBar(
   if (extra && extra.length > 0) {
     return extra[extra.length - 1];
   }
-  const price = state.price;
-  if (!Number.isFinite(price) || price <= 0) return null;
-  const intervalSec = getTimeframeSeconds(interval);
-  const bucketTime = Math.floor(Date.now() / 1000 / intervalSec) * intervalSec;
-  return {
-    time: bucketTime,
-    open: price,
-    high: price,
-    low: price,
-    close: price,
-    volume: 0,
-  };
+  // Never synthesize a flat changing-open bar before history for this timeframe is seeded.
+  return null;
 }
 
 function buildSubMinuteCandlesFrom1m(
@@ -1830,6 +1857,22 @@ export async function pollRealForexMarkets(
           return { sym, bars, prevBars: undefined };
         }
 
+        // Prevent transient TV scanner timeouts from injecting Yahoo/Binance price spikes
+        // that flip candles red/green over a recent TradingView FX quote.
+        if (state.provider === 'tradingview_fx' && state.updatedAt > 0 && nowMs - state.updatedAt < 30_000) {
+          const arr15s = state.candles['15s'];
+          const arr1m = state.candles['1m'];
+          const arr5m = state.candles['5m'];
+          const bar15s = arr15s[arr15s.length - 1];
+          const bar1m = arr1m[arr1m.length - 1];
+          const bar5m = arr5m[arr5m.length - 1];
+          return {
+            sym,
+            bars: bar15s && bar1m && bar5m ? { '15s': bar15s, '1m': bar1m, '5m': bar5m } : null,
+            prevBars: undefined,
+          };
+        }
+
         const yahooSpot = await fetchYahooQuickSpot(sym);
         if (yahooSpot) {
           const bars = recordPriceTick(sym, yahooSpot.price, 'yahoo_fx', yahooSpot.prevClose);
@@ -1940,12 +1983,14 @@ export async function getRealForexLivePrice(
   const nowMs = Date.now();
   const ageMs = nowMs - state.updatedAt;
   const wsFresh = isTvStreamAuthoritative(state, nowMs);
-  if (!wsFresh && (forceFresh || ageMs > 2500 || state.updatedAt === 0)) {
+  const recentTvQuote =
+    state.provider === 'tradingview_fx' && state.updatedAt > 0 && ageMs < 15_000;
+  if (!wsFresh && !recentTvQuote && (forceFresh || ageMs > 2500 || state.updatedAt === 0)) {
     const tvQuotes = await fetchTradingViewFxQuotes();
     const tv = tvQuotes[symbol];
     if (tv) {
       recordPriceTick(symbol, tv.price, 'tradingview_fx', undefined, tv.change24h);
-    } else {
+    } else if (state.provider !== 'tradingview_fx' || state.updatedAt === 0 || ageMs > 30_000) {
       const yahooSpot = await fetchYahooQuickSpot(symbol);
       if (yahooSpot) {
         recordPriceTick(symbol, yahooSpot.price, 'yahoo_fx', yahooSpot.prevClose);

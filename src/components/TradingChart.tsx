@@ -1391,6 +1391,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       const activeSeries = seriesRef.current;
       const activeKind = seriesKindRef.current;
+      let appliedRangeOnFullSync = false;
       try {
         if (needsFullSync) {
           const chart = chartApiRef.current;
@@ -1412,15 +1413,30 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             } else {
               syncSeriesFullData(activeSeries, activeKind, nextCandles);
             }
-            if (savedRange && chart) {
+            if (
+              savedRange &&
+              Number.isFinite(savedRange.from) &&
+              Number.isFinite(savedRange.to) &&
+              chart
+            ) {
               const delta = isNewCandle && autoScrollRef.current ? 1 : 0;
               chart.timeScale().setVisibleLogicalRange({
                 from: savedRange.from + delta,
                 to: savedRange.to + delta,
               });
+              appliedRangeOnFullSync = true;
             }
           } finally {
-            suppressRangeEventsRef.current = false;
+            const token = ++rangeSuppressTokenRef.current;
+            if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+              window.requestAnimationFrame(() => {
+                if (rangeSuppressTokenRef.current === token) {
+                  suppressRangeEventsRef.current = false;
+                }
+              });
+            } else {
+              suppressRangeEventsRef.current = false;
+            }
           }
         } else if (activeKind === 'area') {
           (activeSeries as ISeriesApi<'Area'>).update({
@@ -1464,7 +1480,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
       if (isNewCandle) {
         setCandleCount(nextCandles.length);
-        if (autoScrollEnabledRef.current && autoScrollRef.current) {
+        if (!appliedRangeOnFullSync && autoScrollEnabledRef.current && autoScrollRef.current) {
           chartApiRef.current
             ?.timeScale()
             .scrollToPosition(savedZoomRef.current.rightOffset, false);

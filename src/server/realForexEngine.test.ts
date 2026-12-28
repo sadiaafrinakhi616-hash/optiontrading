@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildSubCandlesFromHigherTf,
   getFlatCandleRatio,
+  getRealForexLiveBar,
   mergePreservingCurrentLiveBar,
   repairAndNormalizeRealCandles,
   resolveLiveFxSpotPrice,
@@ -182,3 +183,57 @@ test('reconcileRealBarPair patches finalized prevBar and replaces stale flat ope
   assert.equal(rollover.candles[rollover.candles.length - 1].open, 174.082);
 });
 
+test('reconcileRealBarPair ignores stale volume:0 fallback overwrites and malformed prevBar timestamps', () => {
+  const tPrev = 1798462680;
+  const tCur = 1798462740;
+  const liveBars: Candle[] = [
+    { time: tPrev, open: 1.06788, high: 1.06795, low: 1.06776, close: 1.06788, volume: 205 },
+    { time: tCur, open: 1.06788, high: 1.06790, low: 1.06784, close: 1.06787, volume: 85 },
+  ];
+
+  // Stale quote-only fallback (volume: 0) with different price must not flip live candles red/green
+  const stalePrev: Candle = {
+    time: tPrev,
+    open: 1.06788,
+    high: 1.06795,
+    low: 1.06776,
+    close: 1.06770,
+    volume: 0,
+  };
+  const staleCur: Candle = {
+    time: tCur,
+    open: 1.06770,
+    high: 1.06795,
+    low: 1.06770,
+    close: 1.06795,
+    volume: 0,
+  };
+  const blocked = reconcileRealBarPair(liveBars, stalePrev, staleCur);
+  assert.equal(blocked.changed, false);
+  assert.equal(blocked.needsFullSync, false);
+  assert.deepEqual(blocked.candles, liveBars);
+
+  // Malformed prevBar with timestamp >= currentBar.time must be ignored
+  const badPrevRes = reconcileRealBarPair(liveBars, liveBars[1], liveBars[1]);
+  assert.equal(badPrevRes.changed, false);
+  assert.equal(badPrevRes.needsFullSync, false);
+
+  // A genuine new rollover bar (time > last.time) starting at volume: 0 IS accepted immediately
+  const rolloverBar: Candle = {
+    time: tCur + 60,
+    open: 1.06785,
+    high: 1.06785,
+    low: 1.06785,
+    close: 1.06785,
+    volume: 0,
+  };
+  const rolloverRes = reconcileRealBarPair(liveBars, liveBars[1], rolloverBar);
+  assert.equal(rolloverRes.changed, true);
+  assert.equal(rolloverRes.isNewCandle, true);
+  assert.equal(rolloverRes.needsFullSync, false);
+  assert.equal(rolloverRes.candles[2].open, 1.06785);
+});
+
+test('getRealForexLiveBar returns null instead of synthesizing a changing-open flat bar before seeding', () => {
+  assert.equal(getRealForexLiveBar('EURUSD', '5s'), null);
+});

@@ -3798,8 +3798,13 @@ export async function createBrokerApp(
 
     safeWrite(': connected\n\n');
 
+    let lastSentBarSig = '';
+
     unsubscribe = subscribeMarketStream((payload) => {
       if (closed) return;
+      if (activeSymbol && !payload.bars[activeSymbol]) {
+        return;
+      }
       const data: {
         tickers: typeof payload.tickers;
         bar?: Candle;
@@ -3808,7 +3813,10 @@ export async function createBrokerApp(
         controlSig?: string;
         serverTime: number;
       } = {
-        tickers: payload.tickers,
+        tickers:
+          activeSymbol && payload.tickers[activeSymbol]
+            ? { [activeSymbol]: payload.tickers[activeSymbol] }
+            : payload.tickers,
         serverTime: payload.serverTime,
       };
       if (activeSymbol && payload.bars[activeSymbol]) {
@@ -3825,6 +3833,9 @@ export async function createBrokerApp(
           if (isRealMarketSymbol(activeSymbol)) {
             bar = getRealForexLiveBar(activeSymbol, activeInterval) ?? undefined;
             prevBar = getRealForexPrevBar(activeSymbol, activeInterval) ?? undefined;
+            if (!bar) {
+              return;
+            }
           } else {
             const symTrades = getAllPlatformLiveActiveTrades().filter((t) => t.symbol === activeSymbol);
             const otcControl = getOtcControl(activeSymbol);
@@ -3854,13 +3865,27 @@ export async function createBrokerApp(
         } else if (!prevBar && isRealMarketSymbol(activeSymbol)) {
           prevBar = getRealForexPrevBar(activeSymbol, activeInterval) ?? undefined;
         }
+        const controlSig = isOtcSymbol(activeSymbol)
+          ? buildOtcControlSignature(getOtcControl(activeSymbol))
+          : '';
+        if (isRealMarketSymbol(activeSymbol) && bar) {
+          const sig = `${bar.time}|${bar.open}|${bar.high}|${bar.low}|${bar.close}|${bar.volume ?? 0}|${
+            prevBar
+              ? `${prevBar.time}|${prevBar.open}|${prevBar.high}|${prevBar.low}|${prevBar.close}|${prevBar.volume ?? 0}`
+              : ''
+          }`;
+          if (sig === lastSentBarSig) {
+            return;
+          }
+          lastSentBarSig = sig;
+        }
         data.symbol = activeSymbol;
         data.bar = bar;
         if (prevBar) {
           data.prevBar = prevBar;
         }
-        if (isOtcSymbol(activeSymbol)) {
-          data.controlSig = buildOtcControlSignature(getOtcControl(activeSymbol));
+        if (controlSig) {
+          data.controlSig = controlSig;
         }
       }
       safeWrite(`data: ${JSON.stringify(data)}\n\n`);
