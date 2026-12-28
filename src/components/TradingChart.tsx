@@ -93,6 +93,7 @@ import {
   computeHeikenAshiCandles,
   computeNextHeikenAshiBar,
   mergeCandleBar,
+  reconcileRealBarPair,
   type Candle,
   type ChartStyle,
 } from '../utils/candles';
@@ -1271,7 +1272,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
     reloadCandlesRef.current = scheduleAtomicResync;
 
-    const pushLiveBarToSeries = (bar: Candle, incomingControlSig?: string) => {
+    const pushLiveBarToSeries = (
+      bar: Candle,
+      incomingControlSig?: string,
+      incomingPrevBar?: Candle
+    ) => {
       if (
         cancelled ||
         !seriesRef.current ||
@@ -1303,7 +1308,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         scheduleAtomicResync();
         return;
       }
-      if (isOtcSymbol(selectedSymbol)) {
+      const isOtc = isOtcSymbol(selectedSymbol);
+      if (isOtc) {
         // Never stitch candles across two different OTC control states (e.g. RANGING vs AUTO_MIXED).
         if (
           incomingControlSig &&
@@ -1336,26 +1342,49 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           bar = clampedBar;
         }
       }
-      const nextCandles = mergeCandleBar(prevCandles, bar, {
-        enforceContinuousOpen: isOtcSymbol(selectedSymbol),
-      });
+
+      let nextCandles: Candle[];
+      let isNewCandle: boolean;
+      let needsFullSync = false;
+
+      if (!isOtc) {
+        const reconciled = reconcileRealBarPair(prevCandles, incomingPrevBar, bar);
+        if (!reconciled.changed) {
+          return;
+        }
+        nextCandles = reconciled.candles;
+        isNewCandle = reconciled.isNewCandle;
+        needsFullSync = reconciled.needsFullSync;
+      } else {
+        nextCandles = mergeCandleBar(prevCandles, bar, {
+          enforceContinuousOpen: true,
+        });
+        isNewCandle = nextCandles.length > prevCandles.length;
+        const candLast = nextCandles[nextCandles.length - 1];
+        if (
+          !isNewCandle &&
+          prevLast &&
+          candLast &&
+          prevLast.time === candLast.time &&
+          prevLast.open === candLast.open &&
+          prevLast.high === candLast.high &&
+          prevLast.low === candLast.low &&
+          prevLast.close === candLast.close
+        ) {
+          return;
+        }
+      }
+
       const mergedBar = nextCandles[nextCandles.length - 1];
       if (!mergedBar) return;
 
-      const isNewCandle = nextCandles.length > prevCandles.length;
-      if (
-        !isNewCandle &&
-        prevLast &&
-        prevLast.time === mergedBar.time &&
-        prevLast.open === mergedBar.open &&
-        prevLast.high === mergedBar.high &&
-        prevLast.low === mergedBar.low &&
-        prevLast.close === mergedBar.close
-      ) {
-        return;
-      }
-
       candlesRef.current = nextCandles;
+      if (needsFullSync && nextCandles.length >= 2) {
+        const patchedPrev = nextCandles[nextCandles.length - 2];
+        if (patchedPrev) {
+          rawCandleMapRef.current.set(patchedPrev.time, patchedPrev);
+        }
+      }
       rawCandleMapRef.current.set(mergedBar.time, mergedBar);
       entriesPrimitiveRef.current?.updateProps({ candles: nextCandles }, false);
       drawingsPrimitiveRef.current?.updateProps({ candles: nextCandles }, false);
@@ -1363,7 +1392,37 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const activeSeries = seriesRef.current;
       const activeKind = seriesKindRef.current;
       try {
-        if (activeKind === 'area') {
+        if (needsFullSync) {
+          const chart = chartApiRef.current;
+          const savedRange = chart?.timeScale().getVisibleLogicalRange() ?? null;
+          suppressRangeEventsRef.current = true;
+          try {
+            if (activeKind === 'heiken_ashi') {
+              const haAll = computeHeikenAshiCandles(nextCandles);
+              haCandlesRef.current = haAll;
+              (activeSeries as ISeriesApi<'Candlestick'>).setData(
+                haAll.map((c) => ({
+                  time: c.time as UTCTimestamp,
+                  open: c.open,
+                  high: c.high,
+                  low: c.low,
+                  close: c.close,
+                }))
+              );
+            } else {
+              syncSeriesFullData(activeSeries, activeKind, nextCandles);
+            }
+            if (savedRange && chart) {
+              const delta = isNewCandle && autoScrollRef.current ? 1 : 0;
+              chart.timeScale().setVisibleLogicalRange({
+                from: savedRange.from + delta,
+                to: savedRange.to + delta,
+              });
+            }
+          } finally {
+            suppressRangeEventsRef.current = false;
+          }
+        } else if (activeKind === 'area') {
           (activeSeries as ISeriesApi<'Area'>).update({
             time: mergedBar.time as UTCTimestamp,
             value: mergedBar.close,
@@ -1653,6 +1712,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           const parsed = await parseApiResponse<{
             tickers?: Partial<Record<AssetSymbol, { price: number; change24h: number }>>;
             bar?: Candle | null;
+            prevBar?: Candle | null;
             serverTime?: number;
           }>(res, 'Failed to poll live ticker');
           if (cancelled || !seriesRef.current || !parsed.ok || !parsed.data) return;
@@ -1666,7 +1726,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           }
           if (parsed.data.bar && Number.isFinite(parsed.data.bar.close) && parsed.data.bar.close > 0) {
             externalTargetPrice = parsed.data.bar.close;
-            pushLiveBarToSeries(parsed.data.bar);
+            pushLiveBarToSeries(parsed.data.bar, undefined, parsed.data.prevBar ?? undefined);
           }
         } catch {
           // Keep smooth stepping on transient network error
@@ -1815,6 +1875,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             const payload = JSON.parse(event.data as string) as {
               symbol?: AssetSymbol;
               bar?: Candle;
+              prevBar?: Candle;
               controlSig?: string;
               serverTime?: number;
             };
@@ -1824,7 +1885,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             if (payload.symbol === selectedSymbol && payload.bar) {
               receivedStreamMessage = true;
               consecutiveErrors = 0;
-              pushLiveBarToSeries(payload.bar, payload.controlSig);
+              pushLiveBarToSeries(payload.bar, payload.controlSig, payload.prevBar);
             }
           } catch {
             // Ignore malformed SSE frame
@@ -1845,6 +1906,20 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
     }
 
+    const handleVisibilityChange = () => {
+      if (
+        !cancelled &&
+        isRealMarketSymbol(selectedSymbol) &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible'
+      ) {
+        scheduleAtomicResync();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
     void loadInitialCandles().then(() => {
       if (cancelled) return;
       connectSseStream();
@@ -1852,6 +1927,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     return () => {
       cancelled = true;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       if (revealFrameId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(revealFrameId);
         revealFrameId = null;

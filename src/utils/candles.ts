@@ -106,6 +106,125 @@ export function aggregateCandlesToInterval(candles: Candle[], intervalSeconds: n
 
 export interface MergeCandleOptions {
   enforceContinuousOpen?: boolean;
+  authoritative?: boolean;
+}
+
+function barsOhlcEqual(a: Candle, b: Candle): boolean {
+  return (
+    a.time === b.time &&
+    a.open === b.open &&
+    a.high === b.high &&
+    a.low === b.low &&
+    a.close === b.close
+  );
+}
+
+/**
+ * Reconcile authoritative Real FX live updates (the finalized previous bar and current forming bar)
+ * verbatim so real gap-up/gap-down opens, wicks, and closing ticks always match TradingView
+ * without requiring a page refresh.
+ */
+export function reconcileRealBarPair(
+  candles: Candle[],
+  prevBar: Candle | null | undefined,
+  currentBar: Candle
+): { candles: Candle[]; changed: boolean; needsFullSync: boolean; isNewCandle: boolean } {
+  if (candles.length === 0) {
+    const seeded =
+      prevBar &&
+      Number.isFinite(prevBar.time) &&
+      Number.isFinite(prevBar.open) &&
+      Number.isFinite(prevBar.high) &&
+      Number.isFinite(prevBar.low) &&
+      Number.isFinite(prevBar.close) &&
+      prevBar.close > 0 &&
+      prevBar.high >= prevBar.low &&
+      prevBar.time < currentBar.time
+        ? [prevBar, currentBar]
+        : [currentBar];
+    return {
+      candles: seeded,
+      changed: true,
+      needsFullSync: seeded.length > 1,
+      isNewCandle: true,
+    };
+  }
+
+  let next = candles;
+  let changed = false;
+  let needsFullSync = false;
+
+  // 1. Patch the finalized previous candle (or matching recent historical slot) verbatim if changed
+  if (
+    prevBar &&
+    Number.isFinite(prevBar.time) &&
+    Number.isFinite(prevBar.open) &&
+    Number.isFinite(prevBar.high) &&
+    Number.isFinite(prevBar.low) &&
+    Number.isFinite(prevBar.close) &&
+    prevBar.close > 0 &&
+    prevBar.high >= prevBar.low
+  ) {
+    const lastIdx = next.length - 1;
+    let matchIdx = -1;
+    for (let i = lastIdx; i >= Math.max(0, lastIdx - 4); i -= 1) {
+      if (next[i].time === prevBar.time) {
+        matchIdx = i;
+        break;
+      }
+    }
+    if (matchIdx >= 0 && !barsOhlcEqual(next[matchIdx], prevBar)) {
+      if (next === candles) next = candles.slice();
+      next[matchIdx] = {
+        time: prevBar.time,
+        open: prevBar.open,
+        high: Math.max(prevBar.high, prevBar.open, prevBar.close),
+        low: Math.min(prevBar.low, prevBar.open, prevBar.close),
+        close: prevBar.close,
+        volume: prevBar.volume ?? next[matchIdx].volume,
+      };
+      changed = true;
+      if (matchIdx < lastIdx) {
+        needsFullSync = true;
+      }
+    } else if (matchIdx < 0 && prevBar.time > next[lastIdx].time) {
+      if (next === candles) next = candles.slice();
+      next.push(prevBar);
+      changed = true;
+      needsFullSync = true;
+    }
+  }
+
+  // 2. Merge the authoritative current forming candle verbatim (preserving real gap-up/gap-down open)
+  const last = next[next.length - 1];
+  const isNewCandle = currentBar.time > last.time;
+  if (currentBar.time === last.time) {
+    if (!barsOhlcEqual(last, currentBar)) {
+      if (next === candles) next = candles.slice();
+      next[next.length - 1] = {
+        time: currentBar.time,
+        open: currentBar.open,
+        high: Math.max(currentBar.high, currentBar.open, currentBar.close),
+        low: Math.min(currentBar.low, currentBar.open, currentBar.close),
+        close: currentBar.close,
+        volume: currentBar.volume ?? last.volume,
+      };
+      changed = true;
+    }
+  } else if (isNewCandle) {
+    if (next === candles) next = candles.slice();
+    next.push({
+      time: currentBar.time,
+      open: currentBar.open,
+      high: Math.max(currentBar.high, currentBar.open, currentBar.close),
+      low: Math.min(currentBar.low, currentBar.open, currentBar.close),
+      close: currentBar.close,
+      volume: currentBar.volume ?? 0,
+    });
+    changed = true;
+  }
+
+  return { candles: next, changed, needsFullSync, isNewCandle };
 }
 
 export function mergeCandleBar(
@@ -116,16 +235,29 @@ export function mergeCandleBar(
   if (candles.length === 0) return [bar];
   const last = candles[candles.length - 1];
   const continuous = Boolean(options?.enforceContinuousOpen);
+  const authoritative = Boolean(options?.authoritative);
 
   if (bar.time === last.time) {
     const next = candles.slice();
     const open = continuous ? last.open : bar.open;
     const close = bar.close;
+    const high =
+      authoritative && !continuous
+        ? Math.max(bar.high, open, close)
+        : continuous
+          ? Math.max(open, close, bar.high)
+          : Math.max(bar.high, open, close);
+    const low =
+      authoritative && !continuous
+        ? Math.min(bar.low, open, close)
+        : continuous
+          ? Math.min(open, close, bar.low)
+          : Math.min(bar.low, open, close);
     next[next.length - 1] = {
       time: bar.time,
       open,
-      high: continuous ? Math.max(open, close, bar.high) : Math.max(bar.high, open, close),
-      low: continuous ? Math.min(open, close, bar.low) : Math.min(bar.low, open, close),
+      high,
+      low,
       close,
       volume: bar.volume ?? last.volume,
     };

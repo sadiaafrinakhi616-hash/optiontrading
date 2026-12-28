@@ -150,12 +150,33 @@ function updateExtraCandlesLive(state: SymbolFxState, price: number, nowMs: numb
 type RealForexBroadcastFn = (payload: {
   tickers: Partial<Record<AssetSymbol, RealForexTicker>>;
   bars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>>;
+  prevBars?: Partial<Record<AssetSymbol, Partial<Record<BaseTimeframe, Candle>>>>;
   serverTime: number;
 }) => void;
 
 let tvStream: TradingViewFxStream | null = null;
 let tvStreamBroadcastFn: RealForexBroadcastFn | null = null;
 const lastWsBroadcastAt: Partial<Record<RealMarketSymbol, number>> = {};
+
+function isTvStreamAuthoritative(state: SymbolFxState, nowMs: number): boolean {
+  if (!state.tvExactLoaded['1m']) return false;
+  const ageMs = nowMs - state.lastTvWsAt['1m'];
+  if (tvStream?.isConnected()) {
+    return ageMs < 60_000;
+  }
+  return ageMs < 12_000;
+}
+
+function barsOhlcEqual(a: Candle | undefined, b: Candle | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.time === b.time &&
+    a.open === b.open &&
+    a.high === b.high &&
+    a.low === b.low &&
+    a.close === b.close
+  );
+}
 
 function applyExactTvBars(
   symbol: RealMarketSymbol,
@@ -169,7 +190,12 @@ function applyExactTvBars(
   const intervalSec = interval === '1m' ? 60 : 300;
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
-  const maxBucket = Math.floor(nowSec / intervalSec) * intervalSec;
+  // Allow 1s clock-skew tolerance so a bar arriving 100-500ms early at :00 is never dropped
+  const maxBucket = Math.floor((nowSec + 1) / intervalSec) * intervalSec;
+
+  const beforeArr = state.candles[interval];
+  const beforeLast = beforeArr.length > 0 ? beforeArr[beforeArr.length - 1] : undefined;
+  const beforePrev = beforeArr.length >= 2 ? beforeArr[beforeArr.length - 2] : undefined;
 
   if (isInitialHistory) {
     const exact = normalizeExactRealOhlcBars(incomingBars, decimals, maxBucket, 240);
@@ -194,9 +220,26 @@ function applyExactTvBars(
 
   state.lastTvWsAt[interval] = nowMs;
 
-  if (interval === '1m' || !state.tvExactLoaded['1m']) {
-    const latest = state.candles[interval][state.candles[interval].length - 1];
-    if (latest && latest.close > 0) {
+  const afterArr = state.candles[interval];
+  const latest = afterArr.length > 0 ? afterArr[afterArr.length - 1] : undefined;
+  const afterPrev = afterArr.length >= 2 ? afterArr[afterArr.length - 2] : undefined;
+  const rolledOver = Boolean(!isInitialHistory && beforeLast && latest && latest.time > beforeLast.time);
+  const openChanged = Boolean(
+    !isInitialHistory &&
+      beforeLast &&
+      latest &&
+      beforeLast.time === latest.time &&
+      beforeLast.open !== latest.open
+  );
+  const prevBarChanged = Boolean(
+    !isInitialHistory &&
+      afterPrev &&
+      (rolledOver ||
+        (beforePrev && afterPrev.time === beforePrev.time && !barsOhlcEqual(beforePrev, afterPrev)))
+  );
+
+  if (latest && latest.close > 0) {
+    if (interval === '1m' || !state.tvExactLoaded['1m']) {
       const price = roundToDecimals(latest.close, decimals);
       state.price = price;
       state.updatedAt = nowMs;
@@ -208,38 +251,75 @@ function applyExactTvBars(
         }
       }
       if (interval === '1m') {
-        const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, nowMs, 15);
-        state.candles['15s'] = m15.candles.slice(-240);
+        const current15sBucket = Math.floor(nowMs / 1000 / 15) * 15;
+        const isFirst15sOfMinute = current15sBucket === latest.time;
+        if (rolledOver && isFirst15sOfMinute) {
+          const rOpen = roundToDecimals(latest.open, decimals);
+          const bar15: Candle = {
+            time: current15sBucket,
+            open: rOpen,
+            high: Math.max(rOpen, price),
+            low: Math.min(rOpen, price),
+            close: price,
+            volume: latest.volume ?? 0,
+          };
+          const existing15 = state.candles['15s'];
+          if (existing15.length > 0 && existing15[existing15.length - 1].time === current15sBucket) {
+            const next15 = existing15.slice();
+            next15[next15.length - 1] = bar15;
+            state.candles['15s'] = next15.slice(-240);
+          } else {
+            state.candles['15s'] = [...existing15, bar15].slice(-240);
+          }
+        } else {
+          const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, nowMs, 15);
+          state.candles['15s'] = m15.candles.slice(-240);
+        }
         updateExtraCandlesLive(state, price, nowMs);
       }
+    }
 
-      // Throttle SSE broadcast per symbol (~250ms) so live chart stays instant & silky smooth
-      const prevSent = lastWsBroadcastAt[symbol] ?? 0;
-      if (tvStreamBroadcastFn && !isInitialHistory && nowMs - prevSent >= 220) {
-        const bar15s = state.candles['15s'][state.candles['15s'].length - 1];
-        const bar1m = state.candles['1m'][state.candles['1m'].length - 1];
-        const bar5m = state.candles['5m'][state.candles['5m'].length - 1];
-        if (bar15s && bar1m && bar5m) {
-          lastWsBroadcastAt[symbol] = nowMs;
-          tvStreamBroadcastFn({
-            tickers: {
-              [symbol]: {
-                price: state.price,
-                change24h: state.change24h,
-                updatedAt: state.updatedAt,
-                provider: 'tradingview_fx',
-              },
+    // Broadcast BOTH 1m and 5m updates; bypass the 220ms throttle immediately whenever a bar
+    // rolls over, opens with a true gap-up/gap-down open, or finalizes the previous candle.
+    const prevSent = lastWsBroadcastAt[symbol] ?? 0;
+    const isUrgent = rolledOver || openChanged || prevBarChanged;
+    if (tvStreamBroadcastFn && !isInitialHistory && (isUrgent || nowMs - prevSent >= 220)) {
+      const arr15s = state.candles['15s'];
+      const arr1m = state.candles['1m'];
+      const arr5m = state.candles['5m'];
+      const bar15s = arr15s[arr15s.length - 1];
+      const bar1m = arr1m[arr1m.length - 1];
+      const bar5m = arr5m[arr5m.length - 1];
+      if (bar15s && bar1m && bar5m) {
+        lastWsBroadcastAt[symbol] = nowMs;
+        const prev15s = arr15s.length >= 2 ? arr15s[arr15s.length - 2] : undefined;
+        const prev1m = arr1m.length >= 2 ? arr1m[arr1m.length - 2] : undefined;
+        const prev5m = arr5m.length >= 2 ? arr5m[arr5m.length - 2] : undefined;
+        tvStreamBroadcastFn({
+          tickers: {
+            [symbol]: {
+              price: state.price,
+              change24h: state.change24h,
+              updatedAt: state.updatedAt,
+              provider: 'tradingview_fx',
             },
-            bars: {
-              [symbol]: {
-                '15s': bar15s,
-                '1m': bar1m,
-                '5m': bar5m,
-              },
+          },
+          bars: {
+            [symbol]: {
+              '15s': bar15s,
+              '1m': bar1m,
+              '5m': bar5m,
             },
-            serverTime: nowMs,
-          });
-        }
+          },
+          prevBars: {
+            [symbol]: {
+              ...(prev15s ? { '15s': prev15s } : {}),
+              ...(prev1m ? { '1m': prev1m } : {}),
+              ...(prev5m ? { '5m': prev5m } : {}),
+            },
+          },
+          serverTime: nowMs,
+        });
       }
     }
   }
@@ -1455,6 +1535,19 @@ export async function refreshRealForexHistory(
   return state.candles[interval];
 }
 
+export function getRealForexPrevBar(
+  symbol: RealMarketSymbol,
+  interval: Timeframe
+): Candle | null {
+  const state = fxStore[symbol];
+  if (interval === '15s' || interval === '1m' || interval === '5m') {
+    const arr = state.candles[interval];
+    return arr.length >= 2 ? arr[arr.length - 2] : null;
+  }
+  const extra = state.extraCandles[interval];
+  return extra && extra.length >= 2 ? extra[extra.length - 2] : null;
+}
+
 export function getRealForexLiveBar(
   symbol: RealMarketSymbol,
   interval: Timeframe
@@ -1694,6 +1787,7 @@ export async function pollRealForexMarkets(
   try {
     const tickersOut: Partial<Record<AssetSymbol, RealForexTicker>> = {};
     const barsOut: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>> = {};
+    const prevBarsOut: Partial<Record<AssetSymbol, Partial<Record<BaseTimeframe, Candle>>>> = {};
     const nowMs = Date.now();
 
     // Primary: single fast batch call to TradingView FX/OANDA Scanner with live bid/ask midpoint
@@ -1702,41 +1796,52 @@ export async function pollRealForexMarkets(
     const results = await Promise.all(
       REAL_MARKET_SYMBOLS.map(async (sym) => {
         const state = fxStore[sym];
-        const wsFresh = state.tvExactLoaded['1m'] && nowMs - state.lastTvWsAt['1m'] < 6_000;
+        const wsFresh = isTvStreamAuthoritative(state, nowMs);
         const tv = tvQuotes[sym];
 
-        // When exact TradingView FXCM WebSocket is live, never overwrite its exact OHLC bars/gaps
-        // with scanner ticks; only sync change24h metadata.
+        // When exact TradingView FXCM WebSocket is connected/live, never overwrite its exact
+        // OHLC bars/gaps with REST scanner ticks (which forge volume:0 flat bars at rollovers).
         if (wsFresh) {
           if (tv && Number.isFinite(tv.change24h)) {
             state.change24h = tv.change24h;
           }
-          const bar15s = state.candles['15s'][state.candles['15s'].length - 1];
-          const bar1m = state.candles['1m'][state.candles['1m'].length - 1];
-          const bar5m = state.candles['5m'][state.candles['5m'].length - 1];
+          const arr15s = state.candles['15s'];
+          const arr1m = state.candles['1m'];
+          const arr5m = state.candles['5m'];
+          const bar15s = arr15s[arr15s.length - 1];
+          const bar1m = arr1m[arr1m.length - 1];
+          const bar5m = arr5m[arr5m.length - 1];
+          const prev15s = arr15s.length >= 2 ? arr15s[arr15s.length - 2] : undefined;
+          const prev1m = arr1m.length >= 2 ? arr1m[arr1m.length - 2] : undefined;
+          const prev5m = arr5m.length >= 2 ? arr5m[arr5m.length - 2] : undefined;
           return {
             sym,
             bars: bar15s && bar1m && bar5m ? { '15s': bar15s, '1m': bar1m, '5m': bar5m } : null,
+            prevBars: {
+              ...(prev15s ? { '15s': prev15s } : {}),
+              ...(prev1m ? { '1m': prev1m } : {}),
+              ...(prev5m ? { '5m': prev5m } : {}),
+            },
           };
         }
 
         if (tv) {
           const bars = recordPriceTick(sym, tv.price, 'tradingview_fx', undefined, tv.change24h);
-          return { sym, bars };
+          return { sym, bars, prevBars: undefined };
         }
 
         const yahooSpot = await fetchYahooQuickSpot(sym);
         if (yahooSpot) {
           const bars = recordPriceTick(sym, yahooSpot.price, 'yahoo_fx', yahooSpot.prevClose);
-          return { sym, bars };
+          return { sym, bars, prevBars: undefined };
         }
 
         const binanceSpot = await fetchBinanceBookSpot(sym);
         if (binanceSpot !== null) {
           const bars = recordPriceTick(sym, binanceSpot, 'binance_fx');
-          return { sym, bars };
+          return { sym, bars, prevBars: undefined };
         }
-        return { sym, bars: null };
+        return { sym, bars: null, prevBars: undefined };
       })
     );
 
@@ -1761,6 +1866,9 @@ export async function pollRealForexMarkets(
       if (r.bars) {
         barsOut[r.sym] = r.bars;
       }
+      if (r.prevBars) {
+        prevBarsOut[r.sym] = r.prevBars;
+      }
     }
 
     lastFreshPollAt = Date.now();
@@ -1769,6 +1877,7 @@ export async function pollRealForexMarkets(
       onUpdate({
         tickers: tickersOut,
         bars: barsOut,
+        prevBars: prevBarsOut,
         serverTime: Date.now(),
       });
     }
@@ -1828,8 +1937,9 @@ export async function getRealForexLivePrice(
   forceFresh = false
 ): Promise<number> {
   const state = fxStore[symbol];
-  const ageMs = Date.now() - state.updatedAt;
-  const wsFresh = state.tvExactLoaded['1m'] && Date.now() - state.lastTvWsAt['1m'] < 3500;
+  const nowMs = Date.now();
+  const ageMs = nowMs - state.updatedAt;
+  const wsFresh = isTvStreamAuthoritative(state, nowMs);
   if (!wsFresh && (forceFresh || ageMs > 2500 || state.updatedAt === 0)) {
     const tvQuotes = await fetchTradingViewFxQuotes();
     const tv = tvQuotes[symbol];

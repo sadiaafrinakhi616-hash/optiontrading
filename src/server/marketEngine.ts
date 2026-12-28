@@ -107,6 +107,7 @@ const phaseSeeds: Record<AssetSymbol, number> = Object.fromEntries(
 type StreamListener = (payload: {
   tickers: Partial<Record<AssetSymbol, LiveTickerEntry>>;
   bars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>>;
+  prevBars?: Partial<Record<AssetSymbol, Partial<Record<BaseTimeframe, Candle>>>>;
   serverTime: number;
 }) => void;
 
@@ -971,6 +972,7 @@ export function applyExternalOtcTicks(
 export function broadcastExternalMarketUpdate(payload: {
   tickers: Partial<Record<AssetSymbol, LiveTickerEntry>>;
   bars: Partial<Record<AssetSymbol, Record<BaseTimeframe, Candle>>>;
+  prevBars?: Partial<Record<AssetSymbol, Partial<Record<BaseTimeframe, Candle>>>>;
   serverTime: number;
 }): void {
   for (const [symKey, ticker] of Object.entries(payload.tickers)) {

@@ -277,6 +277,7 @@ import {
   getRealForexCandles,
   getRealForexLiveBar,
   getRealForexLivePrice,
+  getRealForexPrevBar,
   initializeRealForexEngine,
   pollRealForexMarkets,
 } from './realForexEngine.ts';
@@ -3654,12 +3655,14 @@ export async function createBrokerApp(
     const interval: Timeframe = isValidTimeframe(intervalParam) ? intervalParam : '1m';
 
     let activeBar: Candle | null = null;
+    let activePrevBar: Candle | null = null;
     const allLiveTrades = getAllPlatformLiveActiveTrades();
     if (isValidAssetSymbol(symbolParam)) {
       if (isRealMarketSymbol(symbolParam)) {
         await ensureFreshRealForexQuotes(1000).catch(() => {});
         const realCandles = await getRealForexCandles(symbolParam, interval);
         activeBar = realCandles.length > 0 ? realCandles[realCandles.length - 1] : null;
+        activePrevBar = realCandles.length >= 2 ? realCandles[realCandles.length - 2] : null;
       } else {
         if (isServerless) {
           await ensureFreshRealForexQuotes(3000).catch(() => {});
@@ -3674,6 +3677,7 @@ export async function createBrokerApp(
     res.json({
       tickers: getCombinedMarketTickers(allLiveTrades),
       bar: activeBar,
+      prevBar: activePrevBar,
       symbol: isValidAssetSymbol(symbolParam) ? symbolParam : undefined,
       interval: isValidAssetSymbol(symbolParam) ? interval : undefined,
       otcControls: getOtcControls(),
@@ -3799,6 +3803,7 @@ export async function createBrokerApp(
       const data: {
         tickers: typeof payload.tickers;
         bar?: Candle;
+        prevBar?: Candle;
         symbol?: AssetSymbol;
         controlSig?: string;
         serverTime: number;
@@ -3812,9 +3817,14 @@ export async function createBrokerApp(
           activeInterval === '15s' || activeInterval === '1m' || activeInterval === '5m'
             ? baseBars[activeInterval]
             : undefined;
+        let prevBar: Candle | undefined =
+          activeInterval === '15s' || activeInterval === '1m' || activeInterval === '5m'
+            ? payload.prevBars?.[activeSymbol]?.[activeInterval]
+            : undefined;
         if (!bar) {
           if (isRealMarketSymbol(activeSymbol)) {
             bar = getRealForexLiveBar(activeSymbol, activeInterval) ?? undefined;
+            prevBar = getRealForexPrevBar(activeSymbol, activeInterval) ?? undefined;
           } else {
             const symTrades = getAllPlatformLiveActiveTrades().filter((t) => t.symbol === activeSymbol);
             const otcControl = getOtcControl(activeSymbol);
@@ -3841,9 +3851,14 @@ export async function createBrokerApp(
               }
             }
           }
+        } else if (!prevBar && isRealMarketSymbol(activeSymbol)) {
+          prevBar = getRealForexPrevBar(activeSymbol, activeInterval) ?? undefined;
         }
         data.symbol = activeSymbol;
         data.bar = bar;
+        if (prevBar) {
+          data.prevBar = prevBar;
+        }
         if (isOtcSymbol(activeSymbol)) {
           data.controlSig = buildOtcControlSignature(getOtcControl(activeSymbol));
         }

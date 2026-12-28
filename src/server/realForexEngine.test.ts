@@ -7,7 +7,7 @@ import {
   repairAndNormalizeRealCandles,
   resolveLiveFxSpotPrice,
 } from './realForexEngine.ts';
-import { mergeLiveTickIntoCandles, type Candle } from '../utils/candles.ts';
+import { mergeLiveTickIntoCandles, reconcileRealBarPair, type Candle } from '../utils/candles.ts';
 
 test('getFlatCandleRatio detects flat quote-only FX bars accurately', () => {
   const flat: Candle[] = [
@@ -125,3 +125,60 @@ test('mergePreservingCurrentLiveBar keeps accumulated live OHLC across history r
     volume: 9,
   });
 });
+
+test('reconcileRealBarPair patches finalized prevBar and replaces stale flat open with exact gap-up/gap-down bar', () => {
+  const tPrev = 1798453860;
+  const tCur = 1798453920;
+  const initial: Candle[] = [
+    { time: tPrev - 60, open: 174.069, high: 174.069, low: 174.039, close: 174.048, volume: 205 },
+    { time: tPrev, open: 174.089, high: 174.093, low: 174.078, close: 174.081, volume: 120 },
+    { time: tCur, open: 174.081, high: 174.081, low: 174.081, close: 174.081, volume: 0 },
+  ];
+
+  // TradingView sends finalized prevBar (updated close & low) + true gap-up current bar
+  const tvPrev: Candle = {
+    time: tPrev,
+    open: 174.089,
+    high: 174.093,
+    low: 174.076,
+    close: 174.083,
+    volume: 132,
+  };
+  const tvCur: Candle = {
+    time: tCur,
+    open: 174.085,
+    high: 174.091,
+    low: 174.085,
+    close: 174.091,
+    volume: 8,
+  };
+
+  const res = reconcileRealBarPair(initial, tvPrev, tvCur);
+  assert.equal(res.changed, true);
+  assert.equal(res.needsFullSync, true);
+  assert.equal(res.isNewCandle, false);
+  assert.deepEqual(res.candles[1], tvPrev);
+  assert.deepEqual(res.candles[2], tvCur);
+
+  // Repeating the identical update is a no-op (no unnecessary re-render)
+  const repeat = reconcileRealBarPair(res.candles, tvPrev, tvCur);
+  assert.equal(repeat.changed, false);
+  assert.equal(repeat.needsFullSync, false);
+
+  // Rollover with a real gap-down appends verbatim without overwriting open to prev.close
+  const tNext = tCur + 60;
+  const tvGapDown: Candle = {
+    time: tNext,
+    open: 174.082,
+    high: 174.084,
+    low: 174.079,
+    close: 174.080,
+    volume: 5,
+  };
+  const rollover = reconcileRealBarPair(res.candles, tvCur, tvGapDown);
+  assert.equal(rollover.changed, true);
+  assert.equal(rollover.isNewCandle, true);
+  assert.equal(rollover.needsFullSync, false);
+  assert.equal(rollover.candles[rollover.candles.length - 1].open, 174.082);
+});
+
