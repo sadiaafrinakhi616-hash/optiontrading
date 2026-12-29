@@ -218,7 +218,10 @@ async function supabaseRestFetch(
   try {
     const headers = new Headers(init.headers);
     headers.set('apikey', cfg.anonKey);
-    headers.set('Authorization', `Bearer ${cfg.anonKey}`);
+    // Modern sb_secret_* / sb_publishable_* keys are not JWTs; sending them as Bearer tokens causes 401.
+    if (!/^sb_(?:secret|publishable)_/i.test(cfg.anonKey)) {
+      headers.set('Authorization', `Bearer ${cfg.anonKey}`);
+    }
     if (!headers.has('Content-Type') && init.body) {
       headers.set('Content-Type', 'application/json');
     }

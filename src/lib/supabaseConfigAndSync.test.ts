@@ -52,7 +52,7 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
     'DROP FUNCTION IF EXISTS public.apply_wallet_delta_atomic(text, numeric, text, text, text)',
     'p_idempotency_key text DEFAULT NULL',
     'CREATE OR REPLACE FUNCTION public.sync_user_session_state_atomic(',
-    'ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;',
+    'ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;',
     'password_hash text NOT NULL DEFAULT \'\'',
     'AND jsonb_array_length(coalesce(v_profile.opened_trade_ids, \'[]\'::jsonb)) = 0',
     'AND NOT EXISTS (SELECT 1 FROM public.trades t WHERE t.user_id = v_target_user_id)',
@@ -70,14 +70,19 @@ test('supabase/setup.sql matches SUPABASE_SETUP_SQL in lockstep and includes ide
     'IF v_safe_delta < 0 AND (v_base + v_safe_delta) < -0.001 THEN',
     'CREATE OR REPLACE FUNCTION public.reconcile_user_balance_audit(',
     'CREATE OR REPLACE FUNCTION public.cleanup_stale_pending_trades(',
-    'ALTER TABLE public.opened_trades DISABLE ROW LEVEL SECURITY;',
-    'ALTER TABLE public.wallet_ledger DISABLE ROW LEVEL SECURITY;',
-    'GRANT EXECUTE ON FUNCTION public.reconcile_user_balance_audit(text, text) TO anon, authenticated, service_role;',
-    'GRANT EXECUTE ON FUNCTION public.cleanup_stale_pending_trades(text) TO anon, authenticated, service_role;',
+    'ALTER TABLE public.opened_trades ENABLE ROW LEVEL SECURITY;',
+    'ALTER TABLE public.wallet_ledger ENABLE ROW LEVEL SECURITY;',
+    'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;',
+    'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, anon, authenticated;',
+    'GRANT EXECUTE ON FUNCTION public.reconcile_user_balance_audit(text, text) TO service_role;',
+    'GRANT EXECUTE ON FUNCTION public.cleanup_stale_pending_trades(text) TO service_role;',
+    'SET search_path = public',
   ];
   for (const token of requiredTokens) {
     assert.ok(fileSql.includes(token), `Missing expected SQL token: ${token}`);
   }
+  assert.ok(!fileSql.includes('DISABLE ROW LEVEL SECURITY'), 'setup.sql must never disable RLS');
+  assert.ok(!fileSql.includes('TO anon, authenticated'), 'setup.sql must never grant public anon/authenticated access');
 });
 
 test('extractAdminHashFromSettingsRow and extractAdminHashFromRestRow read primary column and fallback JSON fields cleanly', () => {

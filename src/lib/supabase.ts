@@ -347,6 +347,7 @@ END $$;
 CREATE OR REPLACE FUNCTION public.prevent_immutable_row_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 BEGIN
   IF TG_TABLE_NAME = 'wallet_ledger' THEN
@@ -1628,31 +1629,44 @@ DELETE FROM public.daily_balances WHERE user_id = '__connection_probe__';
 DELETE FROM public.leaderboard_daily WHERE user_id = '__connection_probe__';
 DELETE FROM public.profiles WHERE id = '__connection_probe__';
 
--- 11. Disable RLS and grant explicit permissions for seamless client + admin operation
-ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.trades DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.opened_trades DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.wallet_ledger DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.daily_balances DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.leaderboard_daily DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.platform_settings DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.payment_methods DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.wallet_requests DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.notifications DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.bonus_codes DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.affiliates DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.affiliate_payouts DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.affiliate_attributions DISABLE ROW LEVEL SECURITY;
+-- 11. Enable Row-Level Security (RLS) and restrict tables & SECURITY DEFINER RPCs to service_role only
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.trades ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.opened_trades ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_balances ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.leaderboard_daily ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.platform_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.payment_methods ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bonus_codes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.affiliates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.affiliate_payouts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.affiliate_attributions ENABLE ROW LEVEL SECURITY;
 
-GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.open_live_trade_atomic(text, numeric, text, text, text, numeric, text, jsonb) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.settle_trade_atomic(text, text, text, text, text, text, text, text, numeric, numeric, numeric, numeric, bigint, bigint, bigint, numeric, boolean) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.apply_wallet_delta_atomic(text, numeric, text, text, text, text) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.sync_user_session_state_atomic(text, text, text, text, text, numeric, jsonb, jsonb, bigint, bigint) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.reconcile_user_balance_audit(text, text) TO anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.cleanup_stale_pending_trades(text) TO anon, authenticated, service_role;
+-- Default-deny for anon/authenticated: all DB access goes through the backend server using service_role
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, anon, authenticated;
+
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;
+GRANT EXECUTE ON FUNCTION public.open_live_trade_atomic(text, numeric, text, text, text, numeric, text, jsonb) TO service_role;
+GRANT EXECUTE ON FUNCTION public.settle_trade_atomic(text, text, text, text, text, text, text, text, numeric, numeric, numeric, numeric, bigint, bigint, bigint, numeric, boolean) TO service_role;
+GRANT EXECUTE ON FUNCTION public.apply_wallet_delta_atomic(text, numeric, text, text, text, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.sync_user_session_state_atomic(text, text, text, text, text, numeric, jsonb, jsonb, bigint, bigint) TO service_role;
+GRANT EXECUTE ON FUNCTION public.reconcile_user_balance_audit(text, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.cleanup_stale_pending_trades(text) TO service_role;
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
 
 -- 12. Enable Supabase Realtime Publication
 DO $$
