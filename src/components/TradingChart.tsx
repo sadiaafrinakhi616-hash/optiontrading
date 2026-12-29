@@ -1742,6 +1742,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           }
           if (parsed.data.bar && Number.isFinite(parsed.data.bar.close) && parsed.data.bar.close > 0) {
             externalTargetPrice = parsed.data.bar.close;
+            lastRealBarWallAt = Date.now();
             pushLiveBarToSeries(parsed.data.bar, undefined, parsed.data.prevBar ?? undefined);
           }
         } catch {
@@ -1901,6 +1902,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             if (payload.symbol === selectedSymbol && payload.bar) {
               receivedStreamMessage = true;
               consecutiveErrors = 0;
+              lastRealBarWallAt = Date.now();
               pushLiveBarToSeries(payload.bar, payload.controlSig, payload.prevBar);
             }
           } catch {
@@ -1920,6 +1922,41 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       } catch {
         startServerlessLiveStream();
       }
+    }
+
+    let lastRealBarWallAt = 0;
+    let lastWatchdogResyncAt = 0;
+    let staleWatchdogTimerId: number | null = null;
+
+    if (isRealMarketSymbol(selectedSymbol)) {
+      const tfSec = getTimeframeSeconds(timeframe);
+      const maxBarLagSec = tfSec <= 60 ? 180 : tfSec <= 300 ? 600 : Math.max(tfSec * 2 + 120, 600);
+      staleWatchdogTimerId = window.setInterval(() => {
+        if (cancelled) return;
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        const nowWall = Date.now();
+        const serverNowMs = nowWall + clockOffsetRef.current;
+        if (!isForexMarketOpenUtc(serverNowMs).open) return;
+
+        const list = candlesRef.current;
+        const latestBar = list.length > 0 ? list[list.length - 1] : null;
+        const serverNowSec = Math.floor(serverNowMs / 1000);
+        const barTimeStale = Boolean(
+          latestBar && latestBar.time > 0 && serverNowSec - latestBar.time > maxBarLagSec
+        );
+        const silentMs = lastRealBarWallAt > 0 ? nowWall - lastRealBarWallAt : 0;
+        const streamSilent = lastRealBarWallAt > 0 && silentMs > 15_000;
+
+        if ((barTimeStale || streamSilent) && nowWall - lastWatchdogResyncAt > 12_000) {
+          lastWatchdogResyncAt = nowWall;
+          scheduleAtomicResync();
+          if (silentMs > 25_000 && eventSource) {
+            eventSource.close();
+            eventSource = null;
+            startServerlessLiveStream();
+          }
+        }
+      }, 5000);
     }
 
     const handleVisibilityChange = () => {
@@ -1969,6 +2006,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       }
       if (externalPollTimerId !== null) {
         window.clearInterval(externalPollTimerId);
+      }
+      if (staleWatchdogTimerId !== null) {
+        window.clearInterval(staleWatchdogTimerId);
       }
     };
   }, [selectedSymbol, timeframe, syncSeriesFullData]);

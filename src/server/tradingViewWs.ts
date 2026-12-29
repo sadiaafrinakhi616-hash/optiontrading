@@ -1,7 +1,9 @@
 import {
   ASSET_MAP,
   REAL_MARKET_SYMBOLS,
+  getTimeframeSeconds,
   getTradingViewInterval,
+  isForexMarketOpenUtc,
   type RealMarketSymbol,
   type Timeframe,
 } from '../shared/trading.ts';
@@ -10,13 +12,55 @@ import type { Candle } from '../utils/candles.ts';
 
 export const TV_FX_WS_URL = 'wss://data.tradingview.com/socket.io/websocket';
 
+export const TV_FX_PROVIDER_PREFIXES = [
+  'OANDA',
+  'FX_IDC',
+  'PEPPERSTONE',
+  'CAPITALCOM',
+  'FX',
+] as const;
+
+export type TvFxProviderPrefix = (typeof TV_FX_PROVIDER_PREFIXES)[number];
+
+export function buildTvProviderSymbol(
+  prefix: TvFxProviderPrefix,
+  symbol: RealMarketSymbol
+): string {
+  return `${prefix}:${symbol}`;
+}
+
 export const TV_FX_WS_SYMBOLS: Record<RealMarketSymbol, string> = {
-  EURUSD: 'FX:EURUSD',
-  GBPUSD: 'FX:GBPUSD',
-  USDJPY: 'FX:USDJPY',
-  EURJPY: 'FX:EURJPY',
-  CADJPY: 'FX:CADJPY',
+  EURUSD: buildTvProviderSymbol('OANDA', 'EURUSD'),
+  GBPUSD: buildTvProviderSymbol('OANDA', 'GBPUSD'),
+  USDJPY: buildTvProviderSymbol('OANDA', 'USDJPY'),
+  EURJPY: buildTvProviderSymbol('OANDA', 'EURJPY'),
+  CADJPY: buildTvProviderSymbol('OANDA', 'CADJPY'),
 };
+
+/**
+ * Maximum acceptable candle age (in seconds) before a live Forex feed is considered
+ * stale/frozen and automatic broker failover kicks in.
+ */
+export function getMaxStaleSecondsForInterval(intervalSec: number): number {
+  if (intervalSec <= 60) return 180;
+  if (intervalSec <= 300) return 600;
+  return Math.max(intervalSec * 2 + 120, 600);
+}
+
+/**
+ * Checks whether a candle timestamp is genuinely fresh relative to wall-clock UTC time.
+ */
+export function isTvBarFresh(
+  barTimeSec: number,
+  nowSec: number,
+  intervalSec: number
+): boolean {
+  if (!Number.isFinite(barTimeSec) || barTimeSec <= 0) return false;
+  if (!Number.isFinite(nowSec) || nowSec <= 0) return false;
+  const ageSec = nowSec - barTimeSec;
+  if (ageSec < -120) return false;
+  return ageSec <= getMaxStaleSecondsForInterval(intervalSec);
+}
 
 export function encodeTvFrame(payload: string | Record<string, unknown>): string {
   const s = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -195,27 +239,58 @@ export type TvStreamBarsCallback = (
   symbol: RealMarketSymbol,
   interval: '1m' | '5m',
   bars: Candle[],
-  isInitialHistory: boolean
+  isInitialHistory: boolean,
+  sourceTvSymbol?: string
 ) => void;
 
 interface SessionMeta {
   symbol: RealMarketSymbol;
   interval: '1m' | '5m';
+  tvSymbol: string;
+  providerIdx: number;
   receivedInitial: boolean;
 }
 
+interface SymbolStreamState {
+  providerIdx: number;
+  lastBarTimeSec: Record<'1m' | '5m', number>;
+  lastMessageAt: number;
+  lastRotateAt: number;
+  initialResolved: boolean;
+  sessionIds: Partial<Record<'1m' | '5m', string>>;
+  sessionSeq: number;
+}
+
+function createSymbolStreamState(): SymbolStreamState {
+  return {
+    providerIdx: 0,
+    lastBarTimeSec: { '1m': 0, '5m': 0 },
+    lastMessageAt: 0,
+    lastRotateAt: 0,
+    initialResolved: false,
+    sessionIds: {},
+    sessionSeq: 0,
+  };
+}
+
 /**
- * Persistent single-connection TradingView FXCM WebSocket stream covering
+ * Persistent single-connection TradingView FX WebSocket stream covering
  * EURUSD, GBPUSD, USDJPY, EURJPY, CADJPY across both 1m and 5m exact OHLC bars.
+ * Automatically detects stale/frozen broker feeds (like an FXCM outage) and hot-rotates
+ * affected symbols across OANDA -> FX_IDC -> PEPPERSTONE -> CAPITALCOM -> FX.
  */
 export class TradingViewFxStream {
   private ws: WebSocket | null = null;
   private sessions = new Map<string, SessionMeta>();
+  private symbolStates = Object.fromEntries(
+    REAL_MARKET_SYMBOLS.map((sym) => [sym, createSymbolStreamState()] as const)
+  ) as Record<RealMarketSymbol, SymbolStreamState>;
   private running = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private lastMessageAt = 0;
+  private socketConnNonce = '';
   private onBars: TvStreamBarsCallback;
   private initialWaiters: Array<() => void> = [];
   private initialResolvedCount = 0;
@@ -224,17 +299,41 @@ export class TradingViewFxStream {
     this.onBars = onBars;
   }
 
+  public getActiveTvSymbol(symbol: RealMarketSymbol): string {
+    const st = this.symbolStates[symbol];
+    const prefix = TV_FX_PROVIDER_PREFIXES[st?.providerIdx ?? 0] ?? 'OANDA';
+    return buildTvProviderSymbol(prefix, symbol);
+  }
+
   public start(): void {
     if (this.running) return;
     this.running = true;
     this.connect();
     this.watchdogTimer = setInterval(() => {
       if (!this.running) return;
-      if (this.ws && Date.now() - this.lastMessageAt > 45_000) {
+      const nowMs = Date.now();
+      if (this.ws && nowMs - this.lastMessageAt > 45_000) {
         this.safeCloseSocket();
         this.scheduleReconnect();
+        return;
       }
-    }, 15_000);
+      if (!this.isConnected() || !isForexMarketOpenUtc(nowMs).open) {
+        return;
+      }
+      const nowSec = Math.floor(nowMs / 1000);
+      for (const sym of REAL_MARKET_SYMBOLS) {
+        const st = this.symbolStates[sym];
+        const barTime1m = st.lastBarTimeSec['1m'];
+        const barStale = barTime1m > 0 && !isTvBarFresh(barTime1m, nowSec, 60);
+        const silentTooLong = st.lastMessageAt > 0 && nowMs - st.lastMessageAt > 30_000;
+        const neverReceived = st.lastMessageAt === 0 && nowMs - this.lastMessageAt < 25_000 && st.lastRotateAt > 0
+          ? nowMs - st.lastRotateAt > 12_000
+          : false;
+        if (barStale || silentTooLong || neverReceived) {
+          this.rotateSymbolProvider(sym, nowMs);
+        }
+      }
+    }, 10_000);
     if (typeof this.watchdogTimer.unref === 'function') {
       this.watchdogTimer.unref();
     }
@@ -276,6 +375,16 @@ export class TradingViewFxStream {
     });
   }
 
+  private markSymbolInitialResolved(sym: RealMarketSymbol): void {
+    const st = this.symbolStates[sym];
+    if (st.initialResolved) return;
+    st.initialResolved = true;
+    this.initialResolvedCount += 1;
+    if (this.initialResolvedCount >= REAL_MARKET_SYMBOLS.length) {
+      this.resolveInitialWaiters();
+    }
+  }
+
   private resolveInitialWaiters(): void {
     const waiters = this.initialWaiters.splice(0);
     for (const w of waiters) w();
@@ -305,6 +414,80 @@ export class TradingViewFxStream {
     }
   }
 
+  private subscribeSymbol(socket: WebSocket, sym: RealMarketSymbol): void {
+    const st = this.symbolStates[sym];
+    const prefix = TV_FX_PROVIDER_PREFIXES[st.providerIdx] ?? 'OANDA';
+    const tvSym = buildTvProviderSymbol(prefix, sym);
+    const symPayload = JSON.stringify({ symbol: tvSym, adjustment: 'splits' });
+    const seq = ++st.sessionSeq;
+    const symKey = `${sym}_${seq}`;
+
+    // Delete any prior sessions for this symbol so stale broker frames stop cleanly.
+    const old1 = st.sessionIds['1m'];
+    const old5 = st.sessionIds['5m'];
+    if (old1) {
+      this.sessions.delete(old1);
+      try {
+        socket.send(encodeTvFrame({ m: 'chart_delete_session', p: [old1] }));
+      } catch {
+        // Ignore send error
+      }
+    }
+    if (old5) {
+      this.sessions.delete(old5);
+      try {
+        socket.send(encodeTvFrame({ m: 'chart_delete_session', p: [old5] }));
+      } catch {
+        // Ignore send error
+      }
+    }
+
+    const cs1 = `cs1_${this.socketConnNonce}_${symKey}`;
+    const cs5 = `cs5_${this.socketConnNonce}_${symKey}`;
+    st.sessionIds = { '1m': cs1, '5m': cs5 };
+    st.lastBarTimeSec = { '1m': 0, '5m': 0 };
+    st.lastMessageAt = 0;
+
+    this.sessions.set(cs1, {
+      symbol: sym,
+      interval: '1m',
+      tvSymbol: tvSym,
+      providerIdx: st.providerIdx,
+      receivedInitial: false,
+    });
+    socket.send(encodeTvFrame({ m: 'chart_create_session', p: [cs1, ''] }));
+    socket.send(encodeTvFrame({ m: 'resolve_symbol', p: [cs1, `sym1_${symKey}`, `=${symPayload}`] }));
+    socket.send(encodeTvFrame({ m: 'create_series', p: [cs1, 'sds_1', 's1', `sym1_${symKey}`, '1', 240] }));
+
+    this.sessions.set(cs5, {
+      symbol: sym,
+      interval: '5m',
+      tvSymbol: tvSym,
+      providerIdx: st.providerIdx,
+      receivedInitial: false,
+    });
+    socket.send(encodeTvFrame({ m: 'chart_create_session', p: [cs5, ''] }));
+    socket.send(encodeTvFrame({ m: 'resolve_symbol', p: [cs5, `sym5_${symKey}`, `=${symPayload}`] }));
+    socket.send(encodeTvFrame({ m: 'create_series', p: [cs5, 'sds_1', 's1', `sym5_${symKey}`, '5', 240] }));
+  }
+
+  private rotateSymbolProvider(sym: RealMarketSymbol, nowMs: number, force = false): void {
+    const socket = this.ws;
+    if (!socket || socket.readyState !== 1) return;
+    const st = this.symbolStates[sym];
+    if (!force && st.lastRotateAt > 0 && nowMs - st.lastRotateAt < 8_000) {
+      return;
+    }
+    st.lastRotateAt = nowMs;
+    st.providerIdx = (st.providerIdx + 1) % TV_FX_PROVIDER_PREFIXES.length;
+    try {
+      this.subscribeSymbol(socket, sym);
+    } catch {
+      this.safeCloseSocket();
+      this.scheduleReconnect();
+    }
+  }
+
   private connect(): void {
     this.safeCloseSocket();
     this.sessions.clear();
@@ -313,7 +496,7 @@ export class TradingViewFxStream {
 
     this.ws = socket;
     this.lastMessageAt = Date.now();
-    const randSuffix = Math.random().toString(36).slice(2, 8);
+    this.socketConnNonce = Math.random().toString(36).slice(2, 8);
 
     socket.onopen = () => {
       if (this.ws !== socket || !this.running) return;
@@ -321,22 +504,10 @@ export class TradingViewFxStream {
       this.lastMessageAt = Date.now();
       try {
         socket.send(encodeTvFrame({ m: 'set_auth_token', p: ['unauthorized_user_token'] }));
-        REAL_MARKET_SYMBOLS.forEach((sym, idx) => {
-          const tvSym = TV_FX_WS_SYMBOLS[sym];
-          const symPayload = JSON.stringify({ symbol: tvSym, adjustment: 'splits' });
-
-          const cs1 = `cs1_${randSuffix}_${idx}`;
-          this.sessions.set(cs1, { symbol: sym, interval: '1m', receivedInitial: false });
-          socket.send(encodeTvFrame({ m: 'chart_create_session', p: [cs1, ''] }));
-          socket.send(encodeTvFrame({ m: 'resolve_symbol', p: [cs1, `sym1_${idx}`, `=${symPayload}`] }));
-          socket.send(encodeTvFrame({ m: 'create_series', p: [cs1, 'sds_1', 's1', `sym1_${idx}`, '1', 240] }));
-
-          const cs5 = `cs5_${randSuffix}_${idx}`;
-          this.sessions.set(cs5, { symbol: sym, interval: '5m', receivedInitial: false });
-          socket.send(encodeTvFrame({ m: 'chart_create_session', p: [cs5, ''] }));
-          socket.send(encodeTvFrame({ m: 'resolve_symbol', p: [cs5, `sym5_${idx}`, `=${symPayload}`] }));
-          socket.send(encodeTvFrame({ m: 'create_series', p: [cs5, 'sds_1', 's1', `sym5_${idx}`, '5', 240] }));
-        });
+        for (const sym of REAL_MARKET_SYMBOLS) {
+          this.symbolStates[sym].lastRotateAt = Date.now();
+          this.subscribeSymbol(socket, sym);
+        }
       } catch {
         this.safeCloseSocket();
         this.scheduleReconnect();
@@ -345,7 +516,10 @@ export class TradingViewFxStream {
 
     socket.onmessage = (event) => {
       if (this.ws !== socket) return;
-      this.lastMessageAt = Date.now();
+      const nowMs = Date.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const marketOpen = isForexMarketOpenUtc(nowMs).open;
+      this.lastMessageAt = nowMs;
       const raw = typeof event.data === 'string' ? event.data : String(event.data ?? '');
       for (const frame of parseTvFrames(raw)) {
         if (frame.startsWith('~h~')) {
@@ -361,36 +535,61 @@ export class TradingViewFxStream {
             m?: string;
             p?: Array<unknown>;
           };
-          if ((msg.m !== 'timescale_update' && msg.m !== 'du') || !Array.isArray(msg.p)) {
-            continue;
-          }
+          if (!Array.isArray(msg.p)) continue;
           const sessionId = typeof msg.p[0] === 'string' ? msg.p[0] : '';
           const meta = this.sessions.get(sessionId);
           if (!meta) continue;
+
+          if (msg.m === 'series_error' || msg.m === 'symbol_error') {
+            this.rotateSymbolProvider(meta.symbol, nowMs, true);
+            continue;
+          }
+
+          if (msg.m !== 'timescale_update' && msg.m !== 'du') {
+            continue;
+          }
+
           const payloadObj = msg.p[1] as { sds_1?: { s?: Array<{ v?: unknown }> } } | undefined;
           const rawSeries = payloadObj?.sds_1?.s;
           if (!Array.isArray(rawSeries) || rawSeries.length === 0) continue;
 
           const decimals = ASSET_MAP[meta.symbol].decimals;
           const parsedBars: Candle[] = [];
+          let maxBarTime = 0;
           for (const item of rawSeries) {
             const bar = parseTvOhlcRow(item?.v, decimals);
-            if (bar) parsedBars.push(bar);
+            if (bar) {
+              parsedBars.push(bar);
+              if (bar.time > maxBarTime) maxBarTime = bar.time;
+            }
           }
           if (parsedBars.length === 0) continue;
 
+          const st = this.symbolStates[meta.symbol];
+          const intervalSec = meta.interval === '1m' ? 60 : 300;
+          const isFresh = !marketOpen || isTvBarFresh(maxBarTime, nowSec, intervalSec);
           const isInitial = !meta.receivedInitial;
+
           if (isInitial) {
             meta.receivedInitial = true;
-            if (meta.interval === '1m') {
-              this.initialResolvedCount += 1;
-              if (this.initialResolvedCount >= REAL_MARKET_SYMBOLS.length) {
-                this.resolveInitialWaiters();
-              }
-            }
           }
 
-          this.onBars(meta.symbol, meta.interval, parsedBars, isInitial);
+          if (!isFresh && marketOpen) {
+            // Broker feed returned stale/frozen bars while Forex is open — failover immediately.
+            this.rotateSymbolProvider(meta.symbol, nowMs, isInitial);
+            continue;
+          }
+
+          if (maxBarTime > st.lastBarTimeSec[meta.interval]) {
+            st.lastBarTimeSec[meta.interval] = maxBarTime;
+          }
+          st.lastMessageAt = nowMs;
+
+          if (meta.interval === '1m') {
+            this.markSymbolInitialResolved(meta.symbol);
+          }
+
+          this.onBars(meta.symbol, meta.interval, parsedBars, isInitial, meta.tvSymbol);
         } catch {
           // Ignore malformed non-series frame
         }
@@ -411,22 +610,21 @@ export class TradingViewFxStream {
   }
 }
 
-/**
- * One-shot TradingView FXCM historical snapshot over WebSocket for serverless
- * environments (or cold fetches when the persistent stream isn't open).
- */
-export async function fetchTradingViewHistorySnapshot(
-  symbol: RealMarketSymbol,
-  interval: Timeframe,
-  count = 240,
-  timeoutMs = 4200
+export interface TvHistorySnapshotResult {
+  bars: Candle[];
+  tvSymbol: string;
+}
+
+function fetchSingleTvProviderSnapshot(
+  tvSym: string,
+  tvInterval: string,
+  decimals: number,
+  count: number,
+  timeoutMs: number
 ): Promise<Candle[] | null> {
   const socket = createTvWebSocket();
-  if (!socket) return null;
+  if (!socket) return Promise.resolve(null);
 
-  const tvSym = TV_FX_WS_SYMBOLS[symbol];
-  const tvInterval = getTradingViewInterval(interval);
-  const decimals = ASSET_MAP[symbol].decimals;
   const sessionId = `snap_${Math.random().toString(36).slice(2, 8)}`;
 
   return new Promise<Candle[] | null>((resolve) => {
@@ -443,7 +641,7 @@ export async function fetchTradingViewHistorySnapshot(
       resolve(result);
     };
 
-    const timer = setTimeout(() => finish(null), timeoutMs);
+    const timer = setTimeout(() => finish(null), Math.max(400, timeoutMs));
     if (typeof timer.unref === 'function') timer.unref();
 
     socket.onopen = () => {
@@ -498,4 +696,69 @@ export async function fetchTradingViewHistorySnapshot(
     socket.onerror = () => finish(null);
     socket.onclose = () => finish(null);
   });
+}
+
+/**
+ * One-shot TradingView FX historical snapshot over WebSocket with automatic
+ * multi-provider failover (OANDA -> FX_IDC -> PEPPERSTONE -> CAPITALCOM -> FX).
+ * During open Forex market hours, skips frozen/stale providers immediately.
+ */
+export async function fetchTradingViewHistorySnapshotWithMeta(
+  symbol: RealMarketSymbol,
+  interval: Timeframe,
+  count = 240,
+  timeoutMs = 5500
+): Promise<TvHistorySnapshotResult | null> {
+  const tvInterval = getTradingViewInterval(interval);
+  const decimals = ASSET_MAP[symbol].decimals;
+  const intervalSec = getTimeframeSeconds(interval);
+  const startedAt = Date.now();
+  const marketOpen = isForexMarketOpenUtc(startedAt).open;
+
+  let bestFallback: TvHistorySnapshotResult | null = null;
+  let bestFallbackLastTime = 0;
+
+  for (const prefix of TV_FX_PROVIDER_PREFIXES) {
+    const elapsed = Date.now() - startedAt;
+    const remaining = timeoutMs - elapsed;
+    if (remaining <= 400) break;
+
+    const tvSym = buildTvProviderSymbol(prefix, symbol);
+    const attemptBudget = Math.min(2400, remaining);
+    const bars = await fetchSingleTvProviderSnapshot(
+      tvSym,
+      tvInterval,
+      decimals,
+      count,
+      attemptBudget
+    );
+    if (!bars || bars.length === 0) continue;
+
+    let maxTime = 0;
+    for (const b of bars) {
+      if (b.time > maxTime) maxTime = b.time;
+    }
+
+    if (maxTime > bestFallbackLastTime) {
+      bestFallbackLastTime = maxTime;
+      bestFallback = { bars, tvSymbol: tvSym };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!marketOpen || isTvBarFresh(maxTime, nowSec, intervalSec)) {
+      return { bars, tvSymbol: tvSym };
+    }
+  }
+
+  return bestFallback;
+}
+
+export async function fetchTradingViewHistorySnapshot(
+  symbol: RealMarketSymbol,
+  interval: Timeframe,
+  count = 240,
+  timeoutMs = 5500
+): Promise<Candle[] | null> {
+  const res = await fetchTradingViewHistorySnapshotWithMeta(symbol, interval, count, timeoutMs);
+  return res ? res.bars : null;
 }

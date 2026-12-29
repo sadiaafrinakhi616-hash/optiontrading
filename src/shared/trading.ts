@@ -204,7 +204,7 @@ export const ASSETS: readonly AssetConfig[] = [
     sourceKind: 'LIVE_FX',
     basePrice: 1.09221,
     initialChange24h: -0.18,
-    tradingViewSymbol: 'FX:EURUSD',
+    tradingViewSymbol: 'OANDA:EURUSD',
   },
   {
     symbol: 'GBPUSD',
@@ -218,7 +218,7 @@ export const ASSETS: readonly AssetConfig[] = [
     sourceKind: 'LIVE_FX',
     basePrice: 1.30861,
     initialChange24h: -0.15,
-    tradingViewSymbol: 'FX:GBPUSD',
+    tradingViewSymbol: 'OANDA:GBPUSD',
   },
   {
     symbol: 'USDJPY',
@@ -232,7 +232,7 @@ export const ASSETS: readonly AssetConfig[] = [
     sourceKind: 'LIVE_FX',
     basePrice: 159.713,
     initialChange24h: 0.12,
-    tradingViewSymbol: 'FX:USDJPY',
+    tradingViewSymbol: 'OANDA:USDJPY',
   },
   {
     symbol: 'EURJPY',
@@ -246,7 +246,7 @@ export const ASSETS: readonly AssetConfig[] = [
     sourceKind: 'LIVE_FX',
     basePrice: 174.444,
     initialChange24h: -0.09,
-    tradingViewSymbol: 'FX:EURJPY',
+    tradingViewSymbol: 'OANDA:EURJPY',
   },
   {
     symbol: 'CADJPY',
@@ -260,7 +260,7 @@ export const ASSETS: readonly AssetConfig[] = [
     sourceKind: 'LIVE_FX',
     basePrice: 111.965,
     initialChange24h: 0.11,
-    tradingViewSymbol: 'FX:CADJPY',
+    tradingViewSymbol: 'OANDA:CADJPY',
   },
 ] as const;
 
@@ -327,11 +327,11 @@ export function isForexMarketOpenUtc(nowMs: number = Date.now()): {
 }
 
 const TRADINGVIEW_SYMBOL_ALLOWLIST: Record<RealMarketSymbol, string> = {
-  EURUSD: 'FX:EURUSD',
-  GBPUSD: 'FX:GBPUSD',
-  USDJPY: 'FX:USDJPY',
-  EURJPY: 'FX:EURJPY',
-  CADJPY: 'FX:CADJPY',
+  EURUSD: 'OANDA:EURUSD',
+  GBPUSD: 'OANDA:GBPUSD',
+  USDJPY: 'OANDA:USDJPY',
+  EURJPY: 'OANDA:EURJPY',
+  CADJPY: 'OANDA:CADJPY',
 };
 
 export function getTradingViewSymbol(symbol: AssetSymbol): string | null {

@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  TV_FX_PROVIDER_PREFIXES,
+  TV_FX_WS_SYMBOLS,
+  buildTvProviderSymbol,
   encodeTvFrame,
+  getMaxStaleSecondsForInterval,
+  isTvBarFresh,
   mergeExactRealOhlcBars,
   normalizeExactRealOhlcBars,
   parseTvFrames,
   parseTvOhlcRow,
 } from './tradingViewWs.ts';
+import { getTradingViewSymbol } from '../shared/trading.ts';
 import { mergeCandleBar, type Candle } from '../utils/candles.ts';
 
 test('encodeTvFrame and parseTvFrames round-trip multiple frames and heartbeats', () => {
@@ -86,4 +92,39 @@ test('mergeExactRealOhlcBars and mergeCandleBar preserve exact real FXCM bar fie
 
   const clientNext = mergeCandleBar(clientSame, incoming[1], { enforceContinuousOpen: false });
   assert.equal(clientNext[2].open, 1.27663); // real gap-up preserved on client too
+});
+
+test('TV provider priority prefers live interbank OANDA and includes full failover chain', () => {
+  assert.deepEqual(TV_FX_PROVIDER_PREFIXES, [
+    'OANDA',
+    'FX_IDC',
+    'PEPPERSTONE',
+    'CAPITALCOM',
+    'FX',
+  ]);
+  assert.equal(buildTvProviderSymbol('OANDA', 'EURUSD'), 'OANDA:EURUSD');
+  assert.equal(buildTvProviderSymbol('FX_IDC', 'CADJPY'), 'FX_IDC:CADJPY');
+  assert.equal(TV_FX_WS_SYMBOLS.EURUSD, 'OANDA:EURUSD');
+  assert.equal(getTradingViewSymbol('EURUSD'), 'OANDA:EURUSD');
+  assert.equal(getTradingViewSymbol('GBPUSD'), 'OANDA:GBPUSD');
+});
+
+test('isTvBarFresh accepts live bars and rejects frozen multi-hour stale broker feeds', () => {
+  const nowSec = 1798559243; // 2026-12-29T15:47:23Z
+  // 1m bar from 45s ago is fresh
+  assert.equal(isTvBarFresh(nowSec - 45, nowSec, 60), true);
+  // 1m bar at exact 180s boundary is still fresh
+  assert.equal(isTvBarFresh(nowSec - 180, nowSec, 60), true);
+  // 1m bar from 181s ago is stale and triggers broker rotation
+  assert.equal(isTvBarFresh(nowSec - 181, nowSec, 60), false);
+  // Frozen FXCM bar from 8.3 hours earlier (2026-12-29T07:28:00Z) MUST be rejected
+  assert.equal(isTvBarFresh(1798529280, nowSec, 60), false);
+  assert.equal(isTvBarFresh(1798529280, nowSec, 300), false);
+  // Invalid or zero timestamps rejected
+  assert.equal(isTvBarFresh(0, nowSec, 60), false);
+  assert.equal(isTvBarFresh(Number.NaN, nowSec, 60), false);
+  // Threshold scales for higher timeframes
+  assert.equal(getMaxStaleSecondsForInterval(60), 180);
+  assert.equal(getMaxStaleSecondsForInterval(300), 600);
+  assert.equal(getMaxStaleSecondsForInterval(3600), 7320);
 });
