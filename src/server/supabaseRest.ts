@@ -151,20 +151,29 @@ export function runWithSupabaseRequestConfig<T>(
   return supabaseRequestContext.run(cfg, fn);
 }
 
+function cleanEnvSecret(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function getServerSupabaseConfig(): { url: string; anonKey: string; configured: boolean } {
-  const envUrl = (
+  const envUrl = cleanEnvSecret(
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
     ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  const envKey = (
+  ).replace(/\/+$/, '');
+  const envKey = cleanEnvSecret(
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
     process.env.VITE_SUPABASE_ANON_KEY ||
     ''
-  ).trim();
+  );
   const reqCfg = supabaseRequestContext.getStore();
   const url = envUrl || reqCfg?.url || DEFAULT_SUPABASE_URL;
   const anonKey = envKey || reqCfg?.anonKey || '';
@@ -2120,7 +2129,27 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
       supabaseRestFetch(`wallet_requests?select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=200`),
     ]);
     if ((!profilesRes || !profilesRes.ok) && (!walletsRes || !walletsRes.ok)) {
+      const cfg = getServerSupabaseConfig();
+      const keyKind = /^sb_secret_/i.test(cfg.anonKey)
+        ? 'sb_secret'
+        : /^sb_publishable_/i.test(cfg.anonKey)
+          ? 'sb_publishable'
+          : cfg.anonKey.startsWith('eyJ')
+            ? 'jwt'
+            : 'unknown';
+      const detail = profilesRes
+        ? await profilesRes.clone().text().catch(() => '')
+        : 'no-response';
+      console.warn(
+        `[supabaseRest] admin profiles fetch failed: status=${profilesRes?.status ?? 'none'} keyKind=${keyKind} detail=${detail.slice(0, 180)}`
+      );
       return null;
+    }
+    if (profilesRes && !profilesRes.ok) {
+      const detail = await profilesRes.clone().text().catch(() => '');
+      console.warn(
+        `[supabaseRest] profiles fetch returned ${profilesRes.status}: ${detail.slice(0, 180)}`
+      );
     }
     const users =
       profilesRes && profilesRes.ok

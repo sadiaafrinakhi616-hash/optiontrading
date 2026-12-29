@@ -2082,10 +2082,16 @@ export async function createBrokerApp(
         }
         reconcileMissingApprovedDepositBalances(store, () => saveState(store));
         if (!publicFresh) {
-          lastCloudHydrationAt = Date.now();
+          lastCloudHydrationAt =
+            cloudHydratedOnce || sbPaymentMethods !== null || sbPlatformSettings !== null
+              ? Date.now()
+              : Date.now() - (900_000 - 15_000);
         }
         if (!adminFresh) {
-          lastCloudAdminHydrationAt = Date.now();
+          lastCloudAdminHydrationAt =
+            sbAdminData !== null
+              ? Date.now()
+              : Date.now() - Math.max(0, adminMaxAge - 15_000);
         }
       } catch {
         // Non-fatal: continue with disk defaults if Firestore REST is unreachable
