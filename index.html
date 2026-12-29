@@ -151,136 +151,37 @@
         color: #f1f5f9;
         font-family: -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", "Segoe UI", Roboto, sans-serif;
       }
-      @keyframes zm-spin {
-        to { transform: rotate(360deg); }
-      }
-      #zm-boot-shell {
-        min-height: 100vh;
-        min-height: 100dvh;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 24px;
-        box-sizing: border-box;
-        background: radial-gradient(circle at 50% 35%, #111b24 0%, #0b0e11 65%, #050709 100%);
-      }
-      #zm-boot-card {
-        width: 100%;
-        max-width: 340px;
-        text-align: center;
-        padding: 28px 22px;
-        border-radius: 16px;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(13, 17, 23, 0.92);
-        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
-      }
-      #zm-boot-spinner {
-        width: 34px;
-        height: 34px;
-        margin: 0 auto 14px;
-        border-radius: 999px;
-        border: 3px solid rgba(0, 200, 83, 0.22);
-        border-top-color: #00e676;
-        animation: zm-spin 0.8s linear infinite;
-      }
-      #zm-boot-title {
-        font-size: 17px;
-        font-weight: 700;
-        color: #f8fafc;
-        margin: 0 0 6px;
-        letter-spacing: -0.01em;
-      }
-      #zm-boot-status {
-        font-size: 12.5px;
-        line-height: 1.5;
-        color: #94a3b8;
-        margin: 0;
-      }
-      #zm-boot-actions {
-        display: none;
-        margin-top: 16px;
-        gap: 8px;
-        justify-content: center;
-        flex-wrap: wrap;
-      }
-      .zm-boot-btn {
-        border: none;
-        border-radius: 10px;
-        padding: 9px 16px;
-        font-size: 12.5px;
-        font-weight: 700;
-        cursor: pointer;
-      }
-      .zm-boot-btn-primary {
-        background: #00e676;
-        color: #04130a;
-      }
-      .zm-boot-btn-secondary {
-        background: rgba(255, 255, 255, 0.1);
-        color: #f1f5f9;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-      }
     </style>
   </head>
   <body class="bg-[#0b0e11] text-[#f1f5f9] antialiased selection:bg-[#00c853]/30 selection:text-white" style="background-color:#0b0e11;color:#f1f5f9;">
-    <div id="root">
-      <div id="zm-boot-shell" role="status" aria-live="polite">
-        <div id="zm-boot-card">
-          <div id="zm-boot-spinner" aria-hidden="true"></div>
-          <p id="zm-boot-title">Zentra Market</p>
-          <p id="zm-boot-status">Loading trading platform...</p>
-          <div id="zm-boot-actions">
-            <button type="button" id="zm-boot-reload" class="zm-boot-btn zm-boot-btn-primary">Reload</button>
-            <button type="button" id="zm-boot-copy" class="zm-boot-btn zm-boot-btn-secondary">Copy Link</button>
-          </div>
-        </div>
-      </div>
-    </div>
+    <div id="root"></div>
     <script>
       (function () {
         var shown = false;
-        function showFallback(msg) {
+        function showFatalFallback(msg) {
           if (window.__ZM_APP_MOUNTED || shown) return;
+          var root = document.getElementById('root');
+          if (!root) return;
           shown = true;
-          var statusEl = document.getElementById('zm-boot-status');
-          var actionsEl = document.getElementById('zm-boot-actions');
-          var spinnerEl = document.getElementById('zm-boot-spinner');
-          if (spinnerEl) spinnerEl.style.display = 'none';
-          if (statusEl) statusEl.textContent = msg;
-          if (actionsEl) actionsEl.style.display = 'flex';
-        }
-        var reloadBtn = document.getElementById('zm-boot-reload');
-        if (reloadBtn) {
-          reloadBtn.addEventListener('click', function () {
+          root.innerHTML = '';
+          var wrap = document.createElement('div');
+          wrap.style.cssText = 'min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:#0b0e11;text-align:center;color:#f8fafc;';
+          var inner = document.createElement('div');
+          inner.style.cssText = 'max-width:320px;';
+          var p = document.createElement('p');
+          p.style.cssText = 'font-size:13px;line-height:1.5;color:#94a3b8;margin:0 0 16px;';
+          p.textContent = msg;
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Reload';
+          btn.style.cssText = 'border:none;border-radius:10px;padding:9px 18px;font-size:13px;font-weight:700;cursor:pointer;background:#00e676;color:#04130a;';
+          btn.addEventListener('click', function () {
             window.location.reload();
           });
-        }
-        var copyBtn = document.getElementById('zm-boot-copy');
-        if (copyBtn) {
-          copyBtn.addEventListener('click', function () {
-            var href = window.location.href;
-            var ok = false;
-            try {
-              if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(href).then(function () {
-                  copyBtn.textContent = 'Copied!';
-                }, function () {});
-                return;
-              }
-            } catch (e) {}
-            try {
-              var ta = document.createElement('textarea');
-              ta.value = href;
-              ta.setAttribute('readonly', '');
-              ta.style.position = 'fixed';
-              ta.style.left = '-9999px';
-              document.body.appendChild(ta);
-              ta.select();
-              ok = document.execCommand && document.execCommand('copy');
-              document.body.removeChild(ta);
-            } catch (e) {}
-            copyBtn.textContent = ok ? 'Copied!' : 'Copy from address bar';
-          });
+          inner.appendChild(p);
+          inner.appendChild(btn);
+          wrap.appendChild(inner);
+          root.appendChild(wrap);
         }
         window.addEventListener('error', function (evt) {
           if (window.__ZM_APP_MOUNTED) return;
@@ -288,18 +189,13 @@
           if (target && target !== window && target.tagName && target.tagName.toUpperCase() !== 'SCRIPT') {
             return;
           }
-          showFallback('Could not finish loading on this browser. Tap Reload, or copy this link and open it in Safari or Chrome.');
+          showFatalFallback('Could not finish loading on this browser. Tap Reload, or open this link in Safari or Chrome.');
         }, true);
         window.addEventListener('unhandledrejection', function () {
           if (!window.__ZM_APP_MOUNTED) {
-            showFallback('Could not finish loading on this browser. Tap Reload, or copy this link and open it in Safari or Chrome.');
+            showFatalFallback('Could not finish loading on this browser. Tap Reload, or open this link in Safari or Chrome.');
           }
         });
-        window.setTimeout(function () {
-          if (!window.__ZM_APP_MOUNTED) {
-            showFallback('Taking longer than usual to load. Tap Reload, or copy this link and open it in Safari or Chrome.');
-          }
-        }, 15000);
       })();
     </script>
     <noscript>
