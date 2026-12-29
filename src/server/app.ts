@@ -259,6 +259,7 @@ import {
   getAdminOtcExposures,
   getCombinedMarketTickers,
   getEngineCandles,
+  getEngineCandlesPage,
   initializeMarketBooks,
   latestMarketPrices,
   refreshLiveFxAnchors,
@@ -275,6 +276,7 @@ import {
 import {
   ensureFreshRealForexQuotes,
   getRealForexCandles,
+  getRealForexCandlesPage,
   getRealForexLiveBar,
   getRealForexLivePrice,
   getRealForexPrevBar,
@@ -3908,6 +3910,12 @@ export async function createBrokerApp(
     maybeLazyStepMarkets();
     const symbolParam = req.query.symbol;
     const intervalParam = req.query.interval as Timeframe | undefined;
+    const rawLimit = Number(req.query.limit);
+    const rawBefore = Number(req.query.before);
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : undefined;
+    const before =
+      Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : undefined;
 
     if (!isValidAssetSymbol(symbolParam)) {
       res.status(400).json({ error: 'Invalid symbol parameter.' });
@@ -3919,16 +3927,17 @@ export async function createBrokerApp(
     const forexMarketStatus = isForexMarketOpenUtc();
 
     if (isRealMarketSymbol(symbolParam)) {
-      if (forexMarketStatus.open) {
+      if (forexMarketStatus.open && before === undefined) {
         await ensureFreshRealForexQuotes(1000).catch(() => {});
       }
-      const candles = await getRealForexCandles(symbolParam, interval);
+      const page = await getRealForexCandlesPage(symbolParam, interval, { limit, before });
       res.json({
         symbol: symbolParam,
         interval,
         source: 'live_fx',
         forexMarketStatus,
-        candles,
+        candles: page.candles,
+        hasMore: page.hasMore,
         streamSupported: !isServerless,
         serverTime: Date.now(),
       });
@@ -3939,7 +3948,10 @@ export async function createBrokerApp(
     // preventing the chart from rendering with defaults and changing shape right after refresh.
     await hydratePlatformFromCloud(false, { skipAdmin: true }).catch(() => {});
     const otcControl = getOtcControl(symbolParam);
-    const candles = getEngineCandles(symbolParam, interval, getAllPlatformLiveActiveTrades());
+    const page = getEngineCandlesPage(symbolParam, interval, getAllPlatformLiveActiveTrades(), {
+      limit,
+      before,
+    });
     res.json({
       symbol: symbolParam,
       interval,
@@ -3947,7 +3959,8 @@ export async function createBrokerApp(
       control: otcControl,
       controlSig: buildOtcControlSignature(otcControl),
       forexMarketStatus,
-      candles,
+      candles: page.candles,
+      hasMore: page.hasMore,
       streamSupported: !isServerless,
       serverTime: Date.now(),
     });

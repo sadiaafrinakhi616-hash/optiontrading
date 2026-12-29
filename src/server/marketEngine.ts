@@ -32,7 +32,19 @@ import {
   roundToDecimals,
   summarizeOtcExposure,
 } from '../shared/otcEngine.ts';
-import { aggregateCandlesToInterval, mergeLiveTickIntoOtcCandles, type Candle } from '../utils/candles.ts';
+import {
+  DEFAULT_CHART_PAGE_LIMIT,
+  aggregateCandlesToInterval,
+  mergeCandleSeries,
+  mergeLiveTickIntoOtcCandles,
+  sliceCandlePage,
+  type Candle,
+} from '../utils/candles.ts';
+import {
+  getArchiveLimitForTimeframe,
+  loadSymbolCandleArchive,
+  saveSymbolCandleArchive,
+} from './candleArchive.ts';
 import { getOtcControl, getOtcControls } from './platformStore.ts';
 import { getRealForexTickers } from './realForexEngine.ts';
 import { getActiveExternalOtcPrice, isExternalOtcConfigured } from './otcExternalFeed.ts';
@@ -365,7 +377,7 @@ function sanitizeSavedCandles(raw: unknown, decimals: number): Candle[] {
       deduped.push(bar);
     }
   }
-  return deduped.slice(-260);
+  return deduped.slice(-getArchiveLimitForTimeframe('1m'));
 }
 
 function bridgeGapBarsIfNeeded(params: {
@@ -429,7 +441,13 @@ function bridgeGapBarsIfNeeded(params: {
     cursor = nextClose;
   }
 
-  return out.slice(-260);
+  const maxRetain =
+    intervalSeconds < 60
+      ? getArchiveLimitForTimeframe('15s')
+      : intervalSeconds >= 300
+        ? getArchiveLimitForTimeframe('5m')
+        : getArchiveLimitForTimeframe('1m');
+  return out.length > maxRetain ? out.slice(-maxRetain) : out;
 }
 
 export function serializeOtcMarketsSnapshot(nowMs = Date.now()): PersistedOtcMarketsFile {
@@ -446,9 +464,9 @@ export function serializeOtcMarketsSnapshot(nowMs = Date.now()): PersistedOtcMar
       change24h: latestTickers[sym]?.change24h ?? ASSET_MAP[sym].initialChange24h,
       updatedAt: latestTickers[sym]?.updatedAt ?? nowMs,
       candles: {
-        '15s': book['15s'].slice(-260),
-        '1m': book['1m'].slice(-260),
-        '5m': book['5m'].slice(-260),
+        '15s': book['15s'].slice(-getArchiveLimitForTimeframe('15s')),
+        '1m': book['1m'].slice(-getArchiveLimitForTimeframe('1m')),
+        '5m': book['5m'].slice(-getArchiveLimitForTimeframe('5m')),
       },
       smoothState: smoothStates[sym],
     };
@@ -585,8 +603,26 @@ export function loadOtcMarketsFromDisk(filePath = getDefaultOtcMarketsFile()): n
   }
 }
 
+let lastOtcArchiveFlushMs = 0;
+
+function flushOtcArchivesIfDue(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastOtcArchiveFlushMs < 20_000) return;
+  lastOtcArchiveFlushMs = now;
+  for (const sym of OTC_SYMBOLS) {
+    const book = candleStore[sym];
+    if (!book) continue;
+    saveSymbolCandleArchive(sym, {
+      '15s': book['15s'],
+      '1m': book['1m'],
+      '5m': book['5m'],
+    });
+  }
+}
+
 export function flushOtcMarketsToDisk(): void {
   saveOtcMarketsToDisk();
+  flushOtcArchivesIfDue(true);
 }
 
 export function initializeMarketBooks(): void {
@@ -597,7 +633,19 @@ export function initializeMarketBooks(): void {
       if (!candleStore[sym]) {
         createdMissing = true;
       }
-      ensureSymbolBook(sym);
+      const book = ensureSymbolBook(sym);
+      if (isOtcSymbol(sym)) {
+        const archived = loadSymbolCandleArchive(sym);
+        if (archived['15s']?.length) {
+          book['15s'] = mergeCandleSeries(archived['15s'], book['15s'], getArchiveLimitForTimeframe('15s'));
+        }
+        if (archived['1m']?.length) {
+          book['1m'] = mergeCandleSeries(archived['1m'], book['1m'], getArchiveLimitForTimeframe('1m'));
+        }
+        if (archived['5m']?.length) {
+          book['5m'] = mergeCandleSeries(archived['5m'], book['5m'], getArchiveLimitForTimeframe('5m'));
+        }
+      }
     }
     if (createdMissing || restored === 0) {
       saveOtcMarketsToDisk();
@@ -609,39 +657,72 @@ export function initializeMarketBooks(): void {
   }
 }
 
+const MIN_OTC_HISTORY_EPOCH_SEC = 1_577_836_800; // 2020-01-01T00:00:00Z
+
+export function getEngineCandlesPage(
+  symbol: AssetSymbol,
+  interval: Timeframe,
+  activeTrades: readonly ActiveTrade[] = [],
+  options?: { limit?: number; before?: number }
+): { candles: Candle[]; hasMore: boolean } {
+  const safeLimit =
+    typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.min(Math.floor(options.limit), 2000)
+      : DEFAULT_CHART_PAGE_LIMIT;
+  const beforeSec =
+    typeof options?.before === 'number' && Number.isFinite(options.before) && options.before > 0
+      ? Math.floor(options.before)
+      : null;
+
+  if (isOtcSymbol(symbol) && !isExternalOtcConfigured()) {
+    const control = getOtcControl(symbol);
+    const intervalSeconds = getTimeframeSeconds(interval);
+    const symTrades = activeTrades.filter((t) => t.symbol === symbol);
+    const targetNowMs =
+      beforeSec !== null ? Math.max(MIN_OTC_HISTORY_EPOCH_SEC * 1000, (beforeSec - intervalSeconds) * 1000) : Date.now();
+    const generated = buildDeterministicOtcCandles({
+      symbol,
+      timeframe: interval,
+      count: safeLimit + (beforeSec !== null ? 2 : 0),
+      nowMs: targetNowMs,
+      control,
+      activeTrades: beforeSec !== null ? [] : symTrades,
+    });
+    const filtered =
+      beforeSec !== null ? generated.filter((b) => b.time < beforeSec).slice(-safeLimit) : generated.slice(-safeLimit);
+    const last = filtered[filtered.length - 1];
+    if (beforeSec === null && last && Number.isFinite(last.close) && last.close > 0) {
+      latestMarketPrices[symbol] = last.close;
+    }
+    const oldestTime = filtered.length > 0 ? filtered[0].time : 0;
+    return {
+      candles: filtered,
+      hasMore: oldestTime > MIN_OTC_HISTORY_EPOCH_SEC,
+    };
+  }
+
+  const book = ensureSymbolBook(symbol);
+  let source: Candle[];
+  if (interval === '15s' || interval === '1m' || interval === '5m') {
+    source = book[interval];
+  } else {
+    const intervalSeconds = getTimeframeSeconds(interval);
+    source =
+      intervalSeconds < 60
+        ? book['15s']
+        : aggregateCandlesToInterval(intervalSeconds >= 300 ? book['5m'] : book['1m'], intervalSeconds);
+  }
+  return sliceCandlePage(source, { limit: safeLimit, before: beforeSec ?? undefined });
+}
+
 export function getEngineCandles(
   symbol: AssetSymbol,
   interval: Timeframe,
   activeTrades: readonly ActiveTrade[] = []
 ): Candle[] {
-  if (isOtcSymbol(symbol) && !isExternalOtcConfigured()) {
-    const control = getOtcControl(symbol);
-    const nowMs = Date.now();
-    const symTrades = activeTrades.filter((t) => t.symbol === symbol);
-    const candles = buildDeterministicOtcCandles({
-      symbol,
-      timeframe: interval,
-      count: 240,
-      nowMs,
-      control,
-      activeTrades: symTrades,
-    });
-    const last = candles[candles.length - 1];
-    if (last && Number.isFinite(last.close) && last.close > 0) {
-      latestMarketPrices[symbol] = last.close;
-    }
-    return candles;
-  }
-  const book = ensureSymbolBook(symbol);
-  if (interval === '15s' || interval === '1m' || interval === '5m') {
-    return book[interval].slice(-240);
-  }
-  const intervalSeconds = getTimeframeSeconds(interval);
-  if (intervalSeconds < 60) {
-    return book['15s'].slice(-240);
-  }
-  const source = intervalSeconds >= 300 ? book['5m'] : book['1m'];
-  return aggregateCandlesToInterval(source, intervalSeconds).slice(-240);
+  return getEngineCandlesPage(symbol, interval, activeTrades, {
+    limit: DEFAULT_CHART_PAGE_LIMIT,
+  }).candles;
 }
 
 export async function refreshLiveFxAnchors(): Promise<void> {
@@ -853,9 +934,12 @@ export function stepSimulatedMarkets(getAllActiveTrades: () => ActiveTrade[]): v
       decimals,
       maxWickExtension: maxWickExtension * 1.35,
     });
-    book['15s'] = m15.candles.slice(-260);
-    book['1m'] = m1.candles.slice(-260);
-    book['5m'] = m5.candles.slice(-260);
+    const max15 = getArchiveLimitForTimeframe('15s');
+    const max1m = getArchiveLimitForTimeframe('1m');
+    const max5m = getArchiveLimitForTimeframe('5m');
+    book['15s'] = m15.candles.length > max15 ? m15.candles.slice(-max15) : m15.candles;
+    book['1m'] = m1.candles.length > max1m ? m1.candles.slice(-max1m) : m1.candles;
+    book['5m'] = m5.candles.length > max5m ? m5.candles.slice(-max5m) : m5.candles;
 
     updatedBars[sym] = {
       '15s': m15.updatedBar,
@@ -866,6 +950,7 @@ export function stepSimulatedMarkets(getAllActiveTrades: () => ActiveTrade[]): v
 
   if (useExternal && nowMs - lastOtcDiskSaveMs >= 1500) {
     saveOtcMarketsToDisk();
+    flushOtcArchivesIfDue();
   }
 
   if (streamListeners.size > 0 && Object.keys(updatedBars).length > 0) {
@@ -938,9 +1023,12 @@ export function applyExternalOtcTicks(
       decimals,
       maxWickExtension: maxWickExtension * 1.35,
     });
-    book['15s'] = m15.candles.slice(-260);
-    book['1m'] = m1.candles.slice(-260);
-    book['5m'] = m5.candles.slice(-260);
+    const max15 = getArchiveLimitForTimeframe('15s');
+    const max1m = getArchiveLimitForTimeframe('1m');
+    const max5m = getArchiveLimitForTimeframe('5m');
+    book['15s'] = m15.candles.length > max15 ? m15.candles.slice(-max15) : m15.candles;
+    book['1m'] = m1.candles.length > max1m ? m1.candles.slice(-max1m) : m1.candles;
+    book['5m'] = m5.candles.length > max5m ? m5.candles.slice(-max5m) : m5.candles;
 
     updatedBars[sym] = {
       '15s': m15.updatedBar,
@@ -951,6 +1039,7 @@ export function applyExternalOtcTicks(
 
   if (Object.keys(updatedTickers).length > 0 && Date.now() - lastOtcDiskSaveMs >= 1500) {
     saveOtcMarketsToDisk();
+    flushOtcArchivesIfDue();
   }
 
   if (streamListeners.size > 0 && Object.keys(updatedTickers).length > 0) {

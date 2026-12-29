@@ -90,13 +90,16 @@ import {
   type ActiveDrawingPreview,
 } from '../utils/chartDrawingsPrimitive';
 import {
+  MAX_CLIENT_HISTORY_BARS,
   computeHeikenAshiCandles,
   computeNextHeikenAshiBar,
   mergeCandleBar,
+  mergeCandleSeries,
   reconcileRealBarPair,
   type Candle,
   type ChartStyle,
 } from '../utils/candles';
+import { readCachedCandles, writeCachedCandles } from '../utils/candleCache';
 import {
   formatTimeWithOffset,
   formatUtcOffsetTag,
@@ -274,6 +277,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const resyncInFlightRef = useRef(false);
   const lastResyncAtRef = useRef(0);
   const reloadCandlesRef = useRef<(() => void) | null>(null);
+  const hasMoreHistoryRef = useRef(false);
+  const loadingOlderHistoryRef = useRef(false);
+  const loadOlderCandlesRef = useRef<(() => void) | null>(null);
+  const lastCacheWriteAtRef = useRef(0);
 
   // Imperative HUD refs (updated in lockstep with Lightweight Charts canvas frame)
   const candleTimerBoxRef = useRef<HTMLDivElement | null>(null);
@@ -658,6 +665,16 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         Math.abs(nextOffset - savedZoomRef.current.rightOffset) >= 0.2
       ) {
         persistZoomState(nextSpacing, nextOffset);
+      }
+      // Quotex-style infinite scroll-back: silently load older candles when panning left near the edge.
+      if (
+        logicalRange &&
+        Number.isFinite(logicalRange.from) &&
+        logicalRange.from < 25 &&
+        hasMoreHistoryRef.current &&
+        !loadingOlderHistoryRef.current
+      ) {
+        loadOlderCandlesRef.current?.();
       }
       // Note: lightweight-charts already invalidates & redraws attached series primitives
       // natively on pan/zoom; avoid calling triggerPrimitiveSync() here to prevent double redraws.
@@ -1272,6 +1289,114 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     };
     reloadCandlesRef.current = scheduleAtomicResync;
 
+    let olderAbort: AbortController | null = null;
+    const loadOlderCandles = () => {
+      if (
+        cancelled ||
+        loadingOlderHistoryRef.current ||
+        !hasMoreHistoryRef.current ||
+        activeSymbolTfKeyRef.current !== expectedKey ||
+        loadedSymbolTfKeyRef.current !== expectedKey
+      ) {
+        return;
+      }
+      const current = candlesRef.current;
+      if (current.length === 0) return;
+      const oldestTime = current[0].time;
+      if (!Number.isFinite(oldestTime) || oldestTime <= 0) return;
+
+      loadingOlderHistoryRef.current = true;
+      const controller = new AbortController();
+      olderAbort = controller;
+      void fetch(
+        resolveApiUrl(
+          `/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}&before=${Math.floor(oldestTime)}&limit=360`
+        ),
+        { signal: controller.signal }
+      )
+        .then((res) =>
+          parseApiResponse<{
+            candles?: Candle[];
+            hasMore?: boolean;
+          }>(res, 'Failed to load older candles')
+        )
+        .then((parsed) => {
+          if (cancelled || !seriesRef.current || activeSymbolTfKeyRef.current !== expectedKey) return;
+          if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.candles)) {
+            return;
+          }
+          const incomingOlder = parsed.data.candles.filter((b) => b && b.time < oldestTime);
+          hasMoreHistoryRef.current = Boolean(parsed.data.hasMore) && incomingOlder.length > 0;
+          if (incomingOlder.length === 0) return;
+
+          const existing = candlesRef.current;
+          const merged = mergeCandleSeries(incomingOlder, existing, MAX_CLIENT_HISTORY_BARS);
+          const prependedCount = merged.length - existing.length;
+          if (prependedCount <= 0) return;
+
+          const chartNow = chartApiRef.current;
+          const prevRange = chartNow ? chartNow.timeScale().getVisibleLogicalRange() : null;
+          candlesRef.current = merged;
+          entriesPrimitiveRef.current?.updateProps(
+            { trades: activeTradesForSymbolRef.current, candles: merged, isLoading: false },
+            false
+          );
+          drawingsPrimitiveRef.current?.updateProps(
+            {
+              drawings: drawingsRef.current,
+              candles: merged,
+              symbol: selectedSymbol,
+              intervalSeconds: intervalSecondsRef.current,
+              isLoading: false,
+            },
+            false
+          );
+          suppressRangeEventsRef.current = true;
+          try {
+            syncSeriesFullData(seriesRef.current, seriesKindRef.current, merged);
+            if (
+              prevRange &&
+              Number.isFinite(prevRange.from) &&
+              Number.isFinite(prevRange.to) &&
+              chartNow
+            ) {
+              chartNow.timeScale().setVisibleLogicalRange({
+                from: prevRange.from + prependedCount,
+                to: prevRange.to + prependedCount,
+              });
+            }
+          } catch {
+            // Ignore transient detached chart state
+          } finally {
+            const token = ++rangeSuppressTokenRef.current;
+            if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+              window.requestAnimationFrame(() => {
+                if (rangeSuppressTokenRef.current === token) {
+                  suppressRangeEventsRef.current = false;
+                }
+              });
+            } else {
+              suppressRangeEventsRef.current = false;
+            }
+          }
+          setCandleCount(merged.length);
+          const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
+            ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
+            : timeframe;
+          void writeCachedCandles(selectedSymbol, cacheKey, merged);
+          entriesPrimitiveRef.current?.requestUpdate();
+          drawingsPrimitiveRef.current?.requestUpdate();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (olderAbort === controller) {
+            olderAbort = null;
+          }
+          loadingOlderHistoryRef.current = false;
+        });
+    };
+    loadOlderCandlesRef.current = loadOlderCandles;
+
     const pushLiveBarToSeries = (
       bar: Candle,
       incomingControlSig?: string,
@@ -1485,6 +1610,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             ?.timeScale()
             .scrollToPosition(savedZoomRef.current.rightOffset, false);
         }
+        const nowSave = Date.now();
+        if (nowSave - lastCacheWriteAtRef.current >= 10_000) {
+          lastCacheWriteAtRef.current = nowSave;
+          const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
+            ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
+            : timeframe;
+          void writeCachedCandles(selectedSymbol, cacheKey, nextCandles);
+        }
       }
 
       setLatestBar(mergedBar);
@@ -1498,7 +1631,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const applyLoadedCandles = (loaded: Candle[], options?: { preserveView?: boolean }) => {
       if (cancelled || !seriesRef.current || activeSymbolTfKeyRef.current !== expectedKey) return;
       const chartNow = chartApiRef.current;
-      const prevLen = candlesRef.current.length;
+      const existingBars = candlesRef.current;
+      const prevLen = existingBars.length;
       const prevRange =
         options?.preserveView && chartNow && prevLen > 0
           ? chartNow.timeScale().getVisibleLogicalRange()
@@ -1506,15 +1640,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const wasAtLiveEdge =
         !options?.preserveView || shouldAutoScrollToLiveCandle(prevRange?.to, prevLen);
 
-      candlesRef.current = loaded;
+      // On resyncs/reconnects, MERGE fresh candles onto existing history so older candles NEVER disappear.
+      const effectiveBars =
+        options?.preserveView && prevLen > 0
+          ? mergeCandleSeries(existingBars, loaded, MAX_CLIENT_HISTORY_BARS)
+          : loaded;
+
+      candlesRef.current = effectiveBars;
       entriesPrimitiveRef.current?.updateProps(
-        { trades: activeTradesForSymbolRef.current, candles: loaded, isLoading: false },
+        { trades: activeTradesForSymbolRef.current, candles: effectiveBars, isLoading: false },
         false
       );
       drawingsPrimitiveRef.current?.updateProps(
         {
           drawings: drawingsRef.current,
-          candles: loaded,
+          candles: effectiveBars,
           symbol: selectedSymbol,
           intervalSeconds: intervalSecondsRef.current,
           isLoading: false,
@@ -1523,7 +1663,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       );
       suppressRangeEventsRef.current = true;
       try {
-        syncSeriesFullData(seriesRef.current, seriesKindRef.current, loaded);
+        syncSeriesFullData(seriesRef.current, seriesKindRef.current, effectiveBars);
         chartNow?.priceScale('right').applyOptions({ autoScale: true });
         chartNow?.priceScale('right').setAutoScale(true);
 
@@ -1535,9 +1675,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           Number.isFinite(prevRange.from) &&
           Number.isFinite(prevRange.to) &&
           chartNow &&
-          loaded.length >= 10
+          effectiveBars.length >= 10
         ) {
-          const shift = loaded.length - prevLen;
+          const shift = effectiveBars.length - prevLen;
           chartNow.timeScale().setVisibleLogicalRange({
             from: prevRange.from + shift,
             to: prevRange.to + shift,
@@ -1548,7 +1688,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             isMobile
           );
           savedZoomRef.current = zoomState;
-          if (loaded.length >= 10) {
+          if (effectiveBars.length >= 10) {
             chartNow?.timeScale().applyOptions({
               barSpacing: zoomState.barSpacing,
               rightOffset: zoomState.rightOffset,
@@ -1575,11 +1715,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         }
       }
 
-      setCandleCount(loaded.length);
-      if (loaded.length > 0) {
-        const last = loaded[loaded.length - 1];
+      setCandleCount(effectiveBars.length);
+      if (effectiveBars.length > 0) {
+        const last = effectiveBars[effectiveBars.length - 1];
         setLatestBar(last);
         onLivePriceRef.current(selectedSymbol, last.close);
+        const nowSave = Date.now();
+        if (nowSave - lastCacheWriteAtRef.current >= 5_000) {
+          lastCacheWriteAtRef.current = nowSave;
+          const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
+            ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
+            : timeframe;
+          void writeCachedCandles(selectedSymbol, cacheKey, effectiveBars);
+        }
       }
       entriesPrimitiveRef.current?.requestUpdate();
       drawingsPrimitiveRef.current?.requestUpdate();
@@ -1600,15 +1748,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     async function loadInitialCandles() {
       setIsLoading(true);
       setHoveredBar(null);
+      hasMoreHistoryRef.current = false;
+      loadingOlderHistoryRef.current = false;
       const controller = new AbortController();
       loadAbort = controller;
       try {
+        const cachedPromise = readCachedCandles(selectedSymbol, timeframe).catch(() => [] as Candle[]);
         const res = await fetch(
           resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`),
           { signal: controller.signal }
         );
         const parsed = await parseApiResponse<{
           candles?: Candle[];
+          hasMore?: boolean;
           source?: 'otc' | 'live_fx';
           control?: OtcMarketControl;
           controlSig?: string;
@@ -1629,6 +1781,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
         if (parsed.ok && parsed.data && Array.isArray(parsed.data.candles) && parsed.data.candles.length > 0) {
           usedClientFallback = false;
+          hasMoreHistoryRef.current = Boolean(parsed.data.hasMore);
           if (isOtcSymbol(selectedSymbol)) {
             const serverCtrl = isValidOtcControl(parsed.data.control)
               ? parsed.data.control
@@ -1646,7 +1799,19 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             loadedOtcControlRef.current = null;
             loadedControlSigRef.current = null;
           }
-          applyLoadedCandles(parsed.data.candles);
+          const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
+            ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
+            : timeframe;
+          const cachedBars = isOtcSymbol(selectedSymbol)
+            ? await readCachedCandles(selectedSymbol, cacheKey).catch(() => [] as Candle[])
+            : await cachedPromise;
+          // Merge older locally-persisted candles behind fresh server history so refreshes never erase old data.
+          const mergedInitial =
+            cachedBars.length > 0
+              ? mergeCandleSeries(cachedBars, parsed.data.candles, MAX_CLIENT_HISTORY_BARS)
+              : parsed.data.candles;
+          applyLoadedCandles(mergedInitial);
+          void writeCachedCandles(selectedSymbol, cacheKey, mergedInitial);
           await waitOnePaintFrame();
           await waitOnePaintFrame();
           return;
@@ -1995,9 +2160,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         resyncAbort.abort();
         resyncAbort = null;
       }
+      if (olderAbort) {
+        olderAbort.abort();
+        olderAbort = null;
+      }
       if (reloadCandlesRef.current === scheduleAtomicResync) {
         reloadCandlesRef.current = null;
       }
+      if (loadOlderCandlesRef.current === loadOlderCandles) {
+        loadOlderCandlesRef.current = null;
+      }
+      loadingOlderHistoryRef.current = false;
       if (eventSource) {
         eventSource.close();
       }

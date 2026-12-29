@@ -109,6 +109,123 @@ export interface MergeCandleOptions {
   authoritative?: boolean;
 }
 
+export const DEFAULT_CHART_PAGE_LIMIT = 360;
+export const MAX_CLIENT_HISTORY_BARS = 20_000;
+
+/**
+ * Merge two sorted candle arrays without discarding older historical bars.
+ * Incoming bars take precedence on overlapping timestamps (so live OHLC, gaps,
+ * and broker corrections stay exact) while preserving all earlier history.
+ */
+export function mergeCandleSeries(
+  existing: readonly Candle[],
+  incoming: readonly Candle[],
+  maxBars = MAX_CLIENT_HISTORY_BARS
+): Candle[] {
+  if (existing.length === 0 && incoming.length === 0) return [];
+  const byTime = new Map<number, Candle>();
+  for (const b of existing) {
+    if (
+      !b ||
+      !Number.isFinite(b.time) ||
+      !Number.isFinite(b.open) ||
+      !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) ||
+      !Number.isFinite(b.close) ||
+      b.close <= 0
+    ) {
+      continue;
+    }
+    byTime.set(Math.floor(b.time), {
+      time: Math.floor(b.time),
+      open: b.open,
+      high: Math.max(b.high, b.open, b.close),
+      low: Math.min(b.low, b.open, b.close),
+      close: b.close,
+      volume: b.volume ?? 0,
+    });
+  }
+  for (const b of incoming) {
+    if (
+      !b ||
+      !Number.isFinite(b.time) ||
+      !Number.isFinite(b.open) ||
+      !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) ||
+      !Number.isFinite(b.close) ||
+      b.close <= 0
+    ) {
+      continue;
+    }
+    const t = Math.floor(b.time);
+    const prev = byTime.get(t);
+    const incomingVol = b.volume ?? 0;
+    const prevVol = prev?.volume ?? 0;
+    // Preserve authoritative bar with real tick volume over a quote-only volume:0 placeholder.
+    if (prev && prevVol > 0 && incomingVol === 0) {
+      continue;
+    }
+    byTime.set(t, {
+      time: t,
+      open: b.open,
+      high: Math.max(b.high, b.open, b.close),
+      low: Math.min(b.low, b.open, b.close),
+      close: b.close,
+      volume: incomingVol || prevVol,
+    });
+  }
+  const merged = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  return maxBars > 0 && merged.length > maxBars ? merged.slice(-maxBars) : merged;
+}
+
+/**
+ * Slice a candle array for initial load or Quotex-style lazy scroll-back pagination.
+ * When `before` is supplied, returns up to `limit` candles strictly older than `before`.
+ */
+export function sliceCandlePage(
+  allCandles: readonly Candle[],
+  options?: { limit?: number; before?: number }
+): { candles: Candle[]; hasMore: boolean } {
+  const safeLimit =
+    typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.min(Math.floor(options.limit), 2000)
+      : DEFAULT_CHART_PAGE_LIMIT;
+  const before =
+    typeof options?.before === 'number' && Number.isFinite(options.before) && options.before > 0
+      ? Math.floor(options.before)
+      : null;
+
+  if (allCandles.length === 0) {
+    return { candles: [], hasMore: false };
+  }
+
+  let endIdx = allCandles.length;
+  if (before !== null) {
+    // Binary search first candle with time >= before
+    let lo = 0;
+    let hi = allCandles.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (allCandles[mid].time < before) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    endIdx = lo;
+  }
+
+  if (endIdx <= 0) {
+    return { candles: [], hasMore: false };
+  }
+
+  const startIdx = Math.max(0, endIdx - safeLimit);
+  return {
+    candles: allCandles.slice(startIdx, endIdx),
+    hasMore: startIdx > 0,
+  };
+}
+
 function barsOhlcEqual(a: Candle, b: Candle): boolean {
   return (
     a.time === b.time &&
