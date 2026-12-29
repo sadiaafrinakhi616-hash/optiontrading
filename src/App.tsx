@@ -741,6 +741,7 @@ export default function App() {
   const lastQuotexCloudTotalsRef = useRef<Map<string, { trades: number; turnover: number }>>(new Map());
   const pendingLoginRememberMeRef = useRef<boolean>(true);
   const hasHydratedUserAccountRef = useRef(false);
+  const supabaseDirectReadBlockedRef = useRef(false);
   const silentGoogleReauthBusyRef = useRef(false);
   const staticHostDetectedRef = useRef(false);
   const [authMode, setAuthMode] = useState<AuthMode>(() => {
@@ -1068,8 +1069,8 @@ export default function App() {
 
   const applyInitialAccountHint = useCallback(
     (profile: UserProfile, state?: AccountState | null) => {
-      // When Supabase is configured, never flash stale server/localStorage balances before hydration finishes.
-      if (getSupabaseConfig().configured) {
+      // When Supabase is configured and browser direct reads are available, avoid flashing stale balances before hydration finishes.
+      if (getSupabaseConfig().configured && !supabaseDirectReadBlockedRef.current) {
         accountStateOwnerRef.current = profile.id;
         return;
       }
@@ -1444,9 +1445,13 @@ export default function App() {
       applyServerMetadataOnly(data);
       const currentUser = currentUserRef.current;
       const supabaseConfigured = getSupabaseConfig().configured;
-      // When Supabase is configured and a user session is active, Express must NEVER overwrite
-      // authoritative Supabase live_balance, trades, or leaderboard_daily.
-      if (supabaseConfigured && (currentUser || options?.preserveCloudHydratedState)) {
+      // When Supabase is configured and direct browser reads work, Express must not overwrite
+      // browser-hydrated live_balance. When RLS blocks browser anon reads, fall back to Express (service_role).
+      if (
+        supabaseConfigured &&
+        !supabaseDirectReadBlockedRef.current &&
+        (currentUser || options?.preserveCloudHydratedState)
+      ) {
         return;
       }
 
@@ -1517,10 +1522,23 @@ export default function App() {
               })
             : safeLeaderboard;
 
+          const resolvedLiveModeDemo =
+            supabaseDirectReadBlockedRef.current &&
+            demoLedgerRef.current.activeTrades.length === 0 &&
+            typeof data.demoBalance === 'number' &&
+            Number.isFinite(data.demoBalance)
+              ? data.demoBalance
+              : demoLedgerRef.current.demoBalance;
+          if (resolvedLiveModeDemo !== demoLedgerRef.current.demoBalance) {
+            demoLedgerRef.current = {
+              ...demoLedgerRef.current,
+              demoBalance: resolvedLiveModeDemo,
+            };
+          }
           const baseMerged: AccountState = {
             ...data,
             accountMode: 'LIVE',
-            demoBalance: demoLedgerRef.current.demoBalance,
+            demoBalance: resolvedLiveModeDemo,
             activeTrades: Array.isArray(data.activeTrades) ? data.activeTrades : prev.activeTrades,
             closedTrades: nextClosed,
             transactions: nextTransactions,
@@ -1558,19 +1576,33 @@ export default function App() {
         }
 
         const localDemo = demoLedgerRef.current;
+        const resolvedDemoBalance =
+          supabaseDirectReadBlockedRef.current &&
+          localDemo.activeTrades.length === 0 &&
+          typeof data.demoBalance === 'number' &&
+          Number.isFinite(data.demoBalance)
+            ? data.demoBalance
+            : localDemo.demoBalance;
+        if (resolvedDemoBalance !== localDemo.demoBalance) {
+          demoLedgerRef.current = {
+            ...localDemo,
+            demoBalance: resolvedDemoBalance,
+          };
+        }
         const reconciled: AccountState = {
           ...data,
           accountMode: 'DEMO',
-          demoBalance: localDemo.demoBalance,
-          balance: localDemo.demoBalance,
+          demoBalance: resolvedDemoBalance,
+          balance: resolvedDemoBalance,
           activeTrades: localDemo.activeTrades,
           closedTrades: localDemo.closedTrades,
           transactions: localDemo.transactions,
-          leaderboard: supabaseConfigured
-            ? []
-            : Array.isArray(data.leaderboard)
-              ? data.leaderboard
-              : prev.leaderboard,
+          leaderboard:
+            supabaseConfigured && !supabaseDirectReadBlockedRef.current
+              ? []
+              : Array.isArray(data.leaderboard)
+                ? data.leaderboard
+                : prev.leaderboard,
         };
         accountRef.current = reconciled;
         return reconciled;
@@ -1776,6 +1808,11 @@ export default function App() {
 
         const cloudAccount = fresh.snapshot.account;
         const cloudQuotexUser = fresh.snapshot.quotexUser;
+        if (cloudAccount) {
+          supabaseDirectReadBlockedRef.current = false;
+        } else {
+          supabaseDirectReadBlockedRef.current = true;
+        }
         let acceptedCloudProfile = true;
         if (cloudQuotexUser) {
           acceptedCloudProfile =
@@ -2084,11 +2121,11 @@ export default function App() {
         accountMode?: AccountMode;
         closedTradesCount?: number;
       }
-    ) => {
+    ): Promise<boolean> => {
       if (!profile.id || !profile.email) {
         switchDemoLedgerOwner(null);
         hasHydratedUserAccountRef.current = true;
-        return;
+        return true;
       }
       const hydrationEpoch = authRequestEpochRef.current;
       if (
@@ -2096,7 +2133,7 @@ export default function App() {
         readExplicitLogoutFlag() ||
         currentUserRef.current?.id !== profile.id
       ) {
-        return;
+        return true;
       }
       const hadSessionDemoLedger = demoLedgersByOwnerRef.current.has(profile.id);
       switchDemoLedgerOwner(profile.id);
@@ -2125,7 +2162,7 @@ export default function App() {
         ]);
 
         if (currentUserRef.current?.id !== profile.id) {
-          return;
+          return true;
         }
 
         // Guarantee brand-new users have an atomic Supabase profile row with demo_balance=10000 & live_balance=0
@@ -2140,13 +2177,13 @@ export default function App() {
             seedDemoBalance: demoLedgerRef.current.demoBalance,
           }).catch(() => null);
           if (currentUserRef.current?.id !== profile.id) {
-            return;
+            return true;
           }
           snapshot = await loadUserProfileSnapshotFromSupabase(profile.id, profile.email).catch(
             () => snapshot
           );
           if (currentUserRef.current?.id !== profile.id) {
-            return;
+            return true;
           }
         }
 
@@ -2265,7 +2302,7 @@ export default function App() {
             dayKey: getUtcDayKey(Date.now() + clockOffsetMsRef.current),
           }).catch(() => null);
           if (currentUserRef.current?.id !== profile.id) {
-            return;
+            return true;
           }
           if (refreshedAfterSettle) {
             snapshot = refreshedAfterSettle.snapshot;
@@ -2337,7 +2374,7 @@ export default function App() {
             onlyIfUntraded: true,
           }).catch(() => false);
           if (currentUserRef.current?.id !== profile.id) {
-            return;
+            return true;
           }
           if (synced) {
             const syncNow = Date.now();
@@ -2356,7 +2393,7 @@ export default function App() {
           readExplicitLogoutFlag() ||
           authRequestEpochRef.current !== hydrationEpoch
         ) {
-          return;
+          return true;
         }
 
         if (cloudProfile && cloudProfile.kycStatus === 'VERIFIED' && currentUserRef.current.kycStatus !== 'VERIFIED') {
@@ -2622,7 +2659,14 @@ export default function App() {
             accountRef.current = updated;
             return updated;
           });
+          supabaseDirectReadBlockedRef.current = false;
+          return true;
         }
+        if (isSupabaseConfigured && !cloudAccount) {
+          supabaseDirectReadBlockedRef.current = true;
+          return false;
+        }
+        return true;
       } finally {
         hasHydratedUserAccountRef.current = true;
       }
@@ -2786,7 +2830,7 @@ export default function App() {
               setUser(authData.user);
               try {
                 let hydrationFailed = false;
-                await withBootTimeout(
+                const hydratedFromBrowserCloud = await withBootTimeout(
                   hydrateUserFromSupabase(authData.user, {
                     liveBalance: authData.state?.liveBalance,
                     demoBalance: authData.state?.demoBalance,
@@ -2794,16 +2838,20 @@ export default function App() {
                     closedTradesCount: authData.state?.closedTrades?.length,
                   }).catch(() => {
                     hydrationFailed = true;
+                    return false;
                   }),
                   10000,
-                  undefined
+                  false
                 );
                 if (isBootstrapAborted()) {
                   return;
                 }
                 if (getSupabaseConfig().configured) {
-                  if (hydrationFailed && !quotexUserRef.current && authData.state) {
-                    applyAccountState(authData.state);
+                  if (!hydratedFromBrowserCloud && authData.state) {
+                    supabaseDirectReadBlockedRef.current = true;
+                    applyAccountState(authData.state, { authoritativeMutation: true });
+                  } else if (hydrationFailed && !quotexUserRef.current && authData.state) {
+                    applyAccountState(authData.state, { authoritativeMutation: true });
                     showToast('error', 'Could not reach Supabase balance. Showing server-confirmed balance.');
                   } else {
                     applyServerMetadataOnly(authData.state);
@@ -2871,7 +2919,7 @@ export default function App() {
                     }
                     setUser(googleParsed.data.user);
                     try {
-                      await hydrateUserFromSupabase(googleParsed.data.user, {
+                      const hydratedFromBrowserCloud = await hydrateUserFromSupabase(googleParsed.data.user, {
                         liveBalance: googleParsed.data.state?.liveBalance,
                         demoBalance: googleParsed.data.state?.demoBalance,
                         accountMode: googleParsed.data.state?.accountMode,
@@ -2881,10 +2929,10 @@ export default function App() {
                         return;
                       }
                       if (googleParsed.data.state) {
-                        if (getSupabaseConfig().configured) {
+                        if (getSupabaseConfig().configured && hydratedFromBrowserCloud) {
                           applyServerMetadataOnly(googleParsed.data.state);
                         } else {
-                          applyAccountState(googleParsed.data.state);
+                          applyAccountState(googleParsed.data.state, { authoritativeMutation: true });
                         }
                       }
                       restoredViaGoogle = true;
@@ -3047,7 +3095,11 @@ export default function App() {
         if (stateRes) {
           const parsed = await parseApiResponse<AccountState>(stateRes, 'Failed to refresh state.');
           if (parsed.ok && parsed.data) {
-            applyServerMetadataOnly(parsed.data);
+            if (supabaseDirectReadBlockedRef.current || !quotexUserRef.current) {
+              applyAccountState(parsed.data);
+            } else {
+              applyServerMetadataOnly(parsed.data);
+            }
           }
         }
         return;
@@ -5197,7 +5249,7 @@ export default function App() {
               });
               const parsed = await parseApiResponse<AccountState>(res, 'Failed to settle trades.');
               if (parsed.ok && parsed.data) {
-                if (getSupabaseConfig().configured) {
+                if (getSupabaseConfig().configured && !supabaseDirectReadBlockedRef.current) {
                   applyServerMetadataOnly(parsed.data);
                 } else {
                   applyAccountState(parsed.data, {
@@ -5433,7 +5485,7 @@ export default function App() {
       setUser(json.user);
       saveAccountIfRemembered(json.user, rememberMe);
       try {
-        await hydrateUserFromSupabase(json.user, {
+        const hydratedFromBrowserCloud = await hydrateUserFromSupabase(json.user, {
           liveBalance: json.state?.liveBalance,
           demoBalance: json.state?.demoBalance,
           accountMode: json.state?.accountMode,
@@ -5443,10 +5495,10 @@ export default function App() {
           return { otpRequired: false };
         }
         if (json.state) {
-          if (getSupabaseConfig().configured) {
+          if (getSupabaseConfig().configured && hydratedFromBrowserCloud) {
             applyServerMetadataOnly(json.state);
           } else {
-            applyAccountState(json.state);
+            applyAccountState(json.state, { authoritativeMutation: true });
           }
         }
       } finally {
@@ -5521,7 +5573,7 @@ export default function App() {
     setUser(json.user);
     saveAccountIfRemembered(json.user, pendingLoginRememberMeRef.current);
     try {
-      await hydrateUserFromSupabase(json.user, {
+      const hydratedFromBrowserCloud = await hydrateUserFromSupabase(json.user, {
         liveBalance: json.state?.liveBalance,
         demoBalance: json.state?.demoBalance,
         accountMode: json.state?.accountMode,
@@ -5531,10 +5583,10 @@ export default function App() {
         return;
       }
       if (json.state) {
-        if (getSupabaseConfig().configured) {
+        if (getSupabaseConfig().configured && hydratedFromBrowserCloud) {
           applyServerMetadataOnly(json.state);
         } else {
-          applyAccountState(json.state);
+          applyAccountState(json.state, { authoritativeMutation: true });
         }
       }
     } finally {
@@ -5708,7 +5760,7 @@ export default function App() {
       if (hasExplicitlyLoggedOutRef.current || authRequestEpochRef.current !== signupEpoch) {
         return;
       }
-      await hydrateUserFromSupabase(json.user, {
+      const hydratedFromBrowserCloud = await hydrateUserFromSupabase(json.user, {
         liveBalance: json.state?.liveBalance,
         demoBalance: json.state?.demoBalance,
         accountMode: json.state?.accountMode,
@@ -5718,10 +5770,10 @@ export default function App() {
         return;
       }
       if (json.state) {
-        if (getSupabaseConfig().configured) {
+        if (getSupabaseConfig().configured && hydratedFromBrowserCloud) {
           applyServerMetadataOnly(json.state);
         } else {
-          applyAccountState(json.state);
+          applyAccountState(json.state, { authoritativeMutation: true });
         }
       }
     } finally {
@@ -5857,7 +5909,7 @@ export default function App() {
     saveStoredReferralAttribution(null);
     setReferralAttribution(null);
     try {
-      await hydrateUserFromSupabase(json.user, {
+      const hydratedFromBrowserCloud = await hydrateUserFromSupabase(json.user, {
         liveBalance: json.state?.liveBalance,
         demoBalance: json.state?.demoBalance,
         accountMode: json.state?.accountMode,
@@ -5867,10 +5919,10 @@ export default function App() {
         return;
       }
       if (json.state) {
-        if (getSupabaseConfig().configured) {
+        if (getSupabaseConfig().configured && hydratedFromBrowserCloud) {
           applyServerMetadataOnly(json.state);
         } else {
-          applyAccountState(json.state);
+          applyAccountState(json.state, { authoritativeMutation: true });
         }
       }
     } finally {

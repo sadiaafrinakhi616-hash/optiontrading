@@ -864,7 +864,7 @@ export interface CloudTraderImportItem {
 
 export function restoreOrMergeCloudTraders(
   cloudUsers: CloudTraderImportItem[],
-  options: { allowMissingPasswordHash?: boolean } = {}
+  options: { allowMissingPasswordHash?: boolean; preferCloudAuthoritativeBalances?: boolean } = {}
 ): { added: number; updated: number } {
   let added = 0;
   let updated = 0;
@@ -1064,6 +1064,7 @@ export function restoreOrMergeCloudTraders(
 
     const cloudHasStrictlyMoreTrades = cloudLiveTradesCount > localLiveTradesCount;
     const cloudIsAuthoritativelyNewer =
+      Boolean(options.preferCloudAuthoritativeBalances) ||
       cloudHasStrictlyMoreTrades ||
       (cloudLedgerAt > localLedgerAt &&
         (typeof cu.liveTradesCount !== 'number' || cloudLiveTradesCount >= localLiveTradesCount));

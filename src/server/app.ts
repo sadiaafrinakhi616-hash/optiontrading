@@ -1639,9 +1639,14 @@ export async function createBrokerApp(
     const localHasMoreTradesAndNewer =
       localUpdatedAt > sbUpdatedAt &&
       user.account.live.closedTrades.length > sbSnapshot.liveClosedTrades.length;
+    const preferServerSupabase =
+      isServerSupabaseAdminConfigured() &&
+      !isUntradedZeroSbSnapshot &&
+      !localHasNewerPendingTrades;
     const shouldAdoptSbState =
       !isUntradedZeroSbSnapshot &&
-      (localUpdatedAt === 0 ||
+      (preferServerSupabase ||
+        localUpdatedAt === 0 ||
         sbUpdatedAt >= localUpdatedAt ||
         (sbHasTradesOrActivity && !localHasMoreTradesAndNewer && !localHasNewerPendingTrades));
 
@@ -2064,7 +2069,11 @@ export async function createBrokerApp(
                   demoBalance: Number(row.demo_balance ?? 10000),
                   liveBalance: Number(row.live_balance ?? 0),
                   activeMode: row.active_mode === 'LIVE' ? 'LIVE' : 'DEMO',
-                  ledgerUpdatedAt: Number(row.ledger_updated_at ?? 0) || undefined,
+                  ledgerUpdatedAt:
+                    (Number(row.ledger_updated_at ?? 0) ||
+                      (typeof row.updated_at === 'string' ? Date.parse(row.updated_at) : 0) ||
+                      0) ||
+                    undefined,
                   depositedMethodIds: Array.isArray(row.deposited_method_ids)
                     ? (row.deposited_method_ids as string[])
                     : [],
@@ -2074,7 +2083,10 @@ export async function createBrokerApp(
                     (Array.isArray(row.pending_live_trades) ? row.pending_live_trades.length : 0),
                   totalTurnover: Math.max(0, Number(row.total_turnover ?? 0) || 0),
                 })),
-              { allowMissingPasswordHash: true }
+              {
+                allowMissingPasswordHash: true,
+                preferCloudAuthoritativeBalances: isServerSupabaseAdminConfigured(),
+              }
             );
           }
           if (sbAdminData.walletRequests.length > 0) {

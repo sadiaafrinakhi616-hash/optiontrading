@@ -1083,8 +1083,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (data.withdrawals) setWithdrawals(data.withdrawals);
         if (data.traders) {
           const incomingTraders = data.traders;
+          const serverSyncedFromSupabase = Boolean(data.supabaseAdminSync?.syncReady);
           setTraders((prev) =>
-            prev.length === 0 ? incomingTraders : mergeTraderFromCloudEmail(prev, incomingTraders)
+            prev.length === 0 || serverSyncedFromSupabase
+              ? incomingTraders
+              : mergeTraderFromCloudEmail(prev, incomingTraders)
           );
         }
         if (Array.isArray(data.notifications) && data.notifications.length > 0) {
