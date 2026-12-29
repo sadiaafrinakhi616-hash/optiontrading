@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { shouldSkipHeavyWebGl } from '../shared/browserCompat';
 
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
@@ -36,6 +37,7 @@ export const ThreeTradingChartBackground: React.FC = () => {
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
+    if (shouldSkipHeavyWebGl()) return;
 
     const isSoftwareGl = detectSoftwareWebGl();
 

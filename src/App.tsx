@@ -25,6 +25,7 @@ import { LeaderboardView } from './components/LeaderboardView';
 import { onIdTokenChanged, signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { AuthView, type AuthMode } from './components/AuthView';
 import { LandingAuthPage } from './components/LandingAuthPage';
+import { InAppBrowserBanner } from './components/InAppBrowserBanner';
 import { Logo } from './components/Logo';
 import { ProfileView } from './components/ProfileView';
 import { AssetSelector, type TickerQuote } from './components/AssetSelector';
@@ -35,6 +36,7 @@ import {
 } from './firebase';
 import firebaseConfig from '../firebase-applet-config.json';
 import { parseFirebaseGoogleAuthError } from './shared/firebaseAuthHelpers';
+import { detectInAppBrowser } from './shared/browserCompat';
 import {
   decodePendingTradesJson,
   encodePendingTradesJson,
@@ -5731,6 +5733,12 @@ export default function App() {
   };
 
   const handleGoogleLogin = async (rememberMe: boolean) => {
+    const browserInfo = detectInAppBrowser();
+    if (browserInfo.isInApp) {
+      throw new Error(
+        `Google sign-in is blocked inside ${browserInfo.label || 'this in-app browser'}. Please log in with Email & Password here, or copy the link and open it in ${browserInfo.recommendedBrowser}.`
+      );
+    }
     let credential;
     try {
       credential = await signInWithPopup(auth, googleProvider);
@@ -7545,50 +7553,56 @@ export default function App() {
 
   if (isAffiliateRoute) {
     return (
-      <AffiliatePortal
-        user={user}
-        paymentMethods={paymentMethods}
-        subAffiliateCodeHint={subAffiliateCodeHint || undefined}
-        apiFetch={apiFetch}
-        onBackToApp={() => {
-          returnToAffiliateAfterAuthRef.current = false;
-          navigateToPath('/');
-        }}
-        onRequireAuth={(mode) => {
-          returnToAffiliateAfterAuthRef.current = true;
-          setAuthMode(mode);
-          setDemoAccessGranted(false);
-          navigateToPath('/');
-        }}
-        onPartnerStatusChange={setIsAffiliatePartner}
-      />
+      <>
+        <InAppBrowserBanner />
+        <AffiliatePortal
+          user={user}
+          paymentMethods={paymentMethods}
+          subAffiliateCodeHint={subAffiliateCodeHint || undefined}
+          apiFetch={apiFetch}
+          onBackToApp={() => {
+            returnToAffiliateAfterAuthRef.current = false;
+            navigateToPath('/');
+          }}
+          onRequireAuth={(mode) => {
+            returnToAffiliateAfterAuthRef.current = true;
+            setAuthMode(mode);
+            setDemoAccessGranted(false);
+            navigateToPath('/');
+          }}
+          onPartnerStatusChange={setIsAffiliatePartner}
+        />
+      </>
     );
   }
 
   if (!user && !demoAccessGranted) {
     return (
-      <LandingAuthPage
-        initialMode={authMode}
-        language={platformSettings.language}
-        savedAccounts={savedAccounts}
-        paymentMethods={paymentMethods}
-        topPayoutPercent={Math.max(92, ...Object.values(payouts))}
-        onChangeLanguage={(language) => updatePlatformSettings({ language })}
-        onEnterDemo={() => {
-          returnToAffiliateAfterAuthRef.current = false;
-          setDemoAccessGranted(true);
-          setActiveTab('trade');
-        }}
-        onLogin={handleLogin}
-        onVerifyLoginOtp={handleVerifyLoginOtp}
-        onResendLoginOtp={handleResendLoginOtp}
-        onGoogleLogin={handleGoogleLogin}
-        onRemoveSavedAccount={handleRemoveSavedAccount}
-        onSignup={handleSignup}
-        onRequestPasswordReset={handleRequestPasswordReset}
-        onVerifyPasswordReset={handleVerifyPasswordReset}
-        onOpenAffiliate={() => navigateToPath('/affiliate')}
-      />
+      <div className="min-h-[100dvh] w-full flex flex-col bg-[#04060b]">
+        <InAppBrowserBanner />
+        <LandingAuthPage
+          initialMode={authMode}
+          language={platformSettings.language}
+          savedAccounts={savedAccounts}
+          paymentMethods={paymentMethods}
+          topPayoutPercent={Math.max(92, ...Object.values(payouts))}
+          onChangeLanguage={(language) => updatePlatformSettings({ language })}
+          onEnterDemo={() => {
+            returnToAffiliateAfterAuthRef.current = false;
+            setDemoAccessGranted(true);
+            setActiveTab('trade');
+          }}
+          onLogin={handleLogin}
+          onVerifyLoginOtp={handleVerifyLoginOtp}
+          onResendLoginOtp={handleResendLoginOtp}
+          onGoogleLogin={handleGoogleLogin}
+          onRemoveSavedAccount={handleRemoveSavedAccount}
+          onSignup={handleSignup}
+          onRequestPasswordReset={handleRequestPasswordReset}
+          onVerifyPasswordReset={handleVerifyPasswordReset}
+          onOpenAffiliate={() => navigateToPath('/affiliate')}
+        />
+      </div>
     );
   }
 
@@ -7598,6 +7612,7 @@ export default function App() {
         activeTab === 'trade' ? 'overflow-hidden' : 'lg:overflow-hidden'
       }`}
     >
+      <InAppBrowserBanner />
       <TopBar
         accountMode={account.accountMode}
         balance={account.balance}

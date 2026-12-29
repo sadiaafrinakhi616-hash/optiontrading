@@ -94,6 +94,33 @@ export function parseFirebaseGoogleAuthError(
     };
   }
 
+  if (
+    code === 'auth/operation-not-supported-in-this-environment' ||
+    code === 'auth/web-storage-unsupported'
+  ) {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      host: cleanHost,
+      projectId: cleanProjectId,
+      authorizedDomainsUrl,
+      message:
+        'Google sign-in is blocked in this in-app browser. Please log in with Email & Password here, or copy this link and open it in Safari or Chrome.',
+    };
+  }
+
+  if (code === 'auth/network-request-failed') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      host: cleanHost,
+      projectId: cleanProjectId,
+      authorizedDomainsUrl,
+      message:
+        'Network error while connecting to Google sign-in. Please check your internet connection or use Email & Password login.',
+    };
+  }
+
   const fallbackMsg =
     err instanceof Error && err.message.trim()
       ? err.message

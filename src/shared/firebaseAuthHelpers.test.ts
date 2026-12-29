@@ -66,4 +66,20 @@ test('parseFirebaseGoogleAuthError formats actionable unauthorized-domain, popup
   );
   assert.equal(closed.isUnauthorizedDomain, false);
   assert.match(closed.message, /closed before completing/i);
+
+  const inAppUnsupported = parseFirebaseGoogleAuthError(
+    { code: 'auth/web-storage-unsupported' },
+    'optiontrading-ly9p.vercel.app',
+    'gen-lang-client-0991323613'
+  );
+  assert.equal(inAppUnsupported.isUnauthorizedDomain, false);
+  assert.match(inAppUnsupported.message, /in-app browser/i);
+
+  const networkErr = parseFirebaseGoogleAuthError(
+    { code: 'auth/network-request-failed' },
+    'optiontrading-ly9p.vercel.app',
+    'gen-lang-client-0991323613'
+  );
+  assert.equal(networkErr.isUnauthorizedDomain, false);
+  assert.match(networkErr.message, /network error/i);
 });
