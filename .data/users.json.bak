@@ -371,7 +371,7 @@
     "kycFiles": null,
     "account": {
       "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1798438502012,
+      "ledgerUpdatedAt": 1798438506627,
       "demo": {
         "balance": 7000,
         "activeTrades": [],
@@ -9069,7 +9069,9 @@
             "requestId": "dep-5129aedd-05c9-4ee5-bbfc-5a694139cbea"
           }
         ]
-      }
+      },
+      "cloudLiveTradesCount": 17,
+      "cloudTotalTurnover": 6000
     }
   },
   {
@@ -9163,7 +9165,9 @@
             "requestId": "dep-76b0437f-d111-4187-a4b9-5e20849bf9b0"
           }
         ]
-      }
+      },
+      "cloudLiveTradesCount": 41,
+      "cloudTotalTurnover": 4730
     }
   },
   {
@@ -9312,9 +9316,9 @@
     "kycFiles": null,
     "account": {
       "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1798134129338,
+      "ledgerUpdatedAt": 1798397107387,
       "demo": {
-        "balance": 2651.84,
+        "balance": 406,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [
@@ -9331,7 +9335,7 @@
         ]
       },
       "live": {
-        "balance": 30,
+        "balance": 19,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [
@@ -9349,7 +9353,9 @@
             "requestId": "dep-2a93dc7e-6b4c-43a6-8be5-43d2f8456778"
           }
         ]
-      }
+      },
+      "cloudLiveTradesCount": 20,
+      "cloudTotalTurnover": 38
     }
   },
   {
@@ -9493,10 +9499,10 @@
     "kycSubmission": null,
     "kycFiles": null,
     "account": {
-      "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1798015379407,
+      "activeMode": "DEMO",
+      "ledgerUpdatedAt": 1798307880877,
       "demo": {
-        "balance": 10000,
+        "balance": 67.4,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [
@@ -9513,7 +9519,7 @@
         ]
       },
       "live": {
-        "balance": 291.3,
+        "balance": 0.7,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [
@@ -9531,7 +9537,9 @@
             "requestId": "dep-7af85d27-1c4f-4e26-90a7-a6d7832e1b6d"
           }
         ]
-      }
+      },
+      "cloudLiveTradesCount": 65,
+      "cloudTotalTurnover": 949
     }
   },
   {
@@ -9587,7 +9595,9 @@
             "requestId": "dep-61873740-3aee-4b46-8b3f-ff8a9fffc5aa"
           }
         ]
-      }
+      },
+      "cloudLiveTradesCount": 9,
+      "cloudTotalTurnover": 900
     }
   },
   {
@@ -9656,7 +9666,9 @@
             "requestId": "dep-9fa00224-06cb-465d-b173-b687968721e2"
           }
         ]
-      }
+      },
+      "cloudLiveTradesCount": 13,
+      "cloudTotalTurnover": 151
     }
   },
   {
@@ -9717,7 +9729,7 @@
     "kycFiles": null,
     "account": {
       "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1797970330002,
+      "ledgerUpdatedAt": 1798365249827,
       "demo": {
         "balance": 10000,
         "activeTrades": [],
@@ -9801,7 +9813,7 @@
     "kycFiles": null,
     "account": {
       "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1798015441210,
+      "ledgerUpdatedAt": 1798203601451,
       "demo": {
         "balance": 10000,
         "activeTrades": [],
@@ -9820,11 +9832,13 @@
         ]
       },
       "live": {
-        "balance": 1.9,
+        "balance": 97.4,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": []
-      }
+      },
+      "cloudLiveTradesCount": 13,
+      "cloudTotalTurnover": 112
     }
   },
   {
@@ -10193,6 +10207,90 @@
             "methodOrAsset": "Demo Practice Account",
             "status": "COMPLETED",
             "timestamp": 1798187082624,
+            "note": "Initial virtual demo credit"
+          }
+        ]
+      },
+      "live": {
+        "balance": 0,
+        "activeTrades": [],
+        "closedTrades": [],
+        "transactions": []
+      }
+    }
+  },
+  {
+    "id": "usr-d56da216-818b-428e-9f6b-006a27d6585d",
+    "fullName": "Hshshsb",
+    "email": "hsjsjsjwbssb@gmail.com",
+    "passwordHash": "",
+    "country": "Bangladesh",
+    "phone": "",
+    "dateOfBirth": "",
+    "deviceName": "",
+    "ipAddress": "",
+    "createdAt": 1798438507378,
+    "kycStatus": "UNVERIFIED",
+    "kycSubmission": null,
+    "kycFiles": null,
+    "account": {
+      "activeMode": "LIVE",
+      "ledgerUpdatedAt": 1798393340072,
+      "demo": {
+        "balance": 10000,
+        "activeTrades": [],
+        "closedTrades": [],
+        "transactions": [
+          {
+            "id": "tx-edbff46c-bb8f-411f-bd4c-620fe041cb3b",
+            "type": "DEPOSIT",
+            "amount": 10000,
+            "balanceAfter": 10000,
+            "methodOrAsset": "Demo Practice Account",
+            "status": "COMPLETED",
+            "timestamp": 1798438507378,
+            "note": "Initial virtual demo credit"
+          }
+        ]
+      },
+      "live": {
+        "balance": 0,
+        "activeTrades": [],
+        "closedTrades": [],
+        "transactions": []
+      }
+    }
+  },
+  {
+    "id": "usr-543cd07d-a6bc-4765-a2bf-0790cfab926d",
+    "fullName": "Joker vai",
+    "email": "jokervai803535@gmail.com",
+    "passwordHash": "",
+    "country": "Bangladesh",
+    "phone": "",
+    "dateOfBirth": "",
+    "deviceName": "",
+    "ipAddress": "",
+    "createdAt": 1798438507378,
+    "kycStatus": "UNVERIFIED",
+    "kycSubmission": null,
+    "kycFiles": null,
+    "account": {
+      "activeMode": "DEMO",
+      "ledgerUpdatedAt": 1798266559489,
+      "demo": {
+        "balance": 10000,
+        "activeTrades": [],
+        "closedTrades": [],
+        "transactions": [
+          {
+            "id": "tx-f18e3e81-bc61-4a71-a46d-c114c685d7e6",
+            "type": "DEPOSIT",
+            "amount": 10000,
+            "balanceAfter": 10000,
+            "methodOrAsset": "Demo Practice Account",
+            "status": "COMPLETED",
+            "timestamp": 1798438507378,
             "note": "Initial virtual demo credit"
           }
         ]

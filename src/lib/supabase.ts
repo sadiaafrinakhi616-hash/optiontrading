@@ -2057,21 +2057,34 @@ export async function testSupabaseConnection(): Promise<SupabaseConnectionCheckR
     );
 
     const anyTableSucceeded = tableResults.some(([, st]) => st.exists);
-    const connected = anyTableSucceeded || (!networkFailed && missingTables.length < ALL_SUPABASE_TABLES.length);
+    const rlsBlocked =
+      tableResults.length > 0 &&
+      tableResults.every(([, st]) => {
+        if (!('error' in st) || typeof st.error !== 'string') return false;
+        const lower = st.error.toLowerCase();
+        return lower.includes('permission denied') || lower.includes('42501');
+      });
+    const connected =
+      anyTableSucceeded ||
+      (!networkFailed && missingTables.length < ALL_SUPABASE_TABLES.length);
     const firstErrorEntry = tableResults.find(([, st]) => 'error' in st && Boolean(st.error));
     const firstError =
       firstErrorEntry && 'error' in firstErrorEntry[1] ? firstErrorEntry[1].error : undefined;
 
     return {
       configured: true,
-      connected: connected || (missingCoreTables.length === 0),
+      connected: connected || missingCoreTables.length === 0,
       url: cfg.url,
       source: cfg.source,
       tables,
       missingTables,
       missingCoreTables,
       rpcSettleReady,
-      error: !anyTableSucceeded && firstError ? firstError : undefined,
+      error: rlsBlocked
+        ? 'RLS is active (browser anon key is blocked from direct table reads as expected). Ensure SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) is set on your server using the sb_secret_* / service_role key, then redeploy.'
+        : !anyTableSucceeded && firstError
+          ? firstError
+          : undefined,
       checkedAt,
     };
   } catch (err) {

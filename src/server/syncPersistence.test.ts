@@ -4,12 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  __resetSupabaseAdminFetchCooldownForTests,
+  detectSupabaseKeyKind,
   ensureUserProfileInSupabaseRest,
   extractPasswordHashFromProfileRow,
+  extractValidSupabaseHeaderConfig,
+  fetchAdminUsersAndWalletsFromSupabaseRest,
   fetchSingleProfileFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
   getPublicSupabaseClientConfigServer,
+  isServerSupabaseAdminConfigured,
   pickAuthoritativeProfileRowRest,
+  runWithSupabaseRequestConfig,
 } from './supabaseRest';
 
 test('hydrateVerifiedScryptAdminPasscodeHash validates scrypt format and enables immediate verification', async () => {
@@ -311,4 +317,155 @@ test('fetchSingleProfileFromSupabaseRest and fetchUserProfileAndTradesFromSupaba
     else process.env.SUPABASE_ANON_KEY = prevAnon;
   }
 });
+
+function makeFakeJwt(role: string): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ role, ref: 'mockproj' })).toString('base64url');
+  return `${header}.${payload}.signatureplaceholder`;
+}
+
+test('detectSupabaseKeyKind classifies modern and legacy Supabase keys accurately', () => {
+  assert.equal(detectSupabaseKeyKind('sb_secret_abcdef0123456789'), 'sb_secret');
+  assert.equal(detectSupabaseKeyKind('sb_publishable_abcdef0123456789'), 'sb_publishable');
+  assert.equal(detectSupabaseKeyKind(makeFakeJwt('service_role')), 'jwt_service_role');
+  assert.equal(detectSupabaseKeyKind(makeFakeJwt('anon')), 'jwt_anon');
+  assert.equal(detectSupabaseKeyKind(makeFakeJwt('authenticated')), 'jwt');
+  assert.equal(detectSupabaseKeyKind('opaque-key-value-1234567890'), 'unknown');
+  assert.equal(detectSupabaseKeyKind(''), 'unknown');
+});
+
+test('fetchAdminUsersAndWalletsFromSupabaseRest skips publishable/anon keys, ignores client headers, and backs off on 401/42501', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevViteUrl = process.env.VITE_SUPABASE_URL;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevViteAnon = process.env.VITE_SUPABASE_ANON_KEY;
+  const prevFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  try {
+    __resetSupabaseAdminFetchCooldownForTests();
+    delete process.env.VITE_SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.SUPABASE_ANON_KEY;
+    delete process.env.VITE_SUPABASE_ANON_KEY;
+    process.env.SUPABASE_URL = 'https://mock-proj.supabase.co';
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({ code: '42501', message: 'permission denied for table profiles' }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    // 1. Client-supplied x-supabase-key header must never be used for admin sync
+    const headerCfg = extractValidSupabaseHeaderConfig({
+      'x-supabase-url': 'https://mock-proj.supabase.co',
+      'x-supabase-key': 'sb_secret_header_should_be_ignored_12345',
+    });
+    assert.ok(headerCfg);
+    const fromHeader = await runWithSupabaseRequestConfig(headerCfg, () =>
+      fetchAdminUsersAndWalletsFromSupabaseRest()
+    );
+    assert.equal(fromHeader, null);
+    assert.equal(fetchCalls, 0);
+
+    // 2. sb_publishable key skips network calls cleanly without triggering 401/42501
+    process.env.SUPABASE_ANON_KEY = 'sb_publishable_test_key_0123456789';
+    assert.equal(isServerSupabaseAdminConfigured(), false);
+    assert.equal(await fetchAdminUsersAndWalletsFromSupabaseRest(), null);
+    assert.equal(fetchCalls, 0);
+
+    // 3. Legacy anon JWT skips network calls cleanly
+    process.env.SUPABASE_ANON_KEY = makeFakeJwt('anon');
+    assert.equal(isServerSupabaseAdminConfigured(), false);
+    assert.equal(await fetchAdminUsersAndWalletsFromSupabaseRest(), null);
+    assert.equal(fetchCalls, 0);
+
+    // 4. Unknown key that receives 401/42501 enters cooldown and avoids repeated failing calls
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'opaque-rejected-key-0123456789';
+    assert.equal(isServerSupabaseAdminConfigured(), true);
+    assert.equal(await fetchAdminUsersAndWalletsFromSupabaseRest(), null);
+    assert.equal(fetchCalls, 2); // profiles + wallet_requests
+    assert.equal(isServerSupabaseAdminConfigured(), false);
+    assert.equal(await fetchAdminUsersAndWalletsFromSupabaseRest(), null);
+    assert.equal(fetchCalls, 2); // skipped due to cooldown
+
+    // 5. Valid sb_secret key bypasses cooldown (different fingerprint) and succeeds
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_valid_admin_key_0123456789';
+    assert.equal(isServerSupabaseAdminConfigured(), true);
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const okResult = await fetchAdminUsersAndWalletsFromSupabaseRest();
+    assert.deepEqual(okResult, { users: [], walletRequests: [] });
+    assert.equal(fetchCalls, 4);
+  } finally {
+    __resetSupabaseAdminFetchCooldownForTests();
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevViteUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevViteUrl;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+    if (prevViteAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevViteAnon;
+  }
+});
+
+test('server config supports SUPABASE_SECRET_KEY and NEXT_PUBLIC_SUPABASE_* while keeping public endpoint safe', async () => {
+  const keys = [
+    'SUPABASE_URL',
+    'VITE_SUPABASE_URL',
+    'NEXT_PUBLIC_SUPABASE_URL',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'SUPABASE_SECRET_KEY',
+    'SUPABASE_ANON_KEY',
+    'VITE_SUPABASE_ANON_KEY',
+    'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+    'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+  ] as const;
+  const saved: Record<string, string | undefined> = {};
+  for (const k of keys) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+
+  try {
+    __resetSupabaseAdminFetchCooldownForTests();
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://vercel-int.supabase.co/';
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'sb_publishable_vercel_anon_1234567890';
+    // Even if SUPABASE_SERVICE_ROLE_KEY accidentally holds a publishable key, prefer SUPABASE_SECRET_KEY
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_publishable_wrong_slot_1234567890';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_real_server_key_1234567890';
+
+    assert.equal(isServerSupabaseAdminConfigured(), true);
+    const pub = getPublicSupabaseClientConfigServer();
+    assert.equal(pub.url, 'https://vercel-int.supabase.co');
+    assert.equal(pub.anonKey, 'sb_publishable_vercel_anon_1234567890');
+    assert.equal(pub.configured, true);
+
+    // Public endpoint must never expose a secret key even if placed in NEXT_PUBLIC_SUPABASE_ANON_KEY
+    delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    process.env.SUPABASE_ANON_KEY = 'sb_secret_never_expose_this_1234567890';
+    const safePub = getPublicSupabaseClientConfigServer();
+    assert.equal(safePub.anonKey, '');
+    assert.equal(safePub.configured, false);
+  } finally {
+    __resetSupabaseAdminFetchCooldownForTests();
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
 

@@ -228,6 +228,7 @@ import {
   fetchSingleProfileFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
   getPublicSupabaseClientConfigServer,
+  isServerSupabaseAdminConfigured,
   isServerSupabaseConfigured,
   openLiveTradeInSupabaseRest,
   runWithSupabaseRequestConfig,
@@ -2089,7 +2090,7 @@ export async function createBrokerApp(
         }
         if (!adminFresh) {
           lastCloudAdminHydrationAt =
-            sbAdminData !== null
+            sbAdminData !== null || !isServerSupabaseAdminConfigured()
               ? Date.now()
               : Date.now() - Math.max(0, adminMaxAge - 15_000);
         }

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import {
   canonicalizeEmail,
   isValidIdDocumentType,
@@ -162,18 +163,36 @@ function cleanEnvSecret(raw: string | undefined): string {
   return trimmed;
 }
 
-export function getServerSupabaseConfig(): { url: string; anonKey: string; configured: boolean } {
-  const envUrl = cleanEnvSecret(
+function isPrivilegedSupabaseKeyKind(kind: SupabaseKeyKind): boolean {
+  return kind === 'sb_secret' || kind === 'jwt_service_role';
+}
+
+function resolveEnvSupabaseUrl(): string {
+  return cleanEnvSecret(
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
     ''
   ).replace(/\/+$/, '');
-  const envKey = cleanEnvSecret(
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  );
+}
+
+function resolvePreferredServerSupabaseKey(): string {
+  const candidates = [
+    cleanEnvSecret(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    cleanEnvSecret(process.env.SUPABASE_SECRET_KEY),
+    cleanEnvSecret(process.env.SUPABASE_ANON_KEY),
+    cleanEnvSecret(process.env.VITE_SUPABASE_ANON_KEY),
+    cleanEnvSecret(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
+    cleanEnvSecret(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY),
+  ].filter(Boolean);
+  // Prefer an actual privileged key (sb_secret_* or service_role JWT) even if another env slot mistakenly holds sb_publishable_*
+  const privileged = candidates.find((k) => isPrivilegedSupabaseKeyKind(detectSupabaseKeyKind(k)));
+  return privileged || candidates[0] || '';
+}
+
+export function getServerSupabaseConfig(): { url: string; anonKey: string; configured: boolean } {
+  const envUrl = resolveEnvSupabaseUrl();
+  const envKey = resolvePreferredServerSupabaseKey();
   const reqCfg = supabaseRequestContext.getStore();
   const url = envUrl || reqCfg?.url || DEFAULT_SUPABASE_URL;
   const anonKey = envKey || reqCfg?.anonKey || '';
@@ -190,18 +209,16 @@ export function getPublicSupabaseClientConfigServer(): {
   anonKey: string;
   configured: boolean;
 } {
-  const url = (
-    process.env.SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  const anonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+  const url = resolveEnvSupabaseUrl() || DEFAULT_SUPABASE_URL;
+  const publicCandidates = [
+    cleanEnvSecret(process.env.SUPABASE_ANON_KEY),
+    cleanEnvSecret(process.env.VITE_SUPABASE_ANON_KEY),
+    cleanEnvSecret(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
+    cleanEnvSecret(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY),
+  ].filter(Boolean);
+  // Never return a secret / service_role key from the public config endpoint
+  const anonKey =
+    publicCandidates.find((k) => !isPrivilegedSupabaseKeyKind(detectSupabaseKeyKind(k))) || '';
   const validUrl = /^https?:\/\/[a-zA-Z0-9.-]+/.test(url);
   return {
     url,
@@ -210,8 +227,93 @@ export function getPublicSupabaseClientConfigServer(): {
   };
 }
 
+export type SupabaseKeyKind =
+  | 'sb_secret'
+  | 'sb_publishable'
+  | 'jwt_service_role'
+  | 'jwt_anon'
+  | 'jwt'
+  | 'unknown';
+
+const ADMIN_PERMISSION_DENIED_COOLDOWN_MS = 5 * 60_000;
+const adminPermissionDeniedUntil = new Map<string, number>();
+const adminKeyNoticeLogged = new Set<string>();
+
+export function detectSupabaseKeyKind(rawKey: string | null | undefined): SupabaseKeyKind {
+  const key = (rawKey ?? '').trim();
+  if (!key) return 'unknown';
+  if (/^sb_secret_/i.test(key)) return 'sb_secret';
+  if (/^sb_publishable_/i.test(key)) return 'sb_publishable';
+  if (key.startsWith('eyJ')) {
+    const parts = key.split('.');
+    if (parts.length === 3 && parts[1]) {
+      try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as {
+          role?: unknown;
+        };
+        if (payload?.role === 'service_role') return 'jwt_service_role';
+        if (payload?.role === 'anon') return 'jwt_anon';
+      } catch {
+        // Fall through to generic jwt classification
+      }
+    }
+    return 'jwt';
+  }
+  return 'unknown';
+}
+
+function isPublishableOrAnonKeyKind(kind: SupabaseKeyKind): boolean {
+  return kind === 'sb_publishable' || kind === 'jwt_anon';
+}
+
+function fingerprintSupabaseConfig(url: string, key: string): string {
+  return createHash('sha256').update(`${url}:${key}`).digest('hex').slice(0, 16);
+}
+
+function getServerSupabaseAdminConfig(): {
+  url: string;
+  key: string;
+  keyKind: SupabaseKeyKind;
+  fingerprint: string;
+  configured: boolean;
+  inCooldown: boolean;
+} {
+  const envUrl = resolveEnvSupabaseUrl();
+  const envKey = resolvePreferredServerSupabaseKey();
+  const url = envUrl || DEFAULT_SUPABASE_URL;
+  const validUrl = /^https?:\/\/[a-zA-Z0-9.-]+/.test(url);
+  const configured = validUrl && envKey.length >= 20;
+  const keyKind = detectSupabaseKeyKind(envKey);
+  const fingerprint = configured ? fingerprintSupabaseConfig(url, envKey) : '';
+  const cooldownUntil = fingerprint ? adminPermissionDeniedUntil.get(fingerprint) ?? 0 : 0;
+  return {
+    url,
+    key: envKey,
+    keyKind,
+    fingerprint,
+    configured,
+    inCooldown: configured && cooldownUntil > Date.now(),
+  };
+}
+
 export function isServerSupabaseConfigured(): boolean {
   return getServerSupabaseConfig().configured;
+}
+
+export function isServerSupabaseAdminConfigured(): boolean {
+  const adminCfg = getServerSupabaseAdminConfig();
+  return (
+    adminCfg.configured &&
+    !isPublishableOrAnonKeyKind(adminCfg.keyKind) &&
+    !adminCfg.inCooldown
+  );
+}
+
+export function __resetSupabaseAdminFetchCooldownForTests(): void {
+  adminPermissionDeniedUntil.clear();
+  adminKeyNoticeLogged.clear();
 }
 
 async function supabaseRestFetch(
@@ -2120,7 +2222,23 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
   users: Record<string, unknown>[];
   walletRequests: CloudRestoredWalletRequest[];
 } | null> {
-  if (!isServerSupabaseConfigured()) return null;
+  const adminCfg = getServerSupabaseAdminConfig();
+  if (!adminCfg.configured) return null;
+
+  if (isPublishableOrAnonKeyKind(adminCfg.keyKind)) {
+    if (!adminKeyNoticeLogged.has(adminCfg.fingerprint)) {
+      adminKeyNoticeLogged.add(adminCfg.fingerprint);
+      console.info(
+        `[supabaseRest] skipping admin profiles sync because keyKind=${adminCfg.keyKind} cannot read RLS-protected tables; set SUPABASE_SERVICE_ROLE_KEY to your server-side service_role or sb_secret_* key.`
+      );
+    }
+    return null;
+  }
+
+  if (adminCfg.inCooldown) {
+    return null;
+  }
+
   try {
     const [profilesRes, walletsRes] = await Promise.all([
       supabaseProfileGetWithFallback(
@@ -2128,28 +2246,42 @@ export async function fetchAdminUsersAndWalletsFromSupabaseRest(): Promise<{
       ),
       supabaseRestFetch(`wallet_requests?select=${WALLET_REQUEST_COLUMNS}&order=created_at_ms.desc&limit=200`),
     ]);
+    if (profilesRes && profilesRes.ok) {
+      adminPermissionDeniedUntil.delete(adminCfg.fingerprint);
+    }
+    const checkPermissionDeniedAndRecord = async (res: Response | null): Promise<string> => {
+      const detail = res ? await res.clone().text().catch(() => '') : 'no-response';
+      const lower = detail.toLowerCase();
+      const isDenied =
+        Boolean(res) &&
+        (res!.status === 401 || res!.status === 403) &&
+        (lower.includes('42501') || lower.includes('permission denied'));
+      if (isDenied) {
+        adminPermissionDeniedUntil.set(
+          adminCfg.fingerprint,
+          Date.now() + ADMIN_PERMISSION_DENIED_COOLDOWN_MS
+        );
+      }
+      return detail;
+    };
     if ((!profilesRes || !profilesRes.ok) && (!walletsRes || !walletsRes.ok)) {
-      const cfg = getServerSupabaseConfig();
-      const keyKind = /^sb_secret_/i.test(cfg.anonKey)
-        ? 'sb_secret'
-        : /^sb_publishable_/i.test(cfg.anonKey)
-          ? 'sb_publishable'
-          : cfg.anonKey.startsWith('eyJ')
-            ? 'jwt'
-            : 'unknown';
-      const detail = profilesRes
-        ? await profilesRes.clone().text().catch(() => '')
-        : 'no-response';
-      console.warn(
-        `[supabaseRest] admin profiles fetch failed: status=${profilesRes?.status ?? 'none'} keyKind=${keyKind} detail=${detail.slice(0, 180)}`
-      );
+      const detail = await checkPermissionDeniedAndRecord(profilesRes);
+      if (!adminKeyNoticeLogged.has(adminCfg.fingerprint)) {
+        adminKeyNoticeLogged.add(adminCfg.fingerprint);
+        console.warn(
+          `[supabaseRest] admin profiles fetch failed: status=${profilesRes?.status ?? 'none'} keyKind=${adminCfg.keyKind} detail=${detail.slice(0, 180)} (set SUPABASE_SERVICE_ROLE_KEY to your server-side service_role or sb_secret_* key)`
+        );
+      }
       return null;
     }
     if (profilesRes && !profilesRes.ok) {
-      const detail = await profilesRes.clone().text().catch(() => '');
-      console.warn(
-        `[supabaseRest] profiles fetch returned ${profilesRes.status}: ${detail.slice(0, 180)}`
-      );
+      const detail = await checkPermissionDeniedAndRecord(profilesRes);
+      if (!adminKeyNoticeLogged.has(adminCfg.fingerprint)) {
+        adminKeyNoticeLogged.add(adminCfg.fingerprint);
+        console.warn(
+          `[supabaseRest] profiles fetch returned ${profilesRes.status}: ${detail.slice(0, 180)}`
+        );
+      }
     }
     const users =
       profilesRes && profilesRes.ok
