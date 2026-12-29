@@ -302,6 +302,25 @@ export function isServerSupabaseConfigured(): boolean {
   return getServerSupabaseConfig().configured;
 }
 
+export interface ServerSupabaseAdminSyncStatus {
+  configured: boolean;
+  syncReady: boolean;
+  keyKind: SupabaseKeyKind;
+  rlsBlocked: boolean;
+}
+
+export function getServerSupabaseAdminSyncStatus(): ServerSupabaseAdminSyncStatus {
+  const adminCfg = getServerSupabaseAdminConfig();
+  const isPublicKey = adminCfg.configured && isPublishableOrAnonKeyKind(adminCfg.keyKind);
+  const rlsBlocked = isPublicKey || adminCfg.inCooldown;
+  return {
+    configured: adminCfg.configured,
+    syncReady: adminCfg.configured && !rlsBlocked,
+    keyKind: adminCfg.keyKind,
+    rlsBlocked,
+  };
+}
+
 export function isServerSupabaseAdminConfigured(): boolean {
   const adminCfg = getServerSupabaseAdminConfig();
   return (

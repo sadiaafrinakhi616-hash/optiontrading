@@ -228,6 +228,7 @@ import {
   fetchSingleProfileFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
   getPublicSupabaseClientConfigServer,
+  getServerSupabaseAdminSyncStatus,
   isServerSupabaseAdminConfigured,
   isServerSupabaseConfigured,
   openLiveTradeInSupabaseRest,
@@ -5256,6 +5257,7 @@ export async function createBrokerApp(
       emailOutbox: getAdminEmailOutbox(),
       otpSettings: getOtpSecuritySettings(),
       leaderboardSettings: getAdminLeaderboardSettings(),
+      supabaseAdminSync: getServerSupabaseAdminSyncStatus(),
     });
   });
 

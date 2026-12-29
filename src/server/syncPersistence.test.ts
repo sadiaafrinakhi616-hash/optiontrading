@@ -13,6 +13,7 @@ import {
   fetchSingleProfileFromSupabaseRest,
   fetchUserProfileAndTradesFromSupabaseRest,
   getPublicSupabaseClientConfigServer,
+  getServerSupabaseAdminSyncStatus,
   isServerSupabaseAdminConfigured,
   pickAuthoritativeProfileRowRest,
   runWithSupabaseRequestConfig,
@@ -448,6 +449,12 @@ test('server config supports SUPABASE_SECRET_KEY and NEXT_PUBLIC_SUPABASE_* whil
     process.env.SUPABASE_SECRET_KEY = 'sb_secret_real_server_key_1234567890';
 
     assert.equal(isServerSupabaseAdminConfigured(), true);
+    assert.deepEqual(getServerSupabaseAdminSyncStatus(), {
+      configured: true,
+      syncReady: true,
+      keyKind: 'sb_secret',
+      rlsBlocked: false,
+    });
     const pub = getPublicSupabaseClientConfigServer();
     assert.equal(pub.url, 'https://vercel-int.supabase.co');
     assert.equal(pub.anonKey, 'sb_publishable_vercel_anon_1234567890');
@@ -459,6 +466,16 @@ test('server config supports SUPABASE_SECRET_KEY and NEXT_PUBLIC_SUPABASE_* whil
     const safePub = getPublicSupabaseClientConfigServer();
     assert.equal(safePub.anonKey, '');
     assert.equal(safePub.configured, false);
+
+    // When only publishable key is present, sync status flags rlsBlocked=true
+    delete process.env.SUPABASE_SECRET_KEY;
+    delete process.env.SUPABASE_ANON_KEY;
+    assert.deepEqual(getServerSupabaseAdminSyncStatus(), {
+      configured: true,
+      syncReady: false,
+      keyKind: 'sb_publishable',
+      rlsBlocked: true,
+    });
   } finally {
     __resetSupabaseAdminFetchCooldownForTests();
     for (const k of keys) {

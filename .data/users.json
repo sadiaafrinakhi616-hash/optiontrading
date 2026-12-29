@@ -9548,7 +9548,7 @@
     "kycFiles": null,
     "account": {
       "activeMode": "LIVE",
-      "ledgerUpdatedAt": 1797948828025,
+      "ledgerUpdatedAt": 1798585509335,
       "demo": {
         "balance": 10910,
         "activeTrades": [],
@@ -9567,7 +9567,7 @@
         ]
       },
       "live": {
-        "balance": 0,
+        "balance": 1000,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [
@@ -9925,9 +9925,9 @@
     "kycFiles": null,
     "account": {
       "activeMode": "DEMO",
-      "ledgerUpdatedAt": 1798016832550,
+      "ledgerUpdatedAt": 1798585509336,
       "demo": {
-        "balance": 0,
+        "balance": 10000,
         "activeTrades": [],
         "closedTrades": [],
         "transactions": [

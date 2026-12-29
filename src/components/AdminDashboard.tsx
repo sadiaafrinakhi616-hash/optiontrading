@@ -483,6 +483,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [actionErr, setActionErr] = useState<string | null>(null);
 
   const [traderSearch, setTraderSearch] = useState('');
+  const [traderBalanceFilter, setTraderBalanceFilter] = useState<'all' | 'funded'>('all');
+  const [traderSortBy, setTraderSortBy] = useState<'live_desc' | 'newest' | 'demo_desc'>('live_desc');
+  const [supabaseAdminSync, setSupabaseAdminSync] = useState<{
+    configured: boolean;
+    syncReady: boolean;
+    keyKind: string;
+    rlsBlocked: boolean;
+  } | null>(null);
   const [inspectingTrader, setInspectingTrader] = useState<AdminTraderSummary | null>(null);
   const [kycPreviewUrls, setKycPreviewUrls] = useState<{
     front?: string;
@@ -1048,7 +1056,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           emailOutbox?: EmailOutboxEntry[];
           otpSettings?: OtpSecuritySettings;
           leaderboardSettings?: AdminLeaderboardSettings;
+          supabaseAdminSync?: {
+            configured: boolean;
+            syncReady: boolean;
+            keyKind: string;
+            rlsBlocked: boolean;
+          };
         }>(res, 'Failed to load admin overview.');
+        if (data.supabaseAdminSync) {
+          setSupabaseAdminSync(data.supabaseAdminSync);
+        }
         if (data.volumeStats) {
           const nextStats = data.volumeStats;
           setStats((prev) =>
@@ -7097,35 +7114,164 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Registered Trader Accounts ({traders.length})
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Every signed-up user account, email, live & demo balance, trading activity, and KYC verification status.
+                    Every signed-up user account, email, live &amp; demo balance, trading activity, and KYC verification status.
                   </p>
                 </div>
 
-                <div className="flex items-center bg-[#0b0e11] border border-white/[0.09] focus-within:border-[#00c853]/60 rounded-xl px-3 h-10 w-full sm:w-72">
-                  <Search className="w-3.5 h-3.5 text-slate-400 mr-2 shrink-0" />
-                  <input
-                    type="text"
-                    value={traderSearch}
-                    onChange={(e) => setTraderSearch(e.target.value)}
-                    data-testid="admin-traders-search"
-                    placeholder="Search name, Gmail, country..."
-                    className="w-full bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                  />
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  <div className="inline-flex items-center rounded-xl bg-[#0b0e11] border border-white/[0.09] p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      data-testid="admin-traders-filter-all"
+                      onClick={() => setTraderBalanceFilter('all')}
+                      className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                        traderBalanceFilter === 'all'
+                          ? 'bg-white/[0.12] text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="admin-traders-filter-funded"
+                      onClick={() => setTraderBalanceFilter('funded')}
+                      className={`px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                        traderBalanceFilter === 'funded'
+                          ? 'bg-[#00c853]/20 text-[#00c853]'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Funded only
+                    </button>
+                  </div>
+
+                  <select
+                    aria-label="Sort traders"
+                    data-testid="admin-traders-sort"
+                    value={traderSortBy}
+                    onChange={(e) =>
+                      setTraderSortBy(e.target.value as 'live_desc' | 'newest' | 'demo_desc')
+                    }
+                    className="bg-[#0b0e11] border border-white/[0.09] focus:border-[#00c853]/60 rounded-xl px-2.5 h-10 text-xs text-slate-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="live_desc">Highest Live Balance</option>
+                    <option value="newest">Newest Joined</option>
+                    <option value="demo_desc">Highest Demo Balance</option>
+                  </select>
+
+                  <div className="flex items-center bg-[#0b0e11] border border-white/[0.09] focus-within:border-[#00c853]/60 rounded-xl px-3 h-10 w-full sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-slate-400 mr-2 shrink-0" />
+                    <input
+                      type="text"
+                      value={traderSearch}
+                      onChange={(e) => setTraderSearch(e.target.value)}
+                      data-testid="admin-traders-search"
+                      placeholder="Search name, Gmail, country..."
+                      className="w-full bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    />
+                  </div>
                 </div>
               </div>
 
+              {supabaseAdminSync && !supabaseAdminSync.syncReady && (
+                <div
+                  data-testid="admin-traders-supabase-sync-warning"
+                  className="mx-4 sm:mx-5 mt-4 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100 flex items-start gap-2.5"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="font-semibold text-white">
+                      Showing saved account snapshot.
+                    </strong>{' '}
+                    Live Supabase profile sync is disabled on this server (
+                    {supabaseAdminSync.rlsBlocked
+                      ? `key type "${supabaseAdminSync.keyKind}" cannot read RLS-protected profiles`
+                      : 'server key not configured'}
+                    ). Set <code className="font-mono text-amber-200">SUPABASE_SERVICE_ROLE_KEY</code>{' '}
+                    (or <code className="font-mono text-amber-200">SUPABASE_SECRET_KEY</code>) to your{' '}
+                    <code className="font-mono text-amber-200">sb_secret_*</code> /{' '}
+                    <code className="font-mono text-amber-200">service_role</code> key in server
+                    environment variables and redeploy to pull newer Supabase balances.
+                  </span>
+                </div>
+              )}
+
               {(() => {
-                const visibleTraders = filterAdminTraders(traders, traderSearch);
+                const totalLiveBalance = traders.reduce(
+                  (sum, t) => sum + (Number.isFinite(t.liveBalance) ? t.liveBalance : 0),
+                  0
+                );
+                const totalDemoBalance = traders.reduce(
+                  (sum, t) => sum + (Number.isFinite(t.demoBalance) ? t.demoBalance : 0),
+                  0
+                );
+                const fundedCount = traders.filter((t) => t.liveBalance > 0).length;
+
+                const searched = filterAdminTraders(traders, traderSearch);
+                const filtered =
+                  traderBalanceFilter === 'funded'
+                    ? searched.filter((t) => t.liveBalance > 0)
+                    : searched;
+                const visibleTraders = [...filtered].sort((a, b) => {
+                  if (traderSortBy === 'live_desc') {
+                    if (b.liveBalance !== a.liveBalance) return b.liveBalance - a.liveBalance;
+                    return b.createdAt - a.createdAt;
+                  }
+                  if (traderSortBy === 'demo_desc') {
+                    if (b.demoBalance !== a.demoBalance) return b.demoBalance - a.demoBalance;
+                    return b.createdAt - a.createdAt;
+                  }
+                  return b.createdAt - a.createdAt;
+                });
+
+                const summaryBar = (
+                  <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white/[0.015]">
+                    <div className="flex items-center justify-between sm:block">
+                      <span className="text-[11px] text-slate-400">Total Live Balance</span>
+                      <div
+                        data-testid="admin-traders-total-live"
+                        className="text-sm sm:text-base font-bold font-mono tabular-nums text-[#00c853]"
+                      >
+                        {formatCurrency(totalLiveBalance)}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between sm:block">
+                      <span className="text-[11px] text-slate-400">Funded Accounts</span>
+                      <div
+                        data-testid="admin-traders-funded-count"
+                        className="text-sm sm:text-base font-bold font-mono tabular-nums text-white"
+                      >
+                        {fundedCount} / {traders.length}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between sm:block">
+                      <span className="text-[11px] text-slate-400">Total Demo Balance</span>
+                      <div
+                        data-testid="admin-traders-total-demo"
+                        className="text-sm sm:text-base font-bold font-mono tabular-nums text-slate-200"
+                      >
+                        {formatCurrency(totalDemoBalance)}
+                      </div>
+                    </div>
+                  </div>
+                );
+
                 if (visibleTraders.length === 0) {
                   return (
-                    <div className="p-10 text-center text-sm text-slate-400">
-                      No registered trader accounts match your search.
-                    </div>
+                    <>
+                      {summaryBar}
+                      <div className="p-10 text-center text-sm text-slate-400">
+                        No registered trader accounts match your current filter.
+                      </div>
+                    </>
                   );
                 }
 
                 return (
-                  <div className="overflow-x-auto">
+                  <>
+                    {summaryBar}
+                    <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead className="border-b border-white/[0.07] text-xs font-medium text-slate-400">
                         <tr>
@@ -7306,7 +7452,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         })}
                       </tbody>
                     </table>
-                  </div>
+                    </div>
+                  </>
                 );
               })()}
             </div>
