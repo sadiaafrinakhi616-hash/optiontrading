@@ -449,6 +449,33 @@ export function getLeaderboardUtcDayKey(nowMs: number = Date.now()): string {
   return new Date(safe).toISOString().slice(0, 10);
 }
 
+export function compareLeaderboardEntries(
+  a: Pick<LeaderboardEntry, 'netProfit' | 'winRate' | 'tradesCount' | 'traderName' | 'uid'>,
+  b: Pick<LeaderboardEntry, 'netProfit' | 'winRate' | 'tradesCount' | 'traderName' | 'uid'>
+): number {
+  const profitDiff = b.netProfit - a.netProfit;
+  if (Math.abs(profitDiff) > 0.0001) return profitDiff;
+  const winRateDiff = b.winRate - a.winRate;
+  if (Math.abs(winRateDiff) > 0.0001) return winRateDiff;
+  if (b.tradesCount !== a.tradesCount) return b.tradesCount - a.tradesCount;
+  const nameCmp = a.traderName.trim().toLowerCase().localeCompare(b.traderName.trim().toLowerCase());
+  if (nameCmp !== 0) return nameCmp;
+  return (a.uid ?? '').localeCompare(b.uid ?? '');
+}
+
+export function compareDailyLeaderboardRows(
+  a: Pick<CloudDailyLeaderboardRow, 'netProfitUsd' | 'winCount' | 'tradesCount' | 'displayName' | 'uid'>,
+  b: Pick<CloudDailyLeaderboardRow, 'netProfitUsd' | 'winCount' | 'tradesCount' | 'displayName' | 'uid'>
+): number {
+  const profitDiff = b.netProfitUsd - a.netProfitUsd;
+  if (Math.abs(profitDiff) > 0.0001) return profitDiff;
+  if (b.winCount !== a.winCount) return b.winCount - a.winCount;
+  if (b.tradesCount !== a.tradesCount) return b.tradesCount - a.tradesCount;
+  const nameCmp = a.displayName.trim().toLowerCase().localeCompare(b.displayName.trim().toLowerCase());
+  if (nameCmp !== 0) return nameCmp;
+  return (a.uid ?? '').localeCompare(b.uid ?? '');
+}
+
 function sortAndRankLeaderboardSummaries(
   realSummaries: Omit<LeaderboardEntry, 'rank'>[]
 ): LeaderboardEntry[] {
@@ -458,11 +485,7 @@ function sortAndRankLeaderboardSummaries(
     (s) => s.isCurrentUser && !(s.tradesCount > 0 && s.netProfit > 0)
   );
 
-  activeRealWinners.sort((a, b) => {
-    if (b.netProfit !== a.netProfit) return b.netProfit - a.netProfit;
-    if (b.winRate !== a.winRate) return b.winRate - a.winRate;
-    return b.tradesCount - a.tradesCount;
-  });
+  activeRealWinners.sort(compareLeaderboardEntries);
 
   const rankedWinners: LeaderboardEntry[] = activeRealWinners.map((entry, idx) => ({
     ...entry,

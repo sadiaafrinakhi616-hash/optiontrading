@@ -742,3 +742,20 @@ test('reconcileCurrentUserLeaderboardEntries shows shifatfx86 at #4 consistently
   assert.equal(fromNewAccount.length, 6);
 });
 
+test('buildLiveDailyLeaderboard produces identical order regardless of tied row arrival order', () => {
+  const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+  const dayKey = new Date(now).toISOString().slice(0, 10);
+
+  const rowA = { uid: 'u-b', dayKey, displayName: 'Alpha', country: 'BD', netProfitUsd: 500, tradesCount: 10, winCount: 7, turnoverUsd: 500 };
+  const rowB = { uid: 'u-a', dayKey, displayName: 'Alpha', country: 'BD', netProfitUsd: 500, tradesCount: 10, winCount: 7, turnoverUsd: 500 };
+  const rowC = { uid: 'u-c', dayKey, displayName: 'Beta', country: 'BD', netProfitUsd: 500, tradesCount: 10, winCount: 7, turnoverUsd: 500 };
+
+  const order1 = buildLiveDailyLeaderboard([], now, [rowA, rowC, rowB]).entries.map((e) => e.uid);
+  const order2 = buildLiveDailyLeaderboard([], now, [rowC, rowB, rowA]).entries.map((e) => e.uid);
+  const order3 = buildLiveDailyLeaderboard([], now, [rowB, rowA, rowC]).entries.map((e) => e.uid);
+
+  assert.deepEqual(order1, ['u-a', 'u-b', 'u-c']);
+  assert.deepEqual(order2, order1);
+  assert.deepEqual(order3, order1);
+});
+

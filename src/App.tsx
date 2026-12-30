@@ -46,6 +46,8 @@ import {
 } from './shared/firestorePayload';
 import {
   buildLiveDailyLeaderboard,
+  compareDailyLeaderboardRows,
+  compareLeaderboardEntries,
   getLeaderboardWindowBounds,
   normalizeLeaderboardCountryCode,
   reconcileCurrentUserLeaderboardEntries,
@@ -786,6 +788,87 @@ export default function App() {
   const [dailyLeaderboardEntries, setDailyLeaderboardEntries] = useState<CloudRestoredLeaderboardDailyEntry[]>([]);
   const lastHealedLeaderboardSigRef = useRef<string>('');
   const [utcDayKey, setUtcDayKey] = useState<string>(() => getUtcDayKey(Date.now()));
+  const commitDailyLeaderboardEntries = useCallback(
+    (incoming: readonly CloudRestoredLeaderboardDailyEntry[], options?: { singleRow?: boolean }) => {
+      setDailyLeaderboardEntries((prev) => {
+        const currentDay = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
+        if (options?.singleRow) {
+          if (incoming.length === 0) return prev;
+          const row = incoming[0];
+          const existing = prev.find((r) => r.dayKey === row.dayKey && r.uid === row.uid);
+          if (existing && row.tradesCount < existing.tradesCount) {
+            return prev;
+          }
+          const next = [
+            ...prev.filter((r) => !(r.dayKey === row.dayKey && r.uid === row.uid)),
+            row,
+          ].sort(compareDailyLeaderboardRows);
+          if (
+            next.length === prev.length &&
+            next.every((r, idx) => {
+              const p = prev[idx];
+              return (
+                p &&
+                p.uid === r.uid &&
+                p.dayKey === r.dayKey &&
+                p.displayName === r.displayName &&
+                p.country === r.country &&
+                p.tradesCount === r.tradesCount &&
+                p.winCount === r.winCount &&
+                Math.abs(p.netProfitUsd - r.netProfitUsd) < 0.005
+              );
+            })
+          ) {
+            return prev;
+          }
+          return next;
+        }
+
+        // Ignore spurious empty snapshot on the same active UTC day (e.g., transient empty read/RLS hiccup)
+        if (incoming.length === 0) {
+          const prevHasCurrentDay = prev.some((r) => r.dayKey === currentDay);
+          if (prevHasCurrentDay) return prev;
+          return prev.length === 0 ? prev : [];
+        }
+
+        const prevByKey = new Map(prev.map((r) => [`${r.dayKey}::${r.uid}`, r]));
+        const nextByKey = new Map<string, CloudRestoredLeaderboardDailyEntry>();
+        for (const row of incoming) {
+          if (!row?.uid || !row?.dayKey) continue;
+          const k = `${row.dayKey}::${row.uid}`;
+          const existing = prevByKey.get(k);
+          // Within the same UTC day, tradesCount is monotonically non-decreasing:
+          // never let a stale replica row regress a trader's rank or profit upward/downward!
+          if (existing && row.tradesCount < existing.tradesCount) {
+            nextByKey.set(k, existing);
+          } else {
+            nextByKey.set(k, row);
+          }
+        }
+        const sorted = Array.from(nextByKey.values()).sort(compareDailyLeaderboardRows);
+        if (
+          sorted.length === prev.length &&
+          sorted.every((r, idx) => {
+            const p = prev[idx];
+            return (
+              p &&
+              p.uid === r.uid &&
+              p.dayKey === r.dayKey &&
+              p.displayName === r.displayName &&
+              p.country === r.country &&
+              p.tradesCount === r.tradesCount &&
+              p.winCount === r.winCount &&
+              Math.abs(p.netProfitUsd - r.netProfitUsd) < 0.005
+            );
+          })
+        ) {
+          return prev;
+        }
+        return sorted;
+      });
+    },
+    []
+  );
   const quotexHydratedUidRef = useRef<string | null>(null);
   const quotexAccountModeRef = useRef<AccountMode | null>(null);
   const quotexSubsLoadedUidRef = useRef<string | null>(null);
@@ -1268,6 +1351,12 @@ export default function App() {
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const clockOffsetMsRef = useRef(0);
   clockOffsetMsRef.current = clockOffsetMs;
+  const applyClockOffset = useCallback((serverTimeMs: number) => {
+    if (!Number.isFinite(serverTimeMs)) return;
+    const nextOffset = serverTimeMs - Date.now();
+    // Only update React state on meaningful drift (> 2s) to prevent periodic leaderboard/UI jitter
+    setClockOffsetMs((prev) => (Math.abs(nextOffset - prev) > 2000 ? nextOffset : prev));
+  }, []);
   const [forexMarketOpen, setForexMarketOpen] = useState<boolean>(
     () => isForexMarketOpenUtc().open
   );
@@ -1514,7 +1603,7 @@ export default function App() {
     (data: Partial<AccountState> | null | undefined) => {
       if (!data) return;
       if (typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
-        setClockOffsetMs(data.serverTime - Date.now());
+        applyClockOffset(data.serverTime);
       }
       applySettingsWithTimestamp({
         payouts: data.payouts,
@@ -1886,7 +1975,7 @@ export default function App() {
         }
 
         if (fresh.leaderboardOk) {
-          setDailyLeaderboardEntries(fresh.leaderboardEntries);
+          commitDailyLeaderboardEntries(fresh.leaderboardEntries);
         }
 
         if (fresh.dailyBalances.length > 0) {
@@ -2545,7 +2634,7 @@ export default function App() {
         }
 
         if (isSupabaseConfigured && cloudLeaderboardOk) {
-          setDailyLeaderboardEntries(cloudLeaderboard);
+          commitDailyLeaderboardEntries(cloudLeaderboard);
         }
         if (cloudDailyRows.length > 0) {
           setDailyBalances((prev) => {
@@ -2962,7 +3051,7 @@ export default function App() {
                     typeof parsed.data.serverTime === 'number' &&
                     Number.isFinite(parsed.data.serverTime)
                   ) {
-                    setClockOffsetMs(parsed.data.serverTime - Date.now());
+                    applyClockOffset(parsed.data.serverTime);
                   }
                 }
               })
@@ -2989,7 +3078,7 @@ export default function App() {
             loadDailyLeaderboardFromSupabaseSafe(dayKey)
               .then((cloudBoardRes) => {
                 if (cloudBoardRes.ok && authRequestEpochRef.current === bootstrapEpoch) {
-                  setDailyLeaderboardEntries(cloudBoardRes.entries);
+                  commitDailyLeaderboardEntries(cloudBoardRes.entries);
                 }
               })
               .catch(() => undefined),
@@ -3213,7 +3302,7 @@ export default function App() {
                     loadDailyLeaderboardFromSupabaseSafe(dayKey)
                       .then((cloudBoardRes) => {
                         if (cloudBoardRes.ok && authRequestEpochRef.current === bootstrapEpoch) {
-                          setDailyLeaderboardEntries(cloudBoardRes.entries);
+                          commitDailyLeaderboardEntries(cloudBoardRes.entries);
                         }
                       })
                       .catch(() => undefined),
@@ -3296,7 +3385,7 @@ export default function App() {
                 return;
               }
               if (cloudBoardRes.ok) {
-                setDailyLeaderboardEntries(cloudBoardRes.entries);
+                commitDailyLeaderboardEntries(cloudBoardRes.entries);
               }
             }
             await hydratePublicSupabaseFallback();
@@ -3398,7 +3487,7 @@ export default function App() {
                 typeof serverParsed.data.serverTime === 'number' &&
                 Number.isFinite(serverParsed.data.serverTime)
               ) {
-                setClockOffsetMs(serverParsed.data.serverTime - Date.now());
+                applyClockOffset(serverParsed.data.serverTime);
                 resolvedNow = serverParsed.data.serverTime;
               }
               if (Array.isArray(serverParsed.data.leaderboard)) {
@@ -3408,7 +3497,7 @@ export default function App() {
           }
           const cloudEntries = cloudBoardRes.ok ? cloudBoardRes.entries : [];
           if (cloudBoardRes.ok) {
-            setDailyLeaderboardEntries(cloudEntries);
+            commitDailyLeaderboardEntries(cloudEntries);
           }
           const mergedCloudEntries = [...cloudEntries];
           const seenCloudUids = new Set(cloudEntries.map((c) => c.uid).filter(Boolean));
@@ -3486,7 +3575,7 @@ export default function App() {
             });
           }
           if (typeof parsed.data.serverTime === 'number' && Number.isFinite(parsed.data.serverTime)) {
-            setClockOffsetMs(parsed.data.serverTime - Date.now());
+            applyClockOffset(parsed.data.serverTime);
           }
           const resolvedNow = parsed.data.serverTime ?? localAdjustedNowMs;
           const resolvedDayKey = parsed.data.dayKey ?? getUtcDayKey(resolvedNow);
@@ -3533,7 +3622,7 @@ export default function App() {
         const cloudBoardRes = await loadDailyLeaderboardFromSupabaseSafe(localDayKey);
         if (!cloudBoardRes.ok) return;
         const cloudEntries = cloudBoardRes.entries;
-        setDailyLeaderboardEntries(cloudEntries);
+        commitDailyLeaderboardEntries(cloudEntries);
         const participants =
           user && (account.accountMode === 'LIVE' || liveTradesSnapshot.length > 0)
             ? [
@@ -4041,7 +4130,7 @@ export default function App() {
   // Real-time public Supabase leaderboard listeners (`leaderboard_daily` + `profiles` fallback)
   useEffect(() => {
     const unsubDailyBoard = subscribeDailyLeaderboardFromSupabase((entries) => {
-      setDailyLeaderboardEntries(entries);
+      commitDailyLeaderboardEntries(entries);
     }, utcDayKey);
     const unsubUsersBoard = subscribeSupabaseLeaderboardUsersRealtime((users) => {
       setQuotexLeaderboardUsers(users);
@@ -4050,7 +4139,7 @@ export default function App() {
       unsubDailyBoard();
       unsubUsersBoard();
     };
-  }, [supabaseConfigVersion, utcDayKey]);
+  }, [commitDailyLeaderboardEntries, supabaseConfigVersion, utcDayKey]);
 
   // Per-user real-time Supabase listeners (Balance, Trades History, UTC Daily Balances)
   useEffect(() => {
@@ -4527,12 +4616,7 @@ export default function App() {
         nowMs: payload.nowMs,
       });
       if (healed) {
-        setDailyLeaderboardEntries((prev) => {
-          const filtered = prev.filter(
-            (row) => !(row.dayKey === healed.dayKey && row.uid === healed.uid)
-          );
-          return [...filtered, healed].sort((a, b) => b.netProfitUsd - a.netProfitUsd);
-        });
+        commitDailyLeaderboardEntries([healed], { singleRow: true });
       }
     },
     onSessionSynced: (saved, sent) => {
@@ -4636,7 +4720,7 @@ export default function App() {
           serverStreamSupportedRef.current = data.streamSupported;
         }
         if (typeof data.serverTime === 'number' && Number.isFinite(data.serverTime)) {
-          setClockOffsetMs(data.serverTime - Date.now());
+          applyClockOffset(data.serverTime);
         }
         if (data.tickers) {
           const incomingTickers = data.tickers;
@@ -5624,9 +5708,11 @@ export default function App() {
               settledOutputs.length > 0
             ) {
               const boardDayKey = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
-              void loadDailyLeaderboardFromSupabase(boardDayKey)
-                .then((rows) => {
-                  if (rows.length > 0) setDailyLeaderboardEntries(rows);
+              void loadDailyLeaderboardFromSupabaseSafe(boardDayKey)
+                .then((res) => {
+                  if (res.ok && res.entries.length > 0) {
+                    commitDailyLeaderboardEntries(res.entries);
+                  }
                 })
                 .catch(() => undefined);
             }
@@ -7850,11 +7936,11 @@ export default function App() {
       );
       const winners = replaced
         .filter((e) => e.tradesCount > 0 && e.netProfit > 0)
-        .sort((a, b) => b.netProfit - a.netProfit)
+        .sort(compareLeaderboardEntries)
         .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
       const others = replaced
         .filter((e) => !(e.tradesCount > 0 && e.netProfit > 0))
-        .sort((a, b) => b.netProfit - a.netProfit)
+        .sort(compareLeaderboardEntries)
         .map((entry) => ({ ...entry, rank: 0 }));
       return [...winners, ...others];
     }
@@ -7927,27 +8013,34 @@ export default function App() {
     if (!hasDrift) return;
     const sig = `${activeUid}:${todayKey}:${todayDailyRow!.tradesCount}:${todayDailyRow!.netPnl}:${todayCloudRow?.tradesCount ?? -1}:${todayCloudRow?.netProfitUsd ?? 'none'}`;
     if (lastHealedLeaderboardSigRef.current === sig) return;
-    lastHealedLeaderboardSigRef.current = sig;
 
-    void syncUserLiveLeaderboardDailyToSupabase({
-      uid: activeUid,
-      email: user.email,
-      displayName: user.fullName || quotexUser?.displayName || 'Trader',
-      country: user.country || quotexUser?.country || 'BD',
-      liveClosedTrades: latestLiveClosedTradesRef.current,
-      nowMs: adjustedNowMs,
-    })
-      .then((healed) => {
-        if (!healed) return;
-        setDailyLeaderboardEntries((prev) => {
-          const filtered = prev.filter(
-            (row) => !(row.dayKey === healed.dayKey && row.uid === healed.uid)
-          );
-          return [...filtered, healed].sort((a, b) => b.netProfitUsd - a.netProfitUsd);
-        });
+    const timerId = window.setTimeout(() => {
+      if (
+        pendingCloudOpenIdsRef.current.size > 0 ||
+        uncloudedOpenTradeIdsRef.current.size > 0 ||
+        inFlightOpenPromisesRef.current.size > 0 ||
+        pendingCloudSettlementIdsRef.current.size > 0 ||
+        settlingRef.current
+      ) {
+        return;
+      }
+      lastHealedLeaderboardSigRef.current = sig;
+      void syncUserLiveLeaderboardDailyToSupabase({
+        uid: activeUid,
+        email: user.email,
+        displayName: user.fullName || quotexUser?.displayName || 'Trader',
+        country: user.country || quotexUser?.country || 'BD',
+        liveClosedTrades: latestLiveClosedTradesRef.current,
+        nowMs: Date.now() + clockOffsetMsRef.current,
       })
-      .catch(() => undefined);
-  }, [clockOffsetMs, dailyBalances, dailyLeaderboardEntries, firebaseActiveUser?.uid, quotexUser, user]);
+        .then((healed) => {
+          if (!healed) return;
+          commitDailyLeaderboardEntries([healed], { singleRow: true });
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearTimeout(timerId);
+  }, [clockOffsetMs, commitDailyLeaderboardEntries, dailyBalances, dailyLeaderboardEntries, firebaseActiveUser?.uid, quotexUser, user]);
 
   const effectiveLeaderboardResetAt = useMemo(() => {
     const adjustedNow = Date.now() + clockOffsetMs;

@@ -39,6 +39,7 @@ import {
 } from '../shared/trading.ts';
 import {
   buildLiveDailyLeaderboard,
+  compareLeaderboardEntries,
   getLeaderboardUtcDayKey,
   getLeaderboardWindowBounds,
   type CloudDailyLeaderboardRow,
@@ -877,10 +878,11 @@ export async function createBrokerApp(
     });
     const winners = patchedEntries
       .filter((e) => e.tradesCount > 0 && e.netProfit > 0)
-      .sort((a, b) => b.netProfit - a.netProfit)
+      .sort(compareLeaderboardEntries)
       .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
     const others = patchedEntries
       .filter((e) => !(e.tradesCount > 0 && e.netProfit > 0))
+      .sort(compareLeaderboardEntries)
       .map((entry) => ({ ...entry, rank: 0 }));
 
     return {

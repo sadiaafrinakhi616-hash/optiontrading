@@ -473,9 +473,9 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   const adjustedNowMs = nowMs + clockOffsetMs;
   const currentWindowBounds = getLeaderboardWindowBounds(adjustedNowMs);
   const isPastPropReset =
-    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && adjustedNowMs >= resetAtMs;
+    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && adjustedNowMs >= resetAtMs + 2000;
   const effectiveResetAtMs =
-    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && !isPastPropReset
+    typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && adjustedNowMs < resetAtMs
       ? resetAtMs
       : currentWindowBounds.nextResetAtMs;
   const remainingResetMs = Math.max(0, effectiveResetAtMs - adjustedNowMs);
@@ -704,9 +704,13 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                 rowBg = 'bg-gradient-to-r from-emerald-500/[0.14] via-emerald-500/[0.05] to-transparent hover:from-emerald-500/[0.18]';
               }
 
+              const rowKey = entry.uid?.trim()
+                ? `uid:${entry.uid.trim()}`
+                : `${entry.isCurrentUser ? 'me' : 'row'}:${entry.traderName.trim().toLowerCase()}::${resolveCountryCode(entry.country)}`;
+
               return (
                 <div
-                  key={`${entry.displayRank}-${entry.traderName}`}
+                  key={rowKey}
                   data-testid={`leaderboard-row-${entry.displayRank}`}
                   className={`px-3 sm:px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${rowBg}`}
                 >

@@ -2633,6 +2633,9 @@ export async function loadDailyLeaderboardFromSupabaseSafe(
       .eq('day_key', dayKey)
       .eq('is_public_leaderboard', true)
       .order('net_profit_usd', { ascending: false })
+      .order('win_count', { ascending: false })
+      .order('trades_count', { ascending: false })
+      .order('user_id', { ascending: true })
       .limit(100);
 
     if (error) {
