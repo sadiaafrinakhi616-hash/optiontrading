@@ -2461,5 +2461,56 @@ export function reconcileAccountStateWithPendingTrades(
   };
 }
 
-
-
+/**
+ * Monotonically merges an incoming active-trades snapshot with existing local/server trades.
+ * Never drops a non-expired, non-closed, non-failed active trade simply because a stale or
+ * out-of-order snapshot omitted it (fixes rapid multi-entry 3 -> 1 -> 3 flicker).
+ */
+export function mergeActiveTradesMonotonic(params: {
+  incoming: readonly ActiveTrade[];
+  existing: readonly ActiveTrade[];
+  closedIds?: ReadonlySet<string>;
+  failedIds?: ReadonlySet<string>;
+  protectedIds?: ReadonlySet<string>;
+  nowMs?: number;
+  expiryGraceMs?: number;
+}): {
+  activeTrades: ActiveTrade[];
+  retainedMissingCount: number;
+} {
+  const {
+    incoming,
+    existing,
+    closedIds,
+    failedIds,
+    protectedIds,
+    nowMs = Date.now(),
+    expiryGraceMs = 5_000,
+  } = params;
+  const byId = new Map<string, ActiveTrade>();
+  for (const t of incoming) {
+    if (!t || !t.id) continue;
+    if (closedIds?.has(t.id) || failedIds?.has(t.id)) continue;
+    if (!byId.has(t.id)) {
+      byId.set(t.id, t);
+    }
+  }
+  let retainedMissingCount = 0;
+  for (const t of existing) {
+    if (!t || !t.id || byId.has(t.id)) continue;
+    if (closedIds?.has(t.id) || failedIds?.has(t.id)) continue;
+    const isProtected = Boolean(protectedIds?.has(t.id));
+    const isStillLive =
+      typeof t.expiresAt === 'number' &&
+      Number.isFinite(t.expiresAt) &&
+      t.expiresAt > nowMs - expiryGraceMs;
+    if (isProtected || isStillLive) {
+      byId.set(t.id, t);
+      retainedMissingCount += 1;
+    }
+  }
+  const activeTrades = Array.from(byId.values()).sort((a, b) =>
+    b.openedAt !== a.openedAt ? b.openedAt - a.openedAt : a.id.localeCompare(b.id)
+  );
+  return { activeTrades, retainedMissingCount };
+}

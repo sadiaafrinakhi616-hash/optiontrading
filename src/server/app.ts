@@ -23,6 +23,7 @@ import {
   isValidExpiration,
   isValidTimeframe,
   isValidTradeDurationSeconds,
+  mergeActiveTradesMonotonic,
   mergeClosedTradesById,
   validateDepositForMethod,
   validateTradeOrder,
@@ -1640,10 +1641,12 @@ export async function createBrokerApp(
       sbSnapshot.pendingLiveTrades.length > 0 ||
       sbSnapshot.totalTurnover > 0;
     const snapNowMs = Date.now();
+    const sbPendingIds = new Set(sbSnapshot.pendingLiveTrades.map((t) => t.id));
     const localHasNewerPendingTrades = user.account.live.activeTrades.some(
       (t) =>
         !recentlySettledCloudTradeIds.has(t.id) &&
-        (t.openedAt > sbUpdatedAt || snapNowMs - t.openedAt < 15_000)
+        !sbPendingIds.has(t.id) &&
+        t.expiresAt > snapNowMs - 5_000
     );
     const localHasMoreTradesAndNewer =
       localUpdatedAt > sbUpdatedAt &&
@@ -1683,29 +1686,25 @@ export async function createBrokerApp(
     const allClosedIds = new Set(user.account.live.closedTrades.map((t) => t.id));
 
     if (shouldAdoptSbState) {
-      const activeById = new Map<string, ActiveTrade>();
-      for (const t of sbSnapshot.pendingLiveTrades) {
-        if (!allClosedIds.has(t.id)) {
-          activeById.set(t.id, { ...t, stakeDeducted: true });
-        }
+      const normalizedIncoming = sbSnapshot.pendingLiveTrades.map((t) => ({
+        ...t,
+        stakeDeducted: true,
+      }));
+      const mergedActive = mergeActiveTradesMonotonic({
+        incoming: normalizedIncoming,
+        existing: user.account.live.activeTrades,
+        closedIds: allClosedIds,
+        failedIds: new Set(recentlySettledCloudTradeIds.keys()),
+        nowMs: snapNowMs,
+        expiryGraceMs: 5_000,
+      });
+      user.account.live.activeTrades = mergedActive.activeTrades;
+      if (mergedActive.retainedMissingCount === 0) {
+        user.account.live.balance = computeAvailableLiveBalance(
+          sbSnapshot.account.liveBalance,
+          user.account.live.activeTrades
+        );
       }
-      for (const t of user.account.live.activeTrades) {
-        if (
-          !allClosedIds.has(t.id) &&
-          !recentlySettledCloudTradeIds.has(t.id) &&
-          !activeById.has(t.id) &&
-          (t.openedAt > sbUpdatedAt || snapNowMs - t.openedAt < 15_000)
-        ) {
-          activeById.set(t.id, t);
-        }
-      }
-      user.account.live.activeTrades = Array.from(activeById.values()).sort(
-        (a, b) => b.openedAt - a.openedAt
-      );
-      user.account.live.balance = computeAvailableLiveBalance(
-        sbSnapshot.account.liveBalance,
-        user.account.live.activeTrades
-      );
       user.account.demo.balance = sbSnapshot.account.demoBalance;
       user.account.activeMode = sbSnapshot.account.activeMode;
       user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, sbUpdatedAt);
@@ -3613,25 +3612,14 @@ export async function createBrokerApp(
       }
       if (validActive.length > 0 || user.account.live.activeTrades.some((t) => closedIdSet.has(t.id))) {
         const nowSyncMs = Date.now();
-        const activeById = new Map<string, ActiveTrade>();
-        for (const t of validActive) {
-          if (!closedIdSet.has(t.id)) {
-            activeById.set(t.id, t);
-          }
-        }
-        for (const t of user.account.live.activeTrades) {
-          if (
-            !closedIdSet.has(t.id) &&
-            !recentlySettledCloudTradeIds.has(t.id) &&
-            !activeById.has(t.id) &&
-            (t.openedAt > cloudLedgerAt || nowSyncMs - t.openedAt < 15_000)
-          ) {
-            activeById.set(t.id, t);
-          }
-        }
-        const nextActive = Array.from(activeById.values()).sort(
-          (a, b) => b.openedAt - a.openedAt
-        );
+        const { activeTrades: nextActive } = mergeActiveTradesMonotonic({
+          incoming: validActive,
+          existing: user.account.live.activeTrades,
+          closedIds: closedIdSet,
+          failedIds: new Set(recentlySettledCloudTradeIds.keys()),
+          nowMs: nowSyncMs,
+          expiryGraceMs: 5_000,
+        });
         if (nextActive.map((t) => t.id).join('|') !== user.account.live.activeTrades.map((t) => t.id).join('|')) {
           user.account.live.activeTrades = nextActive;
           changed = true;

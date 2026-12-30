@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   capTransactionsPreservingWalletHistory,
+  mergeActiveTradesMonotonic,
   mergeClosedTradesById,
   mergeWalletRequestsById,
   mergeWalletTransactionsById,
@@ -341,3 +342,70 @@ test('mergeWalletTransactionsById deduplicates server and Supabase deposit rows 
   assert.equal(depRows[0].balanceAfter, 500);
   assert.equal(merged.filter((t) => t.requestId === 'wd-500').length, 1);
 });
+
+test('mergeActiveTradesMonotonic prevents 3 -> 1 -> 3 active trade flicker past 20s and clears on settle/fail/expiry', () => {
+  const openedAt = 1_700_000_000_000;
+  const makeOpen = (id: string, offsetMs: number, durationSec = 60): ActiveTrade => ({
+    id,
+    symbol: 'EURUSD_OTC',
+    pair: 'EUR/USD (OTC)',
+    direction: 'UP',
+    amount: 50,
+    payoutPercent: 85,
+    entryPrice: 1.0915,
+    openedAt: openedAt + offsetMs,
+    expiresAt: openedAt + offsetMs + durationSec * 1000,
+    durationSeconds: durationSec as ActiveTrade['durationSeconds'],
+    stakeDeducted: true,
+  });
+
+  const t1 = makeOpen('tr-up-0001', 0);
+  const t2 = makeOpen('tr-up-0002', 120);
+  const t3 = makeOpen('tr-up-0003', 250);
+
+  // 25s after open (past the old 15s/20s guard): stale snapshot contains only 1 entry
+  const midTradeMerge = mergeActiveTradesMonotonic({
+    incoming: [t1],
+    existing: [t3, t2, t1],
+    nowMs: openedAt + 25_000,
+  });
+  assert.deepEqual(
+    midTradeMerge.activeTrades.map((t) => t.id),
+    ['tr-up-0003', 'tr-up-0002', 'tr-up-0001']
+  );
+  assert.equal(midTradeMerge.retainedMissingCount, 2);
+
+  // Settled trade is immediately dropped
+  const afterSettle = mergeActiveTradesMonotonic({
+    incoming: [t1],
+    existing: [t3, t2, t1],
+    closedIds: new Set(['tr-up-0002']),
+    nowMs: openedAt + 25_000,
+  });
+  assert.deepEqual(
+    afterSettle.activeTrades.map((t) => t.id),
+    ['tr-up-0003', 'tr-up-0001']
+  );
+
+  // Failed/rolled-back trade is immediately dropped
+  const afterFail = mergeActiveTradesMonotonic({
+    incoming: [t1],
+    existing: [t3, t2, t1],
+    failedIds: new Set(['tr-up-0003']),
+    nowMs: openedAt + 25_000,
+  });
+  assert.deepEqual(
+    afterFail.activeTrades.map((t) => t.id),
+    ['tr-up-0002', 'tr-up-0001']
+  );
+
+  // Once expired past grace window (e.g. +70s for 60s trades), omitted trades are dropped cleanly
+  const afterExpiry = mergeActiveTradesMonotonic({
+    incoming: [],
+    existing: [t3, t2, t1],
+    nowMs: openedAt + 70_000,
+  });
+  assert.equal(afterExpiry.activeTrades.length, 0);
+  assert.equal(afterExpiry.retainedMissingCount, 0);
+});
+

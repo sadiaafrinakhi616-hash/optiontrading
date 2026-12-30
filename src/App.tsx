@@ -175,6 +175,7 @@ import {
   isOtcSymbol,
   isValidAssetSymbol,
   isValidExpiration,
+  mergeActiveTradesMonotonic,
   mergeClosedTradesById,
   mergeWalletRequestsById,
   mergeWalletTransactionsById,
@@ -1759,38 +1760,28 @@ export default function App() {
             uncloudedOpenTradeIdsRef.current.size > 0 ||
             inFlightOpenPromisesRef.current.size > 0;
           const nowGuardMs = Date.now() + clockOffsetMsRef.current;
-          const hasRecentLocalOpens =
-            allowMerge &&
-            prev.activeTrades.some(
-              (t) =>
-                !closedIds.has(t.id) &&
-                !failedOpenTradeIdsRef.current.has(t.id) &&
-                nowGuardMs - t.openedAt < 15_000
-            );
-          const activeTradesBase = (() => {
-            if (!allowMerge || (!hasInFlightOpens && !hasRecentLocalOpens)) {
-              return mergedIncomingActive;
-            }
-            const byId = new Map<string, ActiveTrade>();
-            for (const t of mergedIncomingActive) {
-              if (!closedIds.has(t.id) && !failedOpenTradeIdsRef.current.has(t.id)) {
-                byId.set(t.id, t);
-              }
-            }
-            for (const t of prev.activeTrades) {
-              if (
-                !byId.has(t.id) &&
-                !closedIds.has(t.id) &&
-                !failedOpenTradeIdsRef.current.has(t.id) &&
-                (hasInFlightOpens
-                  ? t.expiresAt > nowGuardMs - 5_000
-                  : nowGuardMs - t.openedAt < 15_000)
-              ) {
-                byId.set(t.id, t);
-              }
-            }
-            return Array.from(byId.values()).sort((a, b) => b.openedAt - a.openedAt);
-          })();
+          const protectedIds = new Set<string>();
+          for (const id of pendingCloudOpenIdsRef.current) protectedIds.add(id);
+          for (const id of uncloudedOpenTradeIdsRef.current) protectedIds.add(id);
+          for (const id of inFlightOpenPromisesRef.current.keys()) protectedIds.add(id);
+          for (const id of pendingOptimisticTradesRef.current.keys()) protectedIds.add(id);
+          const mergedActiveResult = allowMerge
+            ? mergeActiveTradesMonotonic({
+                incoming: mergedIncomingActive,
+                existing: prev.activeTrades,
+                closedIds,
+                failedIds: failedOpenTradeIdsRef.current,
+                protectedIds,
+                nowMs: nowGuardMs,
+                expiryGraceMs: 5_000,
+              })
+            : {
+                activeTrades: mergedIncomingActive.filter(
+                  (t) => !closedIds.has(t.id) && !failedOpenTradeIdsRef.current.has(t.id)
+                ),
+                retainedMissingCount: 0,
+              };
+          const activeTradesBase = mergedActiveResult.activeTrades;
           const baseMerged: AccountState = {
             ...data,
             accountMode: 'LIVE',
@@ -1812,6 +1803,7 @@ export default function App() {
             allowMerge &&
             (options?.preserveLocalLiveBalance ||
               hasInFlightOpens ||
+              mergedActiveResult.retainedMissingCount > 0 ||
               pendingCloudSettlementIdsRef.current.size > 0 ||
               lastLocalLiveSettleAtRef.current > (data.ledgerUpdatedAt ?? 0) ||
               (data.ledgerUpdatedAt ?? 0) < ledgerUpdatedAtRef.current)
@@ -2148,36 +2140,31 @@ export default function App() {
             }
           }
           const pendingOpenSnap = new Set(pendingCloudOpenIdsRef.current);
-          const pendingIdsFromCloud = new Set(pendingLive.map((t) => t.id));
           const nowGuardMs = Date.now() + clockOffsetMsRef.current;
-          const localUncommittedOpens =
-            accountRef.current.accountMode === 'LIVE'
-              ? accountRef.current.activeTrades.filter(
-                  (t) =>
-                    !pendingIdsFromCloud.has(t.id) &&
-                    !closedIds.has(t.id) &&
-                    !failedOpenTradeIdsRef.current.has(t.id) &&
-                    (pendingOpenSnap.has(t.id) ||
-                      uncloudedOpenTradeIdsRef.current.has(t.id) ||
-                      inFlightOpenPromisesRef.current.has(t.id) ||
-                      t.openedAt > cloudAccount.ledgerUpdatedAt ||
-                      nowGuardMs - t.openedAt < 20_000)
-                )
-              : [];
-          const mergedActiveById = new Map<string, ActiveTrade>();
-          for (const t of [...localUncommittedOpens, ...pendingLive]) {
-            if (!closedIds.has(t.id) && !mergedActiveById.has(t.id)) {
-              mergedActiveById.set(t.id, t);
-            }
+          const protectedOpenIds = new Set<string>(pendingOpenSnap);
+          for (const id of uncloudedOpenTradeIdsRef.current) protectedOpenIds.add(id);
+          for (const id of inFlightOpenPromisesRef.current.keys()) protectedOpenIds.add(id);
+          for (const id of pendingOptimisticTradesRef.current.keys()) protectedOpenIds.add(id);
+          const mergedRefreshResult = mergeActiveTradesMonotonic({
+            incoming: pendingLive,
+            existing:
+              accountRef.current.accountMode === 'LIVE' ? accountRef.current.activeTrades : [],
+            closedIds,
+            failedIds: failedOpenTradeIdsRef.current,
+            protectedIds: protectedOpenIds,
+            nowMs: nowGuardMs,
+            expiryGraceMs: 5_000,
+          });
+          const nextLiveActive = mergedRefreshResult.activeTrades;
+          const mergedCommittedIds = new Set<string>(cloudCommittedOpenIdsRef.current);
+          if (Array.isArray(cloudQuotexUser?.committedOpenTradeIds)) {
+            for (const cid of cloudQuotexUser.committedOpenTradeIds) mergedCommittedIds.add(cid);
           }
-          const nextLiveActive = Array.from(mergedActiveById.values()).sort(
-            (a, b) => b.openedAt - a.openedAt
-          );
           const availableLive = computeAvailableLiveBalance(
             cloudAccount.liveBalance,
             nextLiveActive,
             pendingOpenSnap,
-            cloudQuotexUser?.committedOpenTradeIds
+            mergedCommittedIds
           );
 
           if (
@@ -2204,28 +2191,31 @@ export default function App() {
               return prev;
             }
             const isLive = prev.accountMode === 'LIVE';
-            let nextActive = isLive ? nextLiveActive : prev.activeTrades;
-            if (isLive) {
-              const latestActiveMap = new Map(nextLiveActive.map((t) => [t.id, t]));
-              const guardNow = Date.now() + clockOffsetMsRef.current;
-              for (const existing of prev.activeTrades) {
-                if (
-                  !latestActiveMap.has(existing.id) &&
-                  !closedIds.has(existing.id) &&
-                  !failedOpenTradeIdsRef.current.has(existing.id) &&
-                  (pendingCloudOpenIdsRef.current.has(existing.id) ||
-                    uncloudedOpenTradeIdsRef.current.has(existing.id) ||
-                    inFlightOpenPromisesRef.current.has(existing.id) ||
-                    existing.openedAt > cloudAccount.ledgerUpdatedAt ||
-                    guardNow - existing.openedAt < 20_000)
-                ) {
-                  latestActiveMap.set(existing.id, existing);
-                }
-              }
-              nextActive = Array.from(latestActiveMap.values()).sort(
-                (a, b) => b.openedAt - a.openedAt
-              );
-            }
+            const guardNow = Date.now() + clockOffsetMsRef.current;
+            const liveProtectedIds = new Set<string>(pendingCloudOpenIdsRef.current);
+            for (const id of uncloudedOpenTradeIdsRef.current) liveProtectedIds.add(id);
+            for (const id of inFlightOpenPromisesRef.current.keys()) liveProtectedIds.add(id);
+            for (const id of pendingOptimisticTradesRef.current.keys()) liveProtectedIds.add(id);
+            const liveMergeAtCommit = isLive
+              ? mergeActiveTradesMonotonic({
+                  incoming: nextLiveActive,
+                  existing: prev.activeTrades,
+                  closedIds,
+                  failedIds: failedOpenTradeIdsRef.current,
+                  protectedIds: liveProtectedIds,
+                  nowMs: guardNow,
+                  expiryGraceMs: 5_000,
+                })
+              : { activeTrades: prev.activeTrades, retainedMissingCount: 0 };
+            const nextActive = isLive ? liveMergeAtCommit.activeTrades : prev.activeTrades;
+            const keepPrevLiveBalance =
+              isLive &&
+              (mergedRefreshResult.retainedMissingCount > 0 ||
+                liveMergeAtCommit.retainedMissingCount > 0 ||
+                pendingCloudOpenIdsRef.current.size > 0 ||
+                uncloudedOpenTradeIdsRef.current.size > 0 ||
+                inFlightOpenPromisesRef.current.size > 0);
+            const resolvedLiveBalance = keepPrevLiveBalance ? prev.liveBalance : availableLive;
             const nextClosed = isLive
               ? fresh.subcollections !== null && !fresh.subcollections.hadTradesError
                 ? mergeClosedTradesById(closedLive, prev.closedTrades.filter((t) => pendingCloudSettlementIdsRef.current.has(t.id)), 500)
@@ -2243,7 +2233,7 @@ export default function App() {
                 : prev.transactions;
 
             liveLedgerRef.current = {
-              liveBalance: availableLive,
+              liveBalance: resolvedLiveBalance,
               activeTrades: isLive ? nextActive : nextLiveActive,
               closedTrades: closedLive,
               transactions:
@@ -2260,8 +2250,8 @@ export default function App() {
             const updated: AccountState = {
               ...prev,
               demoBalance: nextDemoBalance,
-              liveBalance: availableLive,
-              balance: isLive ? availableLive : nextDemoBalance,
+              liveBalance: resolvedLiveBalance,
+              balance: isLive ? resolvedLiveBalance : nextDemoBalance,
               activeTrades: nextActive,
               closedTrades: nextClosed,
               transactions: nextTransactions,
@@ -2878,40 +2868,45 @@ export default function App() {
               : cloudSubs?.liveClosedTrades ?? [];
           const cloudClosedIds = new Set(cloudClosed.map((t) => t.id));
           for (const sid of settledTradeIdsRef.current) cloudClosedIds.add(sid);
-          const pendingCloudIds = new Set(pendingLive.map((t) => t.id));
           const nowHydrateGuardMs = Date.now() + clockOffsetMsRef.current;
-          const preservedLocalOpens =
-            accountRef.current.accountMode === 'LIVE'
-              ? accountRef.current.activeTrades.filter(
-                  (t) =>
-                    !pendingCloudIds.has(t.id) &&
-                    !cloudClosedIds.has(t.id) &&
-                    !failedOpenTradeIdsRef.current.has(t.id) &&
-                    (pendingOpenSnapAtHydrate.has(t.id) ||
-                      uncloudedOpenTradeIdsRef.current.has(t.id) ||
-                      inFlightOpenPromisesRef.current.has(t.id) ||
-                      deductedLiveTradeIdsRef.current.has(t.id) ||
-                      t.openedAt > cloudLedgerAt ||
-                      nowHydrateGuardMs - t.openedAt < 20_000)
-                )
-              : [];
-          const mergedHydrateActiveById = new Map<string, ActiveTrade>();
-          for (const t of [...preservedLocalOpens, ...pendingLive]) {
-            if (!cloudClosedIds.has(t.id) && !mergedHydrateActiveById.has(t.id)) {
-              mergedHydrateActiveById.set(t.id, t);
+          const hydrateProtectedIds = new Set<string>(pendingOpenSnapAtHydrate);
+          for (const id of uncloudedOpenTradeIdsRef.current) hydrateProtectedIds.add(id);
+          for (const id of inFlightOpenPromisesRef.current.keys()) hydrateProtectedIds.add(id);
+          for (const id of pendingOptimisticTradesRef.current.keys()) hydrateProtectedIds.add(id);
+          for (const id of deductedLiveTradeIdsRef.current) {
+            if (!cloudClosedIds.has(id) && !failedOpenTradeIdsRef.current.has(id)) {
+              const existing = accountRef.current.activeTrades.find((t) => t.id === id);
+              if (existing && existing.expiresAt > nowHydrateGuardMs - 5_000) {
+                hydrateProtectedIds.add(id);
+              }
             }
           }
-          const nextLiveActive = Array.from(mergedHydrateActiveById.values()).sort(
-            (a, b) => b.openedAt - a.openedAt
-          );
-          const cloudAvailableLive = hasInFlightLiveMutationsAtHydrate
-            ? accountRef.current.liveBalance
-            : computeAvailableLiveBalance(
-                cloudAccount.liveBalance,
-                nextLiveActive,
-                pendingOpenSnapAtHydrate,
-                cloudQuotexUser?.committedOpenTradeIds
-              );
+          const mergedHydrateResult = mergeActiveTradesMonotonic({
+            incoming: pendingLive,
+            existing:
+              accountRef.current.accountMode === 'LIVE' ? accountRef.current.activeTrades : [],
+            closedIds: cloudClosedIds,
+            failedIds: failedOpenTradeIdsRef.current,
+            protectedIds: hydrateProtectedIds,
+            nowMs: nowHydrateGuardMs,
+            expiryGraceMs: 5_000,
+          });
+          const nextLiveActive = mergedHydrateResult.activeTrades;
+          const mergedHydrateCommittedIds = new Set<string>(cloudCommittedOpenIdsRef.current);
+          if (Array.isArray(cloudQuotexUser?.committedOpenTradeIds)) {
+            for (const cid of cloudQuotexUser.committedOpenTradeIds) {
+              mergedHydrateCommittedIds.add(cid);
+            }
+          }
+          const cloudAvailableLive =
+            hasInFlightLiveMutationsAtHydrate || mergedHydrateResult.retainedMissingCount > 0
+              ? accountRef.current.liveBalance
+              : computeAvailableLiveBalance(
+                  cloudAccount.liveBalance,
+                  nextLiveActive,
+                  pendingOpenSnapAtHydrate,
+                  mergedHydrateCommittedIds
+                );
 
           if (
             (!hadSessionDemoLedger ||
@@ -2939,24 +2934,28 @@ export default function App() {
 
           setAccount((prev) => {
             const isLive = effectiveAccountMode === 'LIVE';
-            const mergedIds = new Set(nextLiveActive.map((t) => t.id));
-            const brandNewLocalOpens =
+            const commitGuardNow = Date.now() + clockOffsetMsRef.current;
+            const commitProtectedIds = new Set<string>(pendingCloudOpenIdsRef.current);
+            for (const id of uncloudedOpenTradeIdsRef.current) commitProtectedIds.add(id);
+            for (const id of inFlightOpenPromisesRef.current.keys()) commitProtectedIds.add(id);
+            for (const id of pendingOptimisticTradesRef.current.keys()) commitProtectedIds.add(id);
+            const commitMergeResult =
               isLive && prev.accountMode === 'LIVE'
-                ? prev.activeTrades.filter(
-                    (t) =>
-                      !mergedIds.has(t.id) &&
-                      !cloudClosedIds.has(t.id) &&
-                      (pendingCloudOpenIdsRef.current.has(t.id) ||
-                        uncloudedOpenTradeIdsRef.current.has(t.id) ||
-                        deductedLiveTradeIdsRef.current.has(t.id))
-                  )
-                : [];
-            const finalLiveActive =
-              brandNewLocalOpens.length > 0
-                ? [...brandNewLocalOpens, ...nextLiveActive]
-                : nextLiveActive;
+                ? mergeActiveTradesMonotonic({
+                    incoming: nextLiveActive,
+                    existing: prev.activeTrades,
+                    closedIds: cloudClosedIds,
+                    failedIds: failedOpenTradeIdsRef.current,
+                    protectedIds: commitProtectedIds,
+                    nowMs: commitGuardNow,
+                    expiryGraceMs: 5_000,
+                  })
+                : { activeTrades: nextLiveActive, retainedMissingCount: 0 };
+            const finalLiveActive = commitMergeResult.activeTrades;
             const keepOptimisticBalance =
-              hasInFlightLiveMutationsAtHydrate || brandNewLocalOpens.length > 0;
+              hasInFlightLiveMutationsAtHydrate ||
+              mergedHydrateResult.retainedMissingCount > 0 ||
+              commitMergeResult.retainedMissingCount > 0;
             const effectiveLiveBalance = keepOptimisticBalance
               ? prev.liveBalance
               : cloudAvailableLive;
@@ -7103,7 +7102,14 @@ export default function App() {
               }
               uncloudedOpenTradeIdsRef.current.add(localTrade.id);
               pendingCloudOpenIdsRef.current.delete(localTrade.id);
-              if (pendingCloudOpenIdsRef.current.size === 0) {
+              const otherOpensOnUnclouded = Array.from(inFlightOpenPromisesRef.current.keys()).some(
+                (id) => id !== localTrade.id
+              );
+              if (
+                pendingCloudOpenIdsRef.current.size === 0 &&
+                uncloudedOpenTradeIdsRef.current.size === 0 &&
+                !otherOpensOnUnclouded
+              ) {
                 lastLocalLiveOpenAtRef.current = 0;
               }
             }
@@ -7145,7 +7151,20 @@ export default function App() {
                 'Failed to execute trade.'
               );
 
-              pendingOptimisticTradesRef.current.delete(localTrade.id);
+              const serverConfirmedThisTrade =
+                cloudOpenSucceeded ||
+                settledTradeIdsRef.current.has(localTrade.id) ||
+                Boolean(
+                  parsed.data?.state?.activeTrades?.some((t) => t.id === localTrade.id) ||
+                    parsed.data?.state?.closedTrades?.some((t) => t.id === localTrade.id)
+                );
+              if (parsed.ok && serverConfirmedThisTrade) {
+                pendingOptimisticTradesRef.current.delete(localTrade.id);
+              } else if (!parsed.ok && !cloudOpenSucceeded) {
+                pendingOptimisticTradesRef.current.delete(localTrade.id);
+              } else if (parsed.isBackendUnavailable) {
+                pendingOptimisticTradesRef.current.delete(localTrade.id);
+              }
 
               if (parsed.isBackendUnavailable) {
                 if (!hasExternalApiBase()) {
@@ -7160,7 +7179,14 @@ export default function App() {
                   uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
                   pendingCloudOpenIdsRef.current.delete(localTrade.id);
                   failedOpenTradeIdsRef.current.add(localTrade.id);
-                  if (pendingCloudOpenIdsRef.current.size === 0) {
+                  const otherOpensOnMirrorFail = Array.from(
+                    inFlightOpenPromisesRef.current.keys()
+                  ).some((id) => id !== localTrade.id);
+                  if (
+                    pendingCloudOpenIdsRef.current.size === 0 &&
+                    uncloudedOpenTradeIdsRef.current.size === 0 &&
+                    !otherOpensOnMirrorFail
+                  ) {
                     lastLocalLiveOpenAtRef.current = 0;
                   }
                   setAccount((prev) => {
@@ -7192,7 +7218,14 @@ export default function App() {
                 cloudCommittedOpenIdsRef.current.add(localTrade.id);
                 uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
-                if (pendingCloudOpenIdsRef.current.size === 0) {
+                const otherOpensOnServerOk = Array.from(
+                  inFlightOpenPromisesRef.current.keys()
+                ).some((id) => id !== localTrade.id);
+                if (
+                  pendingCloudOpenIdsRef.current.size === 0 &&
+                  uncloudedOpenTradeIdsRef.current.size === 0 &&
+                  !otherOpensOnServerOk
+                ) {
                   lastLocalLiveOpenAtRef.current = 0;
                 }
                 const serverUpdatedAt = parsed.data?.state?.ledgerUpdatedAt;
@@ -7238,7 +7271,14 @@ export default function App() {
                 uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
                 failedOpenTradeIdsRef.current.add(localTrade.id);
-                if (pendingCloudOpenIdsRef.current.size === 0) {
+                const otherOpensOnMirrorCatch = Array.from(
+                  inFlightOpenPromisesRef.current.keys()
+                ).some((id) => id !== localTrade.id);
+                if (
+                  pendingCloudOpenIdsRef.current.size === 0 &&
+                  uncloudedOpenTradeIdsRef.current.size === 0 &&
+                  !otherOpensOnMirrorCatch
+                ) {
                   lastLocalLiveOpenAtRef.current = 0;
                 }
                 setAccount((prev) => {
