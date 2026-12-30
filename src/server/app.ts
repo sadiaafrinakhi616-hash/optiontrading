@@ -1706,7 +1706,14 @@ export async function createBrokerApp(
         );
       }
       user.account.demo.balance = sbSnapshot.account.demoBalance;
-      user.account.activeMode = sbSnapshot.account.activeMode;
+      const keepLiveMode =
+        sbSnapshot.account.activeMode === 'DEMO' &&
+        user.account.activeMode === 'LIVE' &&
+        (localUpdatedAt > sbUpdatedAt ||
+          mergedActive.retainedMissingCount > 0 ||
+          localHasNewerPendingTrades ||
+          user.account.live.activeTrades.some((t) => t.expiresAt > snapNowMs - 5_000));
+      user.account.activeMode = keepLiveMode ? 'LIVE' : sbSnapshot.account.activeMode;
       user.account.ledgerUpdatedAt = Math.max(localUpdatedAt, sbUpdatedAt);
     } else {
       user.account.live.activeTrades = user.account.live.activeTrades.filter(
@@ -2329,7 +2336,7 @@ export async function createBrokerApp(
     maybeLazyStepMarkets();
     if (isServerSupabaseConfigured()) {
       // Hydrate platform first so a cached platform snapshot never overwrites fresh user balance/trades.
-      await hydratePlatformFromCloud();
+      await hydratePlatformFromCloud(false, { skipAdmin: true });
       await hydrateAuthenticatedUserFromHeaders(req, true);
     } else {
       await hydrateAuthenticatedUserFromHeaders(req);
@@ -3450,9 +3457,7 @@ export async function createBrokerApp(
       return;
     }
     ctx.account.activeMode = mode;
-    if (ctx.account.live.balance > 0 || hasRealLiveDebitOrTradeActivity(ctx.account)) {
-      touchUserLedger(ctx.account);
-    }
+    touchUserLedger(ctx.account);
     ctx.persist();
     const settled = await settleExpiredTradesForAccount(
       ctx.account,
@@ -4077,10 +4082,14 @@ export async function createBrokerApp(
       entryPrice,
       clientTradeId,
       clientOpenedAt,
+      accountMode: requestedAccountModeRaw,
       cloudStakeDeducted,
       cloudBalanceAfter,
       cloudLedgerUpdatedAt,
     } = req.body ?? {};
+    const requestedAccountMode: AccountMode | null = isValidAccountMode(requestedAccountModeRaw)
+      ? requestedAccountModeRaw
+      : null;
     const alreadyDeductedInSupabase = cloudStakeDeducted === true;
     const hasWarmCloudHint =
       alreadyDeductedInSupabase &&
@@ -4098,13 +4107,19 @@ export async function createBrokerApp(
       undefined,
       ctx.user?.id
     );
+    const tradeMode: AccountMode = requestedAccountMode ?? ctx.account.activeMode;
+    const tradeLedger = getLedger(ctx.account, tradeMode);
+    if (requestedAccountMode && ctx.account.activeMode !== requestedAccountMode) {
+      ctx.account.activeMode = requestedAccountMode;
+      touchUserLedger(ctx.account);
+    }
 
     const validClientTradeId =
       typeof clientTradeId === 'string' && CLIENT_TRADE_ID_PATTERN.test(clientTradeId)
         ? clientTradeId
         : null;
     if (validClientTradeId) {
-      const existingActive = ctx.ledger.activeTrades.find((t) => t.id === validClientTradeId);
+      const existingActive = tradeLedger.activeTrades.find((t) => t.id === validClientTradeId);
       if (existingActive) {
         res.status(200).json({
           trade: existingActive,
@@ -4113,7 +4128,7 @@ export async function createBrokerApp(
         });
         return;
       }
-      const existingClosed = ctx.ledger.closedTrades.find((t) => t.id === validClientTradeId);
+      const existingClosed = tradeLedger.closedTrades.find((t) => t.id === validClientTradeId);
       if (existingClosed) {
         res.status(200).json({
           duplicate: true,
@@ -4132,15 +4147,14 @@ export async function createBrokerApp(
       typeof cloudBalanceAfter === 'number' && Number.isFinite(cloudBalanceAfter) && cloudBalanceAfter >= 0
         ? Math.round(cloudBalanceAfter * 100) / 100
         : null;
-    const alreadyCloudDeductedLive =
-      alreadyDeductedInSupabase && ctx.account.activeMode === 'LIVE';
+    const alreadyCloudDeductedLive = alreadyDeductedInSupabase && tradeMode === 'LIVE';
     const balanceForValidation =
       alreadyCloudDeductedLive && Number.isFinite(parsedAmount) && parsedAmount > 0
         ? Math.round(
-            (cloudPostOpenBalance !== null ? cloudPostOpenBalance + parsedAmount : ctx.ledger.balance + parsedAmount) *
+            (cloudPostOpenBalance !== null ? cloudPostOpenBalance + parsedAmount : tradeLedger.balance + parsedAmount) *
               100
           ) / 100
-        : ctx.ledger.balance;
+        : tradeLedger.balance;
 
     const serverNow = Date.now();
     // Allow up to 30s drift for queued rapid multi-trade bursts carrying a clientTradeId
@@ -4217,7 +4231,7 @@ export async function createBrokerApp(
 
     const usesSupabaseAtomicOpen =
       !alreadyCloudDeductedLive &&
-      ctx.account.activeMode === 'LIVE' &&
+      tradeMode === 'LIVE' &&
       Boolean(ctx.user) &&
       isServerSupabaseConfigured() &&
       isServerSupabaseAdminConfigured();
@@ -4225,13 +4239,13 @@ export async function createBrokerApp(
     let sbOpenSucceeded = false;
     let sbOpenUpdatedAtMs: number | undefined;
     let sbOpenNewBalance: number | undefined;
-    const lockKey = `${ctx.user?.id ?? 'guest'}:${ctx.account.activeMode}`;
+    const lockKey = `${ctx.user?.id ?? 'guest'}:${tradeMode}`;
 
     if (usesSupabaseAtomicOpen && ctx.user) {
       const fbAuth = verifiedFirebaseRequestAuth.get(req);
       const targetUid =
         fbAuth?.uid || userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) || ctx.user.id;
-      const safeSeedBalance = Number.isFinite(ctx.ledger.balance) ? ctx.ledger.balance : 0;
+      const safeSeedBalance = Number.isFinite(tradeLedger.balance) ? tradeLedger.balance : 0;
       const sbOpen = await openLiveTradeInSupabaseRest({
         uid: targetUid,
         amount: parsedAmount,
@@ -4244,7 +4258,7 @@ export async function createBrokerApp(
       });
       if (!sbOpen.ok && sbOpen.reason === 'INSUFFICIENT_BALANCE') {
         if (typeof sbOpen.currentBalance === 'number' && Number.isFinite(sbOpen.currentBalance)) {
-          ctx.ledger.balance = Math.max(0, Math.round(sbOpen.currentBalance * 100) / 100);
+          tradeLedger.balance = Math.max(0, Math.round(sbOpen.currentBalance * 100) / 100);
           ctx.persist();
         }
         res.status(400).json({ error: 'Insufficient Live balance for this trade.' });
@@ -4266,7 +4280,7 @@ export async function createBrokerApp(
       }
     } else if (
       !alreadyCloudDeductedLive &&
-      ctx.account.activeMode === 'LIVE' &&
+      tradeMode === 'LIVE' &&
       ctx.user &&
       isServerSupabaseConfigured() &&
       !isServerSupabaseAdminConfigured() &&
@@ -4281,11 +4295,11 @@ export async function createBrokerApp(
 
     const commitOutcome = await withUserTradeOpenLock(lockKey, async () => {
       if (validClientTradeId) {
-        const dupActive = ctx.ledger.activeTrades.find((t) => t.id === validClientTradeId);
+        const dupActive = tradeLedger.activeTrades.find((t) => t.id === validClientTradeId);
         if (dupActive) {
           return { kind: 'duplicate_active' as const, trade: dupActive };
         }
-        const dupClosed = ctx.ledger.closedTrades.find((t) => t.id === validClientTradeId);
+        const dupClosed = tradeLedger.closedTrades.find((t) => t.id === validClientTradeId);
         if (dupClosed) {
           return { kind: 'duplicate_closed' as const };
         }
@@ -4302,10 +4316,10 @@ export async function createBrokerApp(
         const canApplyCloudBalance =
           cloudPostOpenBalance !== null &&
           (incomingCloudTs > 0
-            ? incomingCloudTs >= prevCloudTs || ctx.ledger.balance === 0
-            : prevCloudTs === 0 || ctx.ledger.balance === 0);
+            ? incomingCloudTs >= prevCloudTs || tradeLedger.balance === 0
+            : prevCloudTs === 0 || tradeLedger.balance === 0);
         if (canApplyCloudBalance && cloudPostOpenBalance !== null) {
-          ctx.ledger.balance = cloudPostOpenBalance;
+          tradeLedger.balance = cloudPostOpenBalance;
           if (incomingCloudTs > 0) {
             userLastCloudBalanceTs.set(lockKey, Math.max(prevCloudTs, incomingCloudTs));
           }
@@ -4315,29 +4329,29 @@ export async function createBrokerApp(
           const prevCloudTs = userLastCloudBalanceTs.get(lockKey) ?? 0;
           const isMonotonicBalance =
             sbOpenUpdatedAtMs !== undefined
-              ? sbOpenUpdatedAtMs >= prevCloudTs || ctx.ledger.balance === 0
-              : settled.newlyClosedLive.length > 0 || sbOpenNewBalance <= ctx.ledger.balance;
+              ? sbOpenUpdatedAtMs >= prevCloudTs || tradeLedger.balance === 0
+              : settled.newlyClosedLive.length > 0 || sbOpenNewBalance <= tradeLedger.balance;
           if (isMonotonicBalance) {
-            ctx.ledger.balance = sbOpenNewBalance;
+            tradeLedger.balance = sbOpenNewBalance;
             if (sbOpenUpdatedAtMs !== undefined) {
               userLastCloudBalanceTs.set(lockKey, Math.max(prevCloudTs, sbOpenUpdatedAtMs));
             }
           }
         }
       } else {
-        const safeBalance = Number.isFinite(ctx.ledger.balance) ? ctx.ledger.balance : 0;
+        const safeBalance = Number.isFinite(tradeLedger.balance) ? tradeLedger.balance : 0;
         if (parsedAmount > safeBalance) {
           return { kind: 'insufficient' as const };
         }
-        ctx.ledger.balance = Math.max(0, Math.round((safeBalance - parsedAmount) * 100) / 100);
+        tradeLedger.balance = Math.max(0, Math.round((safeBalance - parsedAmount) * 100) / 100);
       }
 
-      ctx.ledger.activeTrades = [
+      tradeLedger.activeTrades = [
         trade,
-        ...ctx.ledger.activeTrades.filter((t) => t.id !== trade.id),
+        ...tradeLedger.activeTrades.filter((t) => t.id !== trade.id),
       ];
       if (
-        ctx.account.activeMode === 'LIVE' ||
+        tradeMode === 'LIVE' ||
         ctx.account.live.balance > 0 ||
         (ctx.account.ledgerUpdatedAt ?? 0) > 0 ||
         hasRealLiveDebitOrTradeActivity(ctx.account)
@@ -4400,7 +4414,7 @@ export async function createBrokerApp(
 
     const needsCloudSessionSync =
       settled.newlyClosedLive.length > 0 ||
-      (ctx.account.activeMode === 'LIVE' && !sbOpenSucceeded && !alreadyCloudDeductedLive);
+      (tradeMode === 'LIVE' && !sbOpenSucceeded && !alreadyCloudDeductedLive);
     if (needsCloudSessionSync) {
       await persistTradeMutationToCloudIfVerified(
         req,
@@ -4408,10 +4422,10 @@ export async function createBrokerApp(
         [],
         settled.newlyClosedLive,
         undefined,
-        { skipPendingTradesOverwrite: ctx.account.activeMode === 'LIVE' }
+        { skipPendingTradesOverwrite: tradeMode === 'LIVE' }
       );
     }
-    if (ctx.account.activeMode === 'LIVE') {
+    if (tradeMode === 'LIVE') {
       recentlySettledCloudTradeIds.delete(trade.id);
       cloudLivePendingTradesCache = [
         trade,

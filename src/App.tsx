@@ -107,6 +107,8 @@ import {
   syncAuthoritativeBalanceToSupabaseUser,
   syncSessionStateAtomicallyInSupabase,
   syncUserDepositsBatchToSupabase,
+  isSupabaseAnonBlocked,
+  markSupabaseAnonBlocked,
   syncUserLiveLeaderboardDailyToSupabase,
   syncUserWithdrawalsBatchToSupabase,
 } from './lib/supabaseStore';
@@ -1216,21 +1218,33 @@ export default function App() {
     }
   }, []);
 
-  const [account, setAccount] = useState<AccountState>(() => ({
-    accountMode: 'DEMO',
-    balance: initialDemoLedgerRef.current!.demoBalance,
-    demoBalance: initialDemoLedgerRef.current!.demoBalance,
-    liveBalance: 0,
-    activeTrades: [],
-    closedTrades: [],
-    transactions: [],
-    leaderboard: [],
-    leaderboardResetAt: undefined,
-    payouts: { ...DEFAULT_ASSET_PAYOUTS },
-    otcControls: { ...DEFAULT_OTC_CONTROLS },
-    paymentMethods: DEFAULT_PAYMENT_METHODS,
-    serverTime: Date.now(),
-  }));
+  const [account, setAccount] = useState<AccountState>(() => {
+    const remembered = readStoredActiveUser();
+    let initialMode: AccountMode = 'DEMO';
+    if (remembered?.id && typeof window !== 'undefined' && !readExplicitLogoutFlag()) {
+      try {
+        const pref = window.localStorage.getItem(`${PREFERRED_ACCOUNT_MODE_KEY_PREFIX}${remembered.id}`);
+        if (pref === 'LIVE') initialMode = 'LIVE';
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    return {
+      accountMode: initialMode,
+      balance: initialMode === 'LIVE' ? 0 : initialDemoLedgerRef.current!.demoBalance,
+      demoBalance: initialDemoLedgerRef.current!.demoBalance,
+      liveBalance: 0,
+      activeTrades: [],
+      closedTrades: [],
+      transactions: [],
+      leaderboard: [],
+      leaderboardResetAt: undefined,
+      payouts: { ...DEFAULT_ASSET_PAYOUTS },
+      otcControls: { ...DEFAULT_OTC_CONTROLS },
+      paymentMethods: DEFAULT_PAYMENT_METHODS,
+      serverTime: Date.now(),
+    };
+  });
   const accountRef = useRef<AccountState>(account);
   accountRef.current = account;
 
@@ -1238,9 +1252,16 @@ export default function App() {
     (profile: UserProfile, state?: AccountState | null) => {
       const sameOwner = accountStateOwnerRef.current === profile.id;
       // When Supabase is configured and browser direct reads are available, avoid flashing stale balances before hydration finishes.
-      if (getSupabaseConfig().configured && !supabaseDirectReadBlockedRef.current) {
+      if (
+        getSupabaseConfig().configured &&
+        !supabaseDirectReadBlockedRef.current &&
+        !isSupabaseAnonBlocked()
+      ) {
         accountStateOwnerRef.current = profile.id;
         if (!sameOwner) {
+          const preferredMode = readPreferredAccountMode(profile.id);
+          const hintMode: AccountMode =
+            preferredMode === 'LIVE' || state?.accountMode === 'LIVE' ? 'LIVE' : 'DEMO';
           liveLedgerRef.current = {
             liveBalance: 0,
             activeTrades: [],
@@ -1251,13 +1272,13 @@ export default function App() {
           setAccount((prev) => {
             const updated: AccountState = {
               ...prev,
-              accountMode: 'DEMO',
+              accountMode: hintMode,
               demoBalance: demoLedgerRef.current.demoBalance,
               liveBalance: 0,
-              balance: demoLedgerRef.current.demoBalance,
-              activeTrades: demoLedgerRef.current.activeTrades,
-              closedTrades: demoLedgerRef.current.closedTrades,
-              transactions: demoLedgerRef.current.transactions,
+              balance: hintMode === 'LIVE' ? 0 : demoLedgerRef.current.demoBalance,
+              activeTrades: hintMode === 'LIVE' ? [] : demoLedgerRef.current.activeTrades,
+              closedTrades: hintMode === 'LIVE' ? [] : demoLedgerRef.current.closedTrades,
+              transactions: hintMode === 'LIVE' ? [] : demoLedgerRef.current.transactions,
               ledgerUpdatedAt: 0,
             };
             accountRef.current = updated;
@@ -1650,6 +1671,7 @@ export default function App() {
       data: AccountState,
       options?: {
         authoritativeMutation?: boolean;
+        explicitUserModeSwitch?: boolean;
         preserveLocalLiveBalance?: boolean;
         preserveLocalClosedTrades?: boolean;
         preserveCloudHydratedState?: boolean;
@@ -1658,6 +1680,9 @@ export default function App() {
       applyServerMetadataOnly(data);
       const currentUser = currentUserRef.current;
       const supabaseConfigured = getSupabaseConfig().configured;
+      if (isSupabaseAnonBlocked()) {
+        supabaseDirectReadBlockedRef.current = true;
+      }
       // When Supabase is configured and direct browser reads work, Express must not overwrite
       // browser-hydrated live_balance. When RLS blocks browser anon reads, fall back to Express (service_role).
       if (
@@ -1817,8 +1842,58 @@ export default function App() {
             closedTrades: reconciled.closedTrades,
             transactions: reconciled.transactions,
           };
+          quotexAccountModeRef.current = 'LIVE';
           accountRef.current = reconciled;
           return reconciled;
+        }
+
+        // Prevent stale DEMO snapshots from flipping an active LIVE session and swapping activeTrades
+        if (
+          sameOwner &&
+          !options?.explicitUserModeSwitch &&
+          (prev.accountMode === 'LIVE' || quotexAccountModeRef.current === 'LIVE')
+        ) {
+          const hasLiveActivityOrInFlight =
+            pendingCloudOpenIdsRef.current.size > 0 ||
+            uncloudedOpenTradeIdsRef.current.size > 0 ||
+            inFlightOpenPromisesRef.current.size > 0 ||
+            pendingOptimisticTradesRef.current.size > 0 ||
+            pendingCloudSettlementIdsRef.current.size > 0 ||
+            prev.activeTrades.some((t) => !settledTradeIdsRef.current.has(t.id));
+          const preferredLive = readPreferredAccountMode(currentUser?.id) === 'LIVE';
+          if (hasLiveActivityOrInFlight || preferredLive || !options?.authoritativeMutation) {
+            const localDemo = demoLedgerRef.current;
+            const localDemoHasHistory =
+              localDemo.activeTrades.length > 0 ||
+              localDemo.closedTrades.length > 0 ||
+              localDemo.transactions.length > 0;
+            const resolvedDemoBalance =
+              supabaseDirectReadBlockedRef.current &&
+              !localDemoHasHistory &&
+              typeof data.demoBalance === 'number' &&
+              Number.isFinite(data.demoBalance)
+                ? data.demoBalance
+                : localDemo.demoBalance;
+            if (resolvedDemoBalance !== localDemo.demoBalance) {
+              demoLedgerRef.current = {
+                ...localDemo,
+                demoBalance: resolvedDemoBalance,
+              };
+            }
+            const preserved: AccountState = {
+              ...prev,
+              demoBalance: resolvedDemoBalance,
+              leaderboard:
+                supabaseConfigured && !supabaseDirectReadBlockedRef.current
+                  ? prev.leaderboard
+                  : Array.isArray(data.leaderboard)
+                    ? data.leaderboard
+                    : prev.leaderboard,
+              serverTime: data.serverTime ?? prev.serverTime,
+            };
+            accountRef.current = preserved;
+            return preserved;
+          }
         }
 
         const localDemo = demoLedgerRef.current;
@@ -1854,11 +1929,12 @@ export default function App() {
                 ? data.leaderboard
                 : prev.leaderboard,
         };
+        quotexAccountModeRef.current = 'DEMO';
         accountRef.current = reconciled;
         return reconciled;
       });
     },
-    [applyServerMetadataOnly]
+    [applyServerMetadataOnly, readPreferredAccountMode]
   );
 
   const hydratePublicSupabaseFallback = useCallback(async () => {
@@ -1942,6 +2018,10 @@ export default function App() {
       ignoreLocalGuard?: boolean;
     }) => {
       if (!getSupabaseConfig().configured) return;
+      if (isSupabaseAnonBlocked() || supabaseDirectReadBlockedRef.current) {
+        supabaseDirectReadBlockedRef.current = true;
+        return;
+      }
       const activeProfile = options?.profile ?? currentUserRef.current;
       const activeUid =
         firebaseActiveUserRef.current?.uid ?? activeProfile?.id ?? quotexUserRef.current?.uid ?? '';
@@ -2443,6 +2523,10 @@ export default function App() {
       const hadSessionDemoLedger = demoLedgersByOwnerRef.current.has(profile.id);
       switchDemoLedgerOwner(profile.id);
       const isSupabaseConfigured = getSupabaseConfig().configured;
+      if (isSupabaseConfigured && (isSupabaseAnonBlocked() || supabaseDirectReadBlockedRef.current)) {
+        supabaseDirectReadBlockedRef.current = true;
+        return false;
+      }
       const seededLiveHint = isSupabaseConfigured
         ? 0
         : roundUsd(Math.max(0, Number(seedHint?.liveBalance ?? accountRef.current.liveBalance) || 0));
@@ -2456,6 +2540,7 @@ export default function App() {
             quotexUser: null,
             account: null,
             profile: null,
+            rlsBlocked: false,
           })),
           loadUserSubcollectionsFromSupabase(profile.id, {
             userId: profile.id,
@@ -2473,6 +2558,13 @@ export default function App() {
 
         if (currentUserRef.current?.id !== profile.id) {
           return true;
+        }
+
+        // Abort immediately if Supabase anon key is blocked by RLS — Express service_role handles LIVE reads.
+        if (snapshot.rlsBlocked || isSupabaseAnonBlocked()) {
+          markSupabaseAnonBlocked();
+          supabaseDirectReadBlockedRef.current = true;
+          return false;
         }
 
         // Guarantee brand-new users have an atomic Supabase profile row with demo_balance=10000 & live_balance=0
@@ -2838,8 +2930,17 @@ export default function App() {
           const cloudLedgerAt = Math.max(1, cloudAccount.ledgerUpdatedAt ?? 0);
           const preferredMode = readPreferredAccountMode(profile.id);
           const hintMode = seedHint?.accountMode;
+          const hasActiveLocalLiveTrades =
+            accountRef.current.accountMode === 'LIVE' &&
+            accountRef.current.activeTrades.some(
+              (t) =>
+                !failedOpenTradeIdsRef.current.has(t.id) &&
+                !settledTradeIdsRef.current.has(t.id) &&
+                t.expiresAt > Date.now() + clockOffsetMsRef.current - 5_000
+            );
           const effectiveAccountMode: AccountMode =
-            hasInFlightLiveMutationsAtHydrate && accountRef.current.accountMode === 'LIVE'
+            (hasInFlightLiveMutationsAtHydrate || hasActiveLocalLiveTrades) &&
+            accountRef.current.accountMode === 'LIVE'
               ? 'LIVE'
               : cloudAccount.activeMode === 'LIVE'
                 ? 'LIVE'
@@ -3057,10 +3158,14 @@ export default function App() {
               .catch(() => undefined)
           : Promise.resolve();
 
+      const authMeInitialPromise =
+        !isBootstrapAborted()
+          ? withBootTimeout<Response | null>(apiFetch('/api/auth/me').catch(() => null), 8000, null)
+          : Promise.resolve(null);
+
       await Promise.all([
-        withBootTimeout(runtimeConfigPromise, 2500, getSupabaseConfig()),
-        withBootTimeout(earlyTickersPromise, 2500, undefined),
-        waitForFirebaseAuthReady(),
+        withBootTimeout(runtimeConfigPromise, 2000, getSupabaseConfig()),
+        withBootTimeout(earlyTickersPromise, 2000, undefined),
       ]);
       if (isBootstrapAborted()) {
         if (authRequestEpochRef.current !== bootstrapEpoch) {
@@ -3071,7 +3176,7 @@ export default function App() {
         authTokenRef.current = null;
         currentUserRef.current = null;
         persistActiveSession(null, null);
-        if (getSupabaseConfig().configured) {
+        if (getSupabaseConfig().configured && !isSupabaseAnonBlocked()) {
           const dayKey = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
           void Promise.all([
             loadDailyLeaderboardFromSupabaseSafe(dayKey)
@@ -3106,11 +3211,14 @@ export default function App() {
           return;
         }
         try {
-          const authRes = await withBootTimeout<Response | null>(
-            apiFetch('/api/auth/me').catch(() => null),
-            8000,
-            null
-          );
+          const authRes =
+            attempt === 0
+              ? await authMeInitialPromise
+              : await withBootTimeout<Response | null>(
+                  apiFetch('/api/auth/me').catch(() => null),
+                  8000,
+                  null
+                );
           if (isBootstrapAborted()) {
             return;
           }
@@ -3166,19 +3274,23 @@ export default function App() {
               setUser(authData.user);
               try {
                 let hydrationFailed = false;
-                const hydratedFromBrowserCloud = await withBootTimeout(
-                  hydrateUserFromSupabase(authData.user, {
-                    liveBalance: authData.state?.liveBalance,
-                    demoBalance: authData.state?.demoBalance,
-                    accountMode: authData.state?.accountMode,
-                    closedTradesCount: authData.state?.closedTrades?.length,
-                  }).catch(() => {
-                    hydrationFailed = true;
-                    return false;
-                  }),
-                  10000,
-                  false
-                );
+                const shouldBypassBrowserCloud =
+                  isSupabaseAnonBlocked() || supabaseDirectReadBlockedRef.current;
+                const hydratedFromBrowserCloud = shouldBypassBrowserCloud
+                  ? false
+                  : await withBootTimeout(
+                      hydrateUserFromSupabase(authData.user, {
+                        liveBalance: authData.state?.liveBalance,
+                        demoBalance: authData.state?.demoBalance,
+                        accountMode: authData.state?.accountMode,
+                        closedTradesCount: authData.state?.closedTrades?.length,
+                      }).catch(() => {
+                        hydrationFailed = true;
+                        return false;
+                      }),
+                      4000,
+                      false
+                    );
                 if (isBootstrapAborted()) {
                   return;
                 }
@@ -5339,7 +5451,8 @@ export default function App() {
 
             const canUseBackendForSettle = !staticHostDetectedRef.current || hasExternalApiBase();
             const bypassDirectBrowserSettle =
-              canUseBackendForSettle && supabaseDirectReadBlockedRef.current;
+              canUseBackendForSettle &&
+              (supabaseDirectReadBlockedRef.current || isSupabaseAnonBlocked());
 
             if (bypassDirectBrowserSettle) {
               for (const trade of job.expiredTrades) {
@@ -6769,7 +6882,8 @@ export default function App() {
 
           const canUseBackendForOpen = !(staticHostDetectedRef.current && !hasExternalApiBase());
           const bypassDirectBrowserOpen =
-            canUseBackendForOpen && supabaseDirectReadBlockedRef.current;
+            canUseBackendForOpen &&
+            (supabaseDirectReadBlockedRef.current || isSupabaseAnonBlocked());
 
           if (effectiveCloudUid && !bypassDirectBrowserOpen) {
             try {
@@ -7049,6 +7163,7 @@ export default function App() {
                 // Direct browser RPC was blocked (e.g. RLS on anon key) or unavailable;
                 // fall through to POST /api/trades so the server opens the trade via service_role.
                 if (openRes.rlsBlocked) {
+                  markSupabaseAnonBlocked();
                   supabaseDirectReadBlockedRef.current = true;
                 }
                 uncloudedOpenTradeIdsRef.current.add(localTrade.id);
@@ -7121,6 +7236,7 @@ export default function App() {
           }
 
           const payload = {
+            accountMode: mode,
             symbol: localTrade.symbol,
             direction: localTrade.direction,
             amount: localTrade.amount,
@@ -7505,6 +7621,7 @@ export default function App() {
             } else {
               applyAccountState(nextState, {
                 authoritativeMutation: true,
+                explicitUserModeSwitch: true,
               });
             }
           }

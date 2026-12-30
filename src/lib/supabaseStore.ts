@@ -1,5 +1,5 @@
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
-import { getSupabaseClient } from './supabase';
+import { getSupabaseClient, subscribeSupabaseConfigChange } from './supabase';
 import {
   DEFAULT_AFFILIATE_PROGRAM_SETTINGS,
   type AffiliatePartner,
@@ -202,6 +202,55 @@ function isMissingColumnError(err: unknown): boolean {
     msg.includes('does not exist') ||
     msg.includes('could not find the')
   );
+}
+
+let supabaseAnonBlocked = false;
+let supabaseAnonConfigUnsubBound = false;
+
+function ensureSupabaseAnonConfigListener(): void {
+  if (supabaseAnonConfigUnsubBound) return;
+  supabaseAnonConfigUnsubBound = true;
+  try {
+    subscribeSupabaseConfigChange(() => {
+      supabaseAnonBlocked = false;
+    });
+  } catch {
+    // Non-fatal in isolated test environments
+  }
+}
+
+export function isSupabaseAnonBlocked(): boolean {
+  ensureSupabaseAnonConfigListener();
+  return supabaseAnonBlocked;
+}
+
+export function markSupabaseAnonBlocked(): void {
+  ensureSupabaseAnonConfigListener();
+  supabaseAnonBlocked = true;
+}
+
+export function resetSupabaseAnonBlocked(): void {
+  ensureSupabaseAnonConfigListener();
+  supabaseAnonBlocked = false;
+}
+
+export function isAnonRlsBlockedError(err: unknown, status?: number): boolean {
+  if (status === 401 || status === 403) return true;
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; status?: unknown; message?: unknown; details?: unknown };
+  if (e.status === 401 || e.status === 403) return true;
+  const code = typeof e.code === 'string' ? e.code : '';
+  if (code === '42501') return true;
+  const msg = `${typeof e.message === 'string' ? e.message : ''} ${typeof e.details === 'string' ? e.details : ''}`.toLowerCase();
+  return msg.includes('permission denied') || msg.includes('row-level security');
+}
+
+interface ResolvedProfileRowsResult {
+  primary: Record<string, unknown> | null;
+  allRows: Record<string, unknown>[];
+  allIds: string[];
+  allEmails: string[];
+  rlsBlocked?: boolean;
 }
 
 let useCoreProfileColumnsOnly = false;
@@ -729,15 +778,19 @@ export function pickAuthoritativeProfileRow(
 async function resolveProfileRows(
   client: SupabaseClient,
   params: { uid?: string | null; email?: string | null }
-): Promise<{
-  primary: Record<string, unknown> | null;
-  allRows: Record<string, unknown>[];
-  allIds: string[];
-  allEmails: string[];
-}> {
+): Promise<ResolvedProfileRowsResult> {
   const cleanId = typeof params.uid === 'string' ? params.uid.trim() : '';
   const cleanEmail = normalizeEmail(params.email);
   const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
+  if (isSupabaseAnonBlocked()) {
+    return {
+      primary: null,
+      allRows: [],
+      allIds: cleanId ? [cleanId] : [],
+      allEmails: Array.from(new Set([cleanEmail, canonEmail].filter((e): e is string => Boolean(e)))),
+      rlsBlocked: true,
+    };
+  }
 
   try {
     const cols = activeProfileColumns();
@@ -760,11 +813,24 @@ async function resolveProfileRows(
     const byId = new Map<string, Record<string, unknown>>();
     let results = await runProfileLookup(cols);
     let sawMissingCol = false;
+    let sawRlsBlocked = false;
     for (const res of results) {
-      const typed = res as { data?: unknown; error?: unknown } | null;
-      if (typed?.error && isMissingColumnError(typed.error)) {
+      const typed = res as { data?: unknown; error?: unknown; status?: number } | null;
+      if (typed?.error && isAnonRlsBlockedError(typed.error, typed.status)) {
+        sawRlsBlocked = true;
+      } else if (typed?.error && isMissingColumnError(typed.error)) {
         sawMissingCol = true;
       }
+    }
+    if (sawRlsBlocked) {
+      markSupabaseAnonBlocked();
+      return {
+        primary: null,
+        allRows: [],
+        allIds: cleanId ? [cleanId] : [],
+        allEmails: Array.from(new Set([cleanEmail, canonEmail].filter((e): e is string => Boolean(e)))),
+        rlsBlocked: true,
+      };
     }
     if (sawMissingCol && cols !== PROFILE_CORE_COLUMNS) {
       useCoreProfileColumnsOnly = true;
@@ -886,7 +952,7 @@ export async function ensureSupabaseUserInitialized(params: {
   seedDemoBalance?: number;
 }): Promise<QuotexUserDoc | null> {
   const client = getSupabaseClient();
-  if (!client || !params.uid.trim()) return null;
+  if (!client || !params.uid.trim() || isSupabaseAnonBlocked()) return null;
 
   try {
     const cleanEmail = normalizeEmail(params.email);
@@ -1006,6 +1072,9 @@ export async function openLiveTradeInSupabase(params: {
   if (!client || !params.uid.trim()) {
     return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
   }
+  if (isSupabaseAnonBlocked()) {
+    return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0, rlsBlocked: true };
+  }
 
   try {
     const cleanEmail = normalizeEmail(params.email);
@@ -1105,11 +1174,11 @@ export async function openLiveTradeInSupabase(params: {
     if (error || !data || typeof data !== 'object') {
       const errCode = error?.code || '';
       const errMsg = (error?.message || '').toLowerCase();
-      const rlsBlocked =
-        errCode === '42501' ||
-        errMsg.includes('permission denied') ||
-        errMsg.includes('row-level security');
-      if (error) {
+      const rlsBlocked = isAnonRlsBlockedError(error);
+      if (rlsBlocked) {
+        markSupabaseAnonBlocked();
+      }
+      if (error && !rlsBlocked) {
         console.warn('[supabaseStore] open_live_trade_atomic RPC failed:', error.code, error.message);
       }
       return {
@@ -1165,7 +1234,7 @@ export async function settleTradeAtomicallyInSupabase(
   }
 ): Promise<AtomicTradeComputationOutput | null> {
   const client = getSupabaseClient();
-  if (!client || !params.uid.trim()) return null;
+  if (!client || !params.uid.trim() || isSupabaseAnonBlocked()) return null;
 
   const tradeId = params.tradeId.trim();
   if (!tradeId) return null;
@@ -1707,16 +1776,25 @@ export async function loadUserProfileFromSupabase(
 
 export async function loadUserProfileSnapshotFromSupabase(
   uid?: string,
-  email?: string
+  email?: string,
+  preResolved?: ResolvedProfileRowsResult
 ): Promise<{
   quotexUser: QuotexUserDoc | null;
   account: CloudRestoredUserAccount | null;
   profile: CloudRestoredUser | null;
+  rlsBlocked?: boolean;
 }> {
   const client = getSupabaseClient();
   if (!client) return { quotexUser: null, account: null, profile: null };
+  if (isSupabaseAnonBlocked()) {
+    return { quotexUser: null, account: null, profile: null, rlsBlocked: true };
+  }
   try {
-    const { primary, allRows } = await resolveProfileRows(client, { uid, email });
+    const resolved = preResolved ?? (await resolveProfileRows(client, { uid, email }));
+    if (resolved.rlsBlocked) {
+      return { quotexUser: null, account: null, profile: null, rlsBlocked: true };
+    }
+    const { primary, allRows } = resolved;
     const quotexUser = profileRowToQuotexUser(primary);
     const account = profileRowToUserAccount(primary);
     const profile = profileRowToCloudRestoredUser(primary);
@@ -1785,7 +1863,7 @@ export async function syncSessionStateAtomicallyInSupabase(params: {
   const client = getSupabaseClient();
   const cleanUid = params.uid?.trim();
   const cleanEmail = normalizeEmail(params.email);
-  if (!client || (!cleanUid && !cleanEmail)) return null;
+  if (!client || (!cleanUid && !cleanEmail) || isSupabaseAnonBlocked()) return null;
 
   const nowMs = Date.now();
   const incomingLedgerAt =
@@ -2037,7 +2115,8 @@ export async function saveUserAccountToSupabase(
 
 export async function loadUserSubcollectionsFromSupabase(
   uid?: string,
-  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {}
+  fallbackUser: { userId?: string; userName?: string; userEmail?: string } = {},
+  preResolved?: ResolvedProfileRowsResult
 ): Promise<LoadedUserSubcollections> {
   const empty: LoadedUserSubcollections = {
     deposits: [],
@@ -2047,17 +2126,23 @@ export async function loadUserSubcollectionsFromSupabase(
     liveClosedTrades: [],
   };
   const client = getSupabaseClient();
-  if (!client) return empty;
+  if (!client || isSupabaseAnonBlocked()) return empty;
 
   const cleanUid = uid?.trim() || fallbackUser.userId?.trim() || '';
   const cleanEmail = normalizeEmail(fallbackUser.userEmail);
   if (!cleanUid && !cleanEmail) return empty;
 
   try {
-    const { primary: resolved, allIds, allEmails } = await resolveProfileRows(client, {
-      uid: cleanUid,
-      email: cleanEmail,
-    });
+    const resolvedRows =
+      preResolved ??
+      (await resolveProfileRows(client, {
+        uid: cleanUid,
+        email: cleanEmail,
+      }));
+    if (resolvedRows.rlsBlocked) {
+      return { ...empty, hadTradesError: true, hadWalletError: true };
+    }
+    const { primary: resolved, allIds, allEmails } = resolvedRows;
 
     const walletFilters: string[] = [];
     if (allIds.length > 0) walletFilters.push(`user_id.in.(${encodePostgrestInList(allIds)})`);
@@ -2089,6 +2174,12 @@ export async function loadUserSubcollectionsFromSupabase(
 
     const hadWalletError = Boolean(walletRes.error);
     const hadTradesError = Boolean(tradesRes.error);
+    if (
+      (walletRes.error && isAnonRlsBlockedError(walletRes.error)) ||
+      (tradesRes.error && isAnonRlsBlockedError(tradesRes.error))
+    ) {
+      markSupabaseAnonBlocked();
+    }
 
     const deposits: CryptoDepositRequest[] = [];
     const withdrawals: CryptoWithdrawalRequest[] = [];
@@ -2338,16 +2429,20 @@ export async function syncUserWithdrawalsBatchToSupabase(
 
 export async function loadDailyBalancesFromSupabase(
   uid?: string,
-  email?: string
+  email?: string,
+  preResolved?: ResolvedProfileRowsResult
 ): Promise<DailyBalanceDoc[]> {
   const client = getSupabaseClient();
-  if (!client) return [];
+  if (!client || isSupabaseAnonBlocked()) return [];
   const cleanUid = uid?.trim() || '';
   const cleanEmail = normalizeEmail(email);
   if (!cleanUid && !cleanEmail) return [];
 
   try {
-    const { allIds } = await resolveProfileRows(client, { uid: cleanUid, email: cleanEmail });
+    const resolvedRows =
+      preResolved ?? (await resolveProfileRows(client, { uid: cleanUid, email: cleanEmail }));
+    if (resolvedRows.rlsBlocked) return [];
+    const { allIds } = resolvedRows;
     const targetIds = allIds.length > 0 ? allIds : cleanUid ? [cleanUid] : [];
     if (targetIds.length === 0) return [];
 
@@ -2380,6 +2475,7 @@ export async function fetchFreshLiveStateAndLeaderboardFromSupabase(params: {
     quotexUser: QuotexUserDoc | null;
     account: CloudRestoredUserAccount | null;
     profile: CloudRestoredUser | null;
+    rlsBlocked?: boolean;
   };
   subcollections: LoadedUserSubcollections | null;
   dailyBalances: DailyBalanceDoc[];
@@ -2389,29 +2485,70 @@ export async function fetchFreshLiveStateAndLeaderboardFromSupabase(params: {
   const cleanUid = params.uid?.trim() || undefined;
   const cleanEmail = normalizeEmail(params.email);
   const dayKey = params.dayKey || getUtcDayKey();
+  if (isSupabaseAnonBlocked()) {
+    return {
+      snapshot: { quotexUser: null, account: null, profile: null, rlsBlocked: true },
+      subcollections: null,
+      dailyBalances: [],
+      leaderboardEntries: [],
+      leaderboardOk: false,
+    };
+  }
 
-  const [snapshot, subcollections, dailyBalances, leaderboardResult] = await Promise.all([
-    cleanUid || cleanEmail
-      ? loadUserProfileSnapshotFromSupabase(cleanUid, cleanEmail).catch(() => ({
+  const client = getSupabaseClient();
+  const hasUserKey = Boolean(cleanUid || cleanEmail);
+  // Resolve profile rows once instead of running 3 parallel resolveProfileRows + Gmail scans
+  const resolvedRowsPromise =
+    client && hasUserKey
+      ? resolveProfileRows(client, { uid: cleanUid, email: cleanEmail }).catch(() => ({
+          primary: null,
+          allRows: [],
+          allIds: cleanUid ? [cleanUid] : [],
+          allEmails: cleanEmail ? [cleanEmail] : [],
+          rlsBlocked: false,
+        }))
+      : null;
+
+  const [resolvedRows, leaderboardResult] = await Promise.all([
+    resolvedRowsPromise ?? Promise.resolve(undefined),
+    loadDailyLeaderboardFromSupabaseSafe(dayKey).catch(() => ({
+      ok: false,
+      entries: [] as CloudRestoredLeaderboardDailyEntry[],
+    })),
+  ]);
+
+  if (resolvedRows?.rlsBlocked || isSupabaseAnonBlocked()) {
+    return {
+      snapshot: { quotexUser: null, account: null, profile: null, rlsBlocked: true },
+      subcollections: null,
+      dailyBalances: [],
+      leaderboardEntries: leaderboardResult.entries,
+      leaderboardOk: leaderboardResult.ok,
+    };
+  }
+
+  const [snapshot, subcollections, dailyBalances] = await Promise.all([
+    hasUserKey
+      ? loadUserProfileSnapshotFromSupabase(cleanUid, cleanEmail, resolvedRows).catch(() => ({
           quotexUser: null,
           account: null,
           profile: null,
         }))
       : Promise.resolve({ quotexUser: null, account: null, profile: null }),
-    cleanUid || cleanEmail
-      ? loadUserSubcollectionsFromSupabase(cleanUid, {
-          userId: cleanUid,
-          userName: params.userName,
-          userEmail: cleanEmail,
-        }).catch(() => null)
+    hasUserKey
+      ? loadUserSubcollectionsFromSupabase(
+          cleanUid,
+          {
+            userId: cleanUid,
+            userName: params.userName,
+            userEmail: cleanEmail,
+          },
+          resolvedRows
+        ).catch(() => null)
       : Promise.resolve(null),
-    cleanUid || cleanEmail
-      ? loadDailyBalancesFromSupabase(cleanUid, cleanEmail).catch(() => [])
+    hasUserKey
+      ? loadDailyBalancesFromSupabase(cleanUid, cleanEmail, resolvedRows).catch(() => [])
       : Promise.resolve([]),
-    loadDailyLeaderboardFromSupabaseSafe(dayKey).catch(() => ({
-      ok: false,
-      entries: [] as CloudRestoredLeaderboardDailyEntry[],
-    })),
   ]);
 
   return {
@@ -2624,7 +2761,7 @@ export async function loadDailyLeaderboardFromSupabaseSafe(
   dayKey: string = getUtcDayKey()
 ): Promise<{ ok: boolean; entries: CloudRestoredLeaderboardDailyEntry[] }> {
   const client = getSupabaseClient();
-  if (!client) return { ok: false, entries: [] };
+  if (!client || isSupabaseAnonBlocked()) return { ok: false, entries: [] };
 
   try {
     const { data, error } = await client
@@ -2639,7 +2776,11 @@ export async function loadDailyLeaderboardFromSupabaseSafe(
       .limit(100);
 
     if (error) {
-      console.warn('[supabaseStore] loadDailyLeaderboardFromSupabase failed:', error.code, error.message);
+      if (isAnonRlsBlockedError(error)) {
+        markSupabaseAnonBlocked();
+      } else {
+        console.warn('[supabaseStore] loadDailyLeaderboardFromSupabase failed:', error.code, error.message);
+      }
       return { ok: false, entries: [] };
     }
     if (!Array.isArray(data)) return { ok: false, entries: [] };
@@ -2712,7 +2853,7 @@ export async function loadPlatformSettingsFromSupabase(): Promise<{
   settingsUpdatedAt?: number;
 } | null> {
   const client = getSupabaseClient();
-  if (!client) return null;
+  if (!client || isSupabaseAnonBlocked()) return null;
 
   try {
     // Omit otp_settings (base64 _paymentScanners) and admin_passcode_hash from routine public settings reads
@@ -3174,7 +3315,7 @@ export async function loadPaymentMethodsFromSupabase(): Promise<
   Array<PaymentMethodConfig & { sortOrder?: number }>
 > {
   const client = getSupabaseClient();
-  if (!client) return [];
+  if (!client || isSupabaseAnonBlocked()) return [];
 
   try {
     const { data, error } = await client
@@ -3371,7 +3512,7 @@ export async function deletePaymentMethodFromSupabase(
 
 export async function loadNotificationsFromSupabase(): Promise<AdminBroadcastNotification[]> {
   const client = getSupabaseClient();
-  if (!client) return [];
+  if (!client || isSupabaseAnonBlocked()) return [];
 
   try {
     const { data, error } = await client
@@ -4637,7 +4778,7 @@ export function subscribeSupabaseUserRealtime(
   const cleanUid = params.uid.trim();
   const cleanEmail = normalizeEmail(params.email);
   const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
-  if (!client || (!cleanUid && !cleanEmail)) return () => {};
+  if (!client || (!cleanUid && !cleanEmail) || isSupabaseAnonBlocked()) return () => {};
 
   const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
   const sigFilter = createProfileMeaningfulFilter((payload) =>
@@ -4685,7 +4826,7 @@ export function subscribeSupabaseTradesRealtime(
   const cleanUid = params.uid.trim();
   const cleanEmail = normalizeEmail(params.email);
   const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : '';
-  if (!client || (!cleanUid && !cleanEmail)) return () => {};
+  if (!client || (!cleanUid && !cleanEmail) || isSupabaseAnonBlocked()) return () => {};
 
   const knownIds = new Set<string>(cleanUid ? [cleanUid] : []);
 

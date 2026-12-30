@@ -13,8 +13,12 @@ import {
 import {
   extractAdminHashFromSettingsRow,
   filterMonotonicWalletRowsForUpsert,
+  isAnonRlsBlockedError,
+  isSupabaseAnonBlocked,
+  markSupabaseAnonBlocked,
   profileRowToCloudRestoredUser,
   profileRowToUserAccount,
+  resetSupabaseAnonBlocked,
 } from './supabaseStore.ts';
 import {
   extractAdminHashFromRestRow,
@@ -481,3 +485,18 @@ test('filterMonotonicWalletRowsForUpsert blocks stale PENDING downgrades and all
     { id: 'dep-new', status: 'PENDING' },
   ]);
 });
+
+test('anon RLS circuit breaker detects 42501/401/403/permission denied and resets cleanly', () => {
+  resetSupabaseAnonBlocked();
+  assert.equal(isSupabaseAnonBlocked(), false);
+  assert.equal(isAnonRlsBlockedError({ code: '42501', message: 'permission denied for table profiles' }), true);
+  assert.equal(isAnonRlsBlockedError({ message: 'new row violates row-level security policy' }), true);
+  assert.equal(isAnonRlsBlockedError({}, 401), true);
+  assert.equal(isAnonRlsBlockedError({ status: 403 }), true);
+  assert.equal(isAnonRlsBlockedError({ code: 'PGRST116', message: '0 rows' }, 200), false);
+  markSupabaseAnonBlocked();
+  assert.equal(isSupabaseAnonBlocked(), true);
+  resetSupabaseAnonBlocked();
+  assert.equal(isSupabaseAnonBlocked(), false);
+});
+
