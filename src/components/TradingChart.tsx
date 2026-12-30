@@ -1602,12 +1602,21 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         return;
       }
       const stepSeconds = intervalSecondsRef.current;
-      if (prevLast && bar.time > prevLast.time + stepSeconds) {
-        // Tab was backgrounded or frames were dropped; atomically resync history instead of drawing a gap bar.
-        scheduleAtomicResync();
-        return;
-      }
       const isOtc = isOtcSymbol(selectedSymbol);
+      if (prevLast && bar.time > prevLast.time + stepSeconds) {
+        const bridgesViaPrev = Boolean(
+          incomingPrevBar &&
+            Number.isFinite(incomingPrevBar.time) &&
+            incomingPrevBar.time > prevLast.time &&
+            incomingPrevBar.time <= prevLast.time + stepSeconds * 2
+        );
+        const allowRealGap = !isOtc && (bridgesViaPrev || bar.time <= prevLast.time + stepSeconds * 3);
+        if (!allowRealGap) {
+          // Tab was backgrounded or frames were dropped; atomically resync history instead of drawing a gap bar.
+          scheduleAtomicResync();
+          return;
+        }
+      }
       if (isOtc) {
         // Never stitch candles across two different OTC control states (e.g. RANGING vs AUTO_MIXED).
         if (
@@ -1640,6 +1649,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           };
           bar = clampedBar;
         }
+      } else if (prevLast && prevLast.close > 0) {
+        // Reject clearly corrupt outlier spikes (>2.5% instant jump on major Forex) instead of stretching the chart.
+        if (
+          Math.abs(bar.close - prevLast.close) / prevLast.close > 0.025 ||
+          Math.abs(bar.open - prevLast.close) / prevLast.close > 0.025
+        ) {
+          scheduleAtomicResync();
+          return;
+        }
       }
 
       let nextCandles: Candle[];
@@ -1653,7 +1671,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         }
         nextCandles = reconciled.candles;
         isNewCandle = reconciled.isNewCandle;
-        needsFullSync = reconciled.needsFullSync;
+        const nowSyncMs = Date.now();
+        if (reconciled.needsFullSync && (isNewCandle || nowSyncMs - lastLiveFullSyncAt >= 1500)) {
+          needsFullSync = true;
+          lastLiveFullSyncAt = nowSyncMs;
+        }
       } else {
         nextCandles = mergeCandleBar(prevCandles, bar, {
           enforceContinuousOpen: true,
@@ -1815,9 +1837,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         !options?.preserveView || shouldAutoScrollToLiveCandle(prevRange?.to, prevLen);
 
       // On resyncs/reconnects, MERGE fresh candles onto existing history so older candles NEVER disappear.
+      // For Real FX pairs, authoritative fresh server candles take precedence on overlap.
       const effectiveBars =
         options?.preserveView && prevLen > 0
-          ? mergeCandleSeries(existingBars, loaded, MAX_CLIENT_HISTORY_BARS)
+          ? mergeCandleSeries(existingBars, loaded, MAX_CLIENT_HISTORY_BARS, {
+              preferIncoming: isRealMarketSymbol(selectedSymbol),
+            })
           : loaded;
 
       candlesRef.current = effectiveBars;
@@ -1980,10 +2005,32 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             ? await readCachedCandles(selectedSymbol, cacheKey).catch(() => [] as Candle[])
             : await cachedPromise;
           // Merge older locally-persisted candles behind fresh server history so refreshes never erase old data.
+          // For Real FX pairs, drop stale cached history across a seam cliff (>0.5%) and let fresh server bars win.
+          const isReal = isRealMarketSymbol(selectedSymbol);
+          const serverBars = parsed.data.candles;
+          let usableCache = cachedBars;
+          if (isReal && cachedBars.length > 0 && serverBars.length > 0) {
+            const firstServer = serverBars[0];
+            const olderCached = cachedBars.filter((c) => c.time < firstServer.time);
+            const lastOlder = olderCached[olderCached.length - 1];
+            const overlapCached = cachedBars.find((c) => c.time === firstServer.time);
+            const seamBad =
+              (overlapCached &&
+                Math.abs(overlapCached.open - firstServer.open) / Math.max(firstServer.open, 1e-6) >
+                  0.005) ||
+              (lastOlder &&
+                Math.abs(lastOlder.close - firstServer.open) / Math.max(firstServer.open, 1e-6) >
+                  0.005);
+            if (seamBad) {
+              usableCache = [];
+            }
+          }
           const mergedInitial =
-            cachedBars.length > 0
-              ? mergeCandleSeries(cachedBars, parsed.data.candles, MAX_CLIENT_HISTORY_BARS)
-              : parsed.data.candles;
+            usableCache.length > 0
+              ? mergeCandleSeries(usableCache, serverBars, MAX_CLIENT_HISTORY_BARS, {
+                  preferIncoming: isReal,
+                })
+              : serverBars;
           applyLoadedCandles(mergedInitial);
           void writeCachedCandles(selectedSymbol, cacheKey, mergedInitial);
           await waitOnePaintFrame();
@@ -2265,6 +2312,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     let lastRealBarWallAt = 0;
     let lastWatchdogResyncAt = 0;
+    let lastLiveFullSyncAt = 0;
     let staleWatchdogTimerId: number | null = null;
 
     if (isRealMarketSymbol(selectedSymbol)) {
@@ -2284,12 +2332,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           latestBar && latestBar.time > 0 && serverNowSec - latestBar.time > maxBarLagSec
         );
         const silentMs = lastRealBarWallAt > 0 ? nowWall - lastRealBarWallAt : 0;
-        const streamSilent = lastRealBarWallAt > 0 && silentMs > 15_000;
+        // Tolerate quiet Forex minutes before forcing resync or tearing down a healthy SSE stream.
+        const streamSilent = lastRealBarWallAt > 0 && silentMs > 45_000;
 
-        if ((barTimeStale || streamSilent) && nowWall - lastWatchdogResyncAt > 12_000) {
+        if ((barTimeStale || streamSilent) && nowWall - lastWatchdogResyncAt > 15_000) {
           lastWatchdogResyncAt = nowWall;
           scheduleAtomicResync();
-          if (silentMs > 25_000 && eventSource) {
+          if (silentMs > 75_000 && eventSource) {
             eventSource.close();
             eventSource = null;
             startServerlessLiveStream();

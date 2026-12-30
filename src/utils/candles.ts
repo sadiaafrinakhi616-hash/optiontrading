@@ -120,9 +120,11 @@ export const MAX_CLIENT_HISTORY_BARS = 20_000;
 export function mergeCandleSeries(
   existing: readonly Candle[],
   incoming: readonly Candle[],
-  maxBars = MAX_CLIENT_HISTORY_BARS
+  maxBars = MAX_CLIENT_HISTORY_BARS,
+  options?: { preferIncoming?: boolean }
 ): Candle[] {
   if (existing.length === 0 && incoming.length === 0) return [];
+  const preferIncoming = Boolean(options?.preferIncoming);
   const byTime = new Map<number, Candle>();
   for (const b of existing) {
     if (
@@ -161,8 +163,9 @@ export function mergeCandleSeries(
     const prev = byTime.get(t);
     const incomingVol = b.volume ?? 0;
     const prevVol = prev?.volume ?? 0;
-    // Preserve authoritative bar with real tick volume over a quote-only volume:0 placeholder.
-    if (prev && prevVol > 0 && incomingVol === 0) {
+    // Preserve authoritative bar with real tick volume over a quote-only volume:0 placeholder
+    // unless caller explicitly marks incoming bars as authoritative (e.g. fresh real FX snapshot).
+    if (!preferIncoming && prev && prevVol > 0 && incomingVol === 0) {
       continue;
     }
     byTime.set(t, {
@@ -171,7 +174,7 @@ export function mergeCandleSeries(
       high: Math.max(b.high, b.open, b.close),
       low: Math.min(b.low, b.open, b.close),
       close: b.close,
-      volume: incomingVol || prevVol,
+      volume: incomingVol > 0 ? incomingVol : preferIncoming ? incomingVol : prevVol,
     });
   }
   const merged = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
@@ -312,7 +315,14 @@ export function reconcileRealBarPair(
       }
     } else if (matchIdx < 0 && prevBar.time > next[lastIdx].time) {
       if (next === candles) next = candles.slice();
-      next.push(prevBar);
+      next.push({
+        time: prevBar.time,
+        open: prevBar.open,
+        high: Math.max(prevBar.high, prevBar.open, prevBar.close),
+        low: Math.min(prevBar.low, prevBar.open, prevBar.close),
+        close: prevBar.close,
+        volume: prevBar.volume ?? 0,
+      });
       changed = true;
       needsFullSync = true;
     }

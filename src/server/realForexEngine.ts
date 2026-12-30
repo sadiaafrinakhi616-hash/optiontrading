@@ -151,40 +151,13 @@ const fxStore = Object.fromEntries(
 function updateExtraCandlesLive(
   state: SymbolFxState,
   price: number,
-  nowMs: number,
-  rolloverGapOpen?: { minuteBucketSec: number; open: number }
+  nowMs: number
 ): void {
   const keys = Object.keys(state.extraCandles) as Timeframe[];
-  const nowSec = Math.floor(nowMs / 1000);
   for (const tf of keys) {
     const series = state.extraCandles[tf];
     if (!series || series.length === 0) continue;
     const tfSec = getTimeframeSeconds(tf);
-    const bucket = Math.floor(nowSec / tfSec) * tfSec;
-    if (
-      rolloverGapOpen &&
-      tfSec < 60 &&
-      bucket === rolloverGapOpen.minuteBucketSec
-    ) {
-      const gapBar: Candle = {
-        time: bucket,
-        open: rolloverGapOpen.open,
-        high: Math.max(rolloverGapOpen.open, price),
-        low: Math.min(rolloverGapOpen.open, price),
-        close: price,
-        volume: 0,
-      };
-      const maxExtra = getArchiveLimitForTimeframe(tf);
-      if (series[series.length - 1].time === bucket) {
-        const next = series.slice();
-        next[next.length - 1] = gapBar;
-        state.extraCandles[tf] = next.length > maxExtra ? next.slice(-maxExtra) : next;
-      } else {
-        const next = [...series, gapBar];
-        state.extraCandles[tf] = next.length > maxExtra ? next.slice(-maxExtra) : next;
-      }
-      continue;
-    }
     const merged = mergeLiveTickIntoCandles(series, price, nowMs, tfSec);
     const maxExtra = getArchiveLimitForTimeframe(tf);
     state.extraCandles[tf] = merged.candles.length > maxExtra ? merged.candles.slice(-maxExtra) : merged.candles;
@@ -266,7 +239,7 @@ function getSeriesLatestBarTimeSec(bars: Candle[]): number {
 function isTvStreamAuthoritative(state: SymbolFxState, nowMs: number): boolean {
   if (!state.tvExactLoaded['1m']) return false;
   const ageMs = nowMs - state.lastTvWsAt['1m'];
-  const arrivalFresh = tvStream?.isConnected() ? ageMs < 60_000 : ageMs < 12_000;
+  const arrivalFresh = tvStream?.isConnected() ? ageMs < 90_000 : ageMs < 30_000;
   if (!arrivalFresh) return false;
   if (isForexMarketOpenUtc(nowMs).open) {
     return isTvBarFresh(state.lastBarTimeSec['1m'], Math.floor(nowMs / 1000), 60);
@@ -316,28 +289,62 @@ function applyExactTvBars(
   const beforeArr = state.candles[interval];
   const beforeLast = beforeArr.length > 0 ? beforeArr[beforeArr.length - 1] : undefined;
   const beforePrev = beforeArr.length >= 2 ? beforeArr[beforeArr.length - 2] : undefined;
+  const sourceChanged = Boolean(
+    sourceTvSymbol && state.activeTvSymbol && sourceTvSymbol !== state.activeTvSymbol
+  );
+
+  // Filter out corrupt outlier bars (> 2.5% jump vs last valid close) on live FX updates
+  const safeIncoming =
+    !isInitialHistory && marketOpen && beforeLast && beforeLast.close > 0
+      ? incomingBars.filter(
+          (b) =>
+            Math.abs(b.close - beforeLast.close) / beforeLast.close <= 0.025 &&
+            Math.abs(b.open - beforeLast.close) / beforeLast.close <= 0.025 &&
+            b.high >= b.low
+        )
+      : incomingBars;
+  if (safeIncoming.length === 0) return;
 
   const maxBars = getArchiveLimitForTimeframe(interval);
 
   if (isInitialHistory) {
-    const exact = normalizeExactRealOhlcBars(incomingBars, decimals, maxBucket, 500);
+    const exact = normalizeExactRealOhlcBars(safeIncoming, decimals, maxBucket, 500);
     if (exact.length === 0) return;
     const exactLatestTime = getSeriesLatestBarTimeSec(exact);
     if (marketOpen && !isTvBarFresh(exactLatestTime, nowSec, intervalSec)) {
       return;
     }
-    // Preserve all older archived candles while applying fresh broker OHLC verbatim on overlap.
-    const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, maxBucket, maxBars);
-    state.candles[interval] = merged.candles;
+    // Preserve older archived candles when staying on the same broker; when switching brokers
+    // (or replacing a non-exact fallback series), replace cleanly so no spread seam cliff remains.
+    const shouldKeepExisting = !sourceChanged && state.tvExactLoaded[interval];
+    if (shouldKeepExisting) {
+      const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, maxBucket, maxBars);
+      state.candles[interval] = merged.candles;
+    } else {
+      const olderNonOverlap = state.candles[interval].filter((b) => b.time < exact[0].time);
+      const seamOk =
+        olderNonOverlap.length > 0 &&
+        Math.abs(olderNonOverlap[olderNonOverlap.length - 1].close - exact[0].open) /
+          Math.max(exact[0].open, 1e-6) <=
+          0.005;
+      const base = seamOk ? [...olderNonOverlap, ...exact] : exact;
+      state.candles[interval] = base.length > maxBars ? base.slice(-maxBars) : base;
+    }
     state.tvExactLoaded[interval] = true;
     state.lastHistFetchAt[interval] = nowMs;
     if (interval === '1m') {
-      state.candles['15s'] = build15sCandlesFrom1m(exact, state.candles['15s'], symbol, nowSec);
+      state.candles['15s'] = build15sCandlesFrom1m(
+        exact,
+        state.candles['15s'],
+        symbol,
+        nowSec,
+        shouldKeepExisting
+      );
     }
   } else {
     const merged = mergeExactRealOhlcBars(
       state.candles[interval],
-      incomingBars,
+      safeIncoming,
       decimals,
       maxBucket,
       maxBars
@@ -386,42 +393,17 @@ function applyExactTvBars(
         }
       }
       if (interval === '1m') {
-        const current15sBucket = Math.floor(nowMs / 1000 / 15) * 15;
-        const isFirst15sOfMinute = current15sBucket === latest.time;
-        if (rolledOver && isFirst15sOfMinute) {
-          const rOpen = roundToDecimals(latest.open, decimals);
-          const bar15: Candle = {
-            time: current15sBucket,
-            open: rOpen,
-            high: Math.max(rOpen, price),
-            low: Math.min(rOpen, price),
-            close: price,
-            volume: latest.volume ?? 0,
-          };
-          const existing15 = state.candles['15s'];
-          const max15 = getArchiveLimitForTimeframe('15s');
-          if (existing15.length > 0 && existing15[existing15.length - 1].time === current15sBucket) {
-            const next15 = existing15.slice();
-            next15[next15.length - 1] = bar15;
-            state.candles['15s'] = next15.length > max15 ? next15.slice(-max15) : next15;
-          } else {
-            const next15 = [...existing15, bar15];
-            state.candles['15s'] = next15.length > max15 ? next15.slice(-max15) : next15;
-          }
-        } else {
-          const max15 = getArchiveLimitForTimeframe('15s');
-          const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, nowMs, 15);
-          state.candles['15s'] = m15.candles.length > max15 ? m15.candles.slice(-max15) : m15.candles;
-        }
+        // Snap early-arriving rollover ticks (<=1.5s clock skew) to the new minute bucket so
+        // the new minute's open price never spikes into the previous 15s/sub-minute candle.
+        const effectiveMs =
+          rolledOver && latest.time * 1000 > nowMs && latest.time * 1000 - nowMs <= 1500
+            ? latest.time * 1000
+            : nowMs;
+        const max15 = getArchiveLimitForTimeframe('15s');
+        const m15 = mergeLiveTickIntoCandles(state.candles['15s'], price, effectiveMs, 15);
+        state.candles['15s'] = m15.candles.length > max15 ? m15.candles.slice(-max15) : m15.candles;
         flushRealArchivesIfDue();
-        updateExtraCandlesLive(
-          state,
-          price,
-          nowMs,
-          rolledOver
-            ? { minuteBucketSec: latest.time, open: roundToDecimals(latest.open, decimals) }
-            : undefined
-        );
+        updateExtraCandlesLive(state, price, effectiveMs);
       }
     }
 
@@ -941,7 +923,8 @@ function build15sCandlesFrom1m(
   candles1m: Candle[],
   existing15s: Candle[],
   symbol: RealMarketSymbol,
-  nowSec: number = Math.floor(Date.now() / 1000)
+  nowSec: number = Math.floor(Date.now() / 1000),
+  preserveExisting = true
 ): Candle[] {
   if (candles1m.length === 0) return existing15s;
   const decimals = ASSET_MAP[symbol].decimals;
@@ -956,11 +939,11 @@ function build15sCandlesFrom1m(
     max15sBucket
   );
 
-  if (existing15s.length === 0) {
+  if (!preserveExisting || existing15s.length === 0) {
     return seeded.length > max15 ? seeded.slice(-max15) : seeded;
   }
 
-  // Preserve ALL previously accumulated 15s candles; only fill gaps from seeded 1m bars.
+  // Preserve previously accumulated 15s candles from the same broker; fill gaps from seeded 1m bars.
   const byTime = new Map<number, Candle>();
   for (const c of seeded) {
     if (c.time <= max15sBucket) {
@@ -1391,6 +1374,23 @@ function recordPriceTick(
   const price = roundToDecimals(rawPrice, decimals);
   const state = fxStore[symbol];
   const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  // Never let lower-priority fallback feeds (Yahoo/Binance/er_api) corrupt live exact TradingView candles.
+  if (
+    provider !== 'tradingview_fx' &&
+    state.tvExactLoaded['1m'] &&
+    nowMs - state.lastTvWsAt['1m'] < 120_000 &&
+    isTvBarFresh(state.lastBarTimeSec['1m'], nowSec, 60)
+  ) {
+    return null;
+  }
+
+  // Reject clearly corrupt single-tick outlier spikes (>2% instant jump on Forex).
+  const last1m = state.candles['1m'][state.candles['1m'].length - 1];
+  if (last1m && last1m.close > 0 && Math.abs(price - last1m.close) / last1m.close > 0.02) {
+    return null;
+  }
 
   if (typeof prevCloseHint === 'number' && Number.isFinite(prevCloseHint) && prevCloseHint > 0) {
     state.prevClose = prevCloseHint;
@@ -1465,9 +1465,15 @@ export async function refreshRealForexHistory(
     return state.candles[interval];
   }
 
-  // 1. Primary exact source: TradingView FX snapshot with automatic broker failover
-  // (OANDA -> FX_IDC -> PEPPERSTONE -> CAPITALCOM -> FX), skipping stale feeds when market is open.
-  const tvSnap = await fetchTradingViewHistorySnapshotWithMeta(symbol, interval, 360, 5500);
+  // 1. Primary exact source: TradingView FX snapshot preferring the currently active WS broker
+  // (then automatic failover OANDA -> FX_IDC -> PEPPERSTONE -> CAPITALCOM -> FX).
+  const tvSnap = await fetchTradingViewHistorySnapshotWithMeta(
+    symbol,
+    interval,
+    360,
+    5500,
+    state.activeTvSymbol
+  );
   if (tvSnap && tvSnap.bars.length > 0) {
     const exact = normalizeExactRealOhlcBars(tvSnap.bars, decimals, nowBucket, 500);
     if (exact.length > 0) {
@@ -1476,8 +1482,23 @@ export async function refreshRealForexHistory(
       if (isFreshExact || !hasFreshCached) {
         if (isFreshExact) {
           const maxBars = getArchiveLimitForTimeframe(interval);
-          const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, nowBucket, maxBars);
-          state.candles[interval] = merged.candles;
+          const sourceChanged = Boolean(
+            tvSnap.tvSymbol && state.activeTvSymbol && tvSnap.tvSymbol !== state.activeTvSymbol
+          );
+          const preserveExisting = !sourceChanged && state.tvExactLoaded[interval];
+          if (preserveExisting) {
+            const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, nowBucket, maxBars);
+            state.candles[interval] = merged.candles;
+          } else {
+            const olderNonOverlap = state.candles[interval].filter((b) => b.time < exact[0].time);
+            const seamOk =
+              olderNonOverlap.length > 0 &&
+              Math.abs(olderNonOverlap[olderNonOverlap.length - 1].close - exact[0].open) /
+                Math.max(exact[0].open, 1e-6) <=
+                0.005;
+            const base = seamOk ? [...olderNonOverlap, ...exact] : exact;
+            state.candles[interval] = base.length > maxBars ? base.slice(-maxBars) : base;
+          }
           state.tvExactLoaded[interval] = true;
           state.lastHistFetchAt[interval] = nowMs;
           state.lastTvWsAt[interval] = nowMs;
@@ -1485,7 +1506,13 @@ export async function refreshRealForexHistory(
           state.activeTvSymbol = tvSnap.tvSymbol;
           markRealArchiveDirty(symbol);
           if (interval === '1m') {
-            state.candles['15s'] = build15sCandlesFrom1m(exact, state.candles['15s'], symbol, nowSec);
+            state.candles['15s'] = build15sCandlesFrom1m(
+              exact,
+              state.candles['15s'],
+              symbol,
+              nowSec,
+              preserveExisting
+            );
           }
           const last = exact[exact.length - 1];
           if (last && last.close > 0) {
@@ -1846,7 +1873,13 @@ async function getFullRealForexSeries(
 
   const decimals = ASSET_MAP[symbol].decimals;
   const maxBucket = Math.floor(nowSec / intervalSec) * intervalSec;
-  const tvSnap = await fetchTradingViewHistorySnapshotWithMeta(symbol, interval, 360, 5500);
+  const tvSnap = await fetchTradingViewHistorySnapshotWithMeta(
+    symbol,
+    interval,
+    360,
+    5500,
+    state.activeTvSymbol
+  );
   if (tvSnap && tvSnap.bars.length > 0) {
     const exact = normalizeExactRealOhlcBars(tvSnap.bars, decimals, maxBucket, 500);
     if (exact.length > 0) {
@@ -2044,7 +2077,61 @@ export async function pollRealForexMarkets(
         }
 
         if (tv) {
+          // Avoid mixing REST scanner midpoint ticks over recently-updated exact WS bars.
+          if (
+            barIsFresh &&
+            state.tvExactLoaded['1m'] &&
+            state.lastTvWsAt['1m'] > 0 &&
+            nowMs - state.lastTvWsAt['1m'] < 90_000
+          ) {
+            if (Number.isFinite(tv.change24h)) {
+              state.change24h = tv.change24h;
+            }
+            const arr15s = state.candles['15s'];
+            const arr1m = state.candles['1m'];
+            const arr5m = state.candles['5m'];
+            const bar15s = arr15s[arr15s.length - 1];
+            const bar1m = arr1m[arr1m.length - 1];
+            const bar5m = arr5m[arr5m.length - 1];
+            return {
+              sym,
+              bars: bar15s && bar1m && bar5m ? { '15s': bar15s, '1m': bar1m, '5m': bar5m } : null,
+              prevBars: undefined,
+            };
+          }
           const bars = recordPriceTick(sym, tv.price, 'tradingview_fx', undefined, tv.change24h);
+          if (bars) {
+            // Reconcile the current 1m/5m bar OHLC with TradingView scanner's exact bar hint when valid
+            // so serverless/REST-polled bars don't drift from the real candle open/high/low.
+            const nowSec = Math.floor(nowMs / 1000);
+            const decimals = ASSET_MAP[sym].decimals;
+            const applyHint = (
+              tf: '1m' | '5m',
+              hint: { open: number; high: number; low: number; close: number } | undefined,
+              tfSec: number
+            ) => {
+              if (!hint || hint.high <= hint.low) return;
+              const arr = state.candles[tf];
+              const tail = arr[arr.length - 1];
+              const bucket = Math.floor(nowSec / tfSec) * tfSec;
+              if (!tail || tail.time !== bucket) return;
+              if (Math.abs(hint.close - tail.close) / Math.max(tail.close, 1e-6) > 0.01) return;
+              const updated: Candle = {
+                time: bucket,
+                open: roundToDecimals(hint.open, decimals),
+                high: roundToDecimals(Math.max(hint.high, hint.open, hint.close), decimals),
+                low: roundToDecimals(Math.min(hint.low, hint.open, hint.close), decimals),
+                close: roundToDecimals(hint.close, decimals),
+                volume: tail.volume ?? 0,
+              };
+              const next = arr.slice();
+              next[next.length - 1] = updated;
+              state.candles[tf] = next;
+              bars[tf] = updated;
+            };
+            applyHint('1m', tv.bar1m, 60);
+            applyHint('5m', tv.bar5m, 300);
+          }
           return { sym, bars, prevBars: undefined };
         }
 

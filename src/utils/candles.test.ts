@@ -85,3 +85,52 @@ test('computeHeikenAshiCandles transforms OHLC candles accurately and matches in
   assert.deepEqual(step3, ha[2]);
 });
 
+import { mergeCandleSeries, reconcileRealBarPair } from './candles';
+
+test('mergeCandleSeries preferIncoming lets fresh real FX bars overwrite stale cached bars even at volume 0', () => {
+  const staleCache: Candle[] = [
+    { time: 1798500000, open: 1.0612, high: 1.0615, low: 1.0610, close: 1.0614, volume: 12 },
+  ];
+  const freshServer: Candle[] = [
+    { time: 1798500000, open: 1.0609, high: 1.06095, low: 1.06085, close: 1.06092, volume: 0 },
+  ];
+
+  // Default behavior preserves volume > 0 placeholder protection
+  const defaultMerged = mergeCandleSeries(staleCache, freshServer);
+  assert.equal(defaultMerged[0].open, 1.0612);
+  assert.equal(defaultMerged[0].volume, 12);
+
+  // Authoritative real FX refresh replaces stale cached bar cleanly
+  const authMerged = mergeCandleSeries(staleCache, freshServer, 100, { preferIncoming: true });
+  assert.equal(authMerged[0].open, 1.0609);
+  assert.equal(authMerged[0].close, 1.06092);
+  assert.equal(authMerged[0].volume, 0);
+});
+
+test('reconcileRealBarPair normalizes bridging prevBar when appending past last bar', () => {
+  const existing: Candle[] = [
+    { time: 1798500000, open: 1.0609, high: 1.0610, low: 1.06085, close: 1.06095, volume: 20 },
+  ];
+  const bridgePrev: Candle = {
+    time: 1798500060,
+    open: 1.06095,
+    high: 1.06096, // intentionally below close to verify normalization
+    low: 1.06094,
+    close: 1.06102,
+  };
+  const current: Candle = {
+    time: 1798500120,
+    open: 1.06102,
+    high: 1.06108,
+    low: 1.06100,
+    close: 1.06105,
+    volume: 5,
+  };
+
+  const res = reconcileRealBarPair(existing, bridgePrev, current);
+  assert.equal(res.changed, true);
+  assert.equal(res.needsFullSync, true);
+  assert.equal(res.candles.length, 3);
+  assert.equal(res.candles[1].high, 1.06102);
+  assert.equal(res.candles[1].volume, 0);
+});

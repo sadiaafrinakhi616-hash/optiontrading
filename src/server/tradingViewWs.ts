@@ -325,7 +325,8 @@ export class TradingViewFxStream {
         const st = this.symbolStates[sym];
         const barTime1m = st.lastBarTimeSec['1m'];
         const barStale = barTime1m > 0 && !isTvBarFresh(barTime1m, nowSec, 60);
-        const silentTooLong = st.lastMessageAt > 0 && nowMs - st.lastMessageAt > 30_000;
+        // Only rotate for silence after 90s so calm Forex minutes don't trigger broker hopping / spread cliffs.
+        const silentTooLong = st.lastMessageAt > 0 && nowMs - st.lastMessageAt > 90_000;
         const neverReceived = st.lastMessageAt === 0 && nowMs - this.lastMessageAt < 25_000 && st.lastRotateAt > 0
           ? nowMs - st.lastRotateAt > 12_000
           : false;
@@ -707,7 +708,8 @@ export async function fetchTradingViewHistorySnapshotWithMeta(
   symbol: RealMarketSymbol,
   interval: Timeframe,
   count = 240,
-  timeoutMs = 5500
+  timeoutMs = 5500,
+  preferredTvSymbol?: string
 ): Promise<TvHistorySnapshotResult | null> {
   const tvInterval = getTradingViewInterval(interval);
   const decimals = ASSET_MAP[symbol].decimals;
@@ -718,7 +720,18 @@ export async function fetchTradingViewHistorySnapshotWithMeta(
   let bestFallback: TvHistorySnapshotResult | null = null;
   let bestFallbackLastTime = 0;
 
-  for (const prefix of TV_FX_PROVIDER_PREFIXES) {
+  const preferredPrefix = preferredTvSymbol?.includes(':')
+    ? (preferredTvSymbol.split(':')[0] as TvFxProviderPrefix)
+    : null;
+  const orderedPrefixes =
+    preferredPrefix && (TV_FX_PROVIDER_PREFIXES as readonly string[]).includes(preferredPrefix)
+      ? [
+          preferredPrefix,
+          ...TV_FX_PROVIDER_PREFIXES.filter((p) => p !== preferredPrefix),
+        ]
+      : TV_FX_PROVIDER_PREFIXES;
+
+  for (const prefix of orderedPrefixes) {
     const elapsed = Date.now() - startedAt;
     const remaining = timeoutMs - elapsed;
     if (remaining <= 400) break;
