@@ -563,3 +563,50 @@ export function mergeLiveTickIntoOtcCandles(params: {
   return { candles, updatedBar: last };
 }
 
+/**
+ * Maximum relative open-vs-prevClose difference (~1.5–2.3 pips on major FX pairs)
+ * treated as broker spread/tick micro-gap noise on visual candle rendering.
+ * Larger news or weekend gaps are preserved verbatim.
+ */
+export const MAX_REAL_MICRO_GAP_RATIO = 0.00015;
+
+export function smoothRealMicroGapBar(
+  prevClose: number | null | undefined,
+  bar: Candle,
+  maxGapRatio = MAX_REAL_MICRO_GAP_RATIO
+): Candle {
+  if (
+    typeof prevClose !== 'number' ||
+    !Number.isFinite(prevClose) ||
+    prevClose <= 0 ||
+    !Number.isFinite(bar.open) ||
+    !Number.isFinite(bar.close)
+  ) {
+    return bar;
+  }
+  const diffRatio = Math.abs(bar.open - prevClose) / prevClose;
+  if (diffRatio === 0 || diffRatio > maxGapRatio) {
+    return bar;
+  }
+  return {
+    ...bar,
+    open: prevClose,
+    high: Math.max(bar.high, prevClose, bar.close),
+    low: Math.min(bar.low, prevClose, bar.close),
+  };
+}
+
+export function smoothRealMicroGapCandles(
+  candles: readonly Candle[],
+  maxGapRatio = MAX_REAL_MICRO_GAP_RATIO
+): Candle[] {
+  if (candles.length <= 1) {
+    return candles.slice();
+  }
+  const out: Candle[] = new Array(candles.length);
+  out[0] = candles[0];
+  for (let i = 1; i < candles.length; i += 1) {
+    out[i] = smoothRealMicroGapBar(out[i - 1].close, candles[i], maxGapRatio);
+  }
+  return out;
+}

@@ -101,6 +101,8 @@ import {
   mergeCandleBar,
   mergeCandleSeries,
   reconcileRealBarPair,
+  smoothRealMicroGapBar,
+  smoothRealMicroGapCandles,
   type Candle,
   type ChartStyle,
 } from '../utils/candles';
@@ -515,8 +517,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         );
       } else {
         haCandlesRef.current = [];
+        const displayBars = isRealMarketSymbol(selectedSymbolRef.current)
+          ? smoothRealMicroGapCandles(rawCandles)
+          : rawCandles;
         (series as ISeriesApi<'Candlestick' | 'Bar'>).setData(
-          rawCandles.map((c) => ({
+          displayBars.map((c) => ({
             time: c.time as UTCTimestamp,
             open: c.open,
             high: c.high,
@@ -1671,11 +1676,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         }
         nextCandles = reconciled.candles;
         isNewCandle = reconciled.isNewCandle;
-        const nowSyncMs = Date.now();
-        if (reconciled.needsFullSync && (isNewCandle || nowSyncMs - lastLiveFullSyncAt >= 1500)) {
-          needsFullSync = true;
-          lastLiveFullSyncAt = nowSyncMs;
-        }
+        // Always repaint immediately when prevBar changes; dropping needsFullSync leaves
+        // the previous candle frozen as a stale floating dash with a large visual gap.
+        needsFullSync = reconciled.needsFullSync;
       } else {
         nextCandles = mergeCandleBar(prevCandles, bar, {
           enforceContinuousOpen: true,
@@ -1786,12 +1789,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             close: haBar.close,
           });
         } else {
+          const displayBar = !isOtc
+            ? smoothRealMicroGapBar(
+                nextCandles.length >= 2 ? nextCandles[nextCandles.length - 2].close : null,
+                mergedBar
+              )
+            : mergedBar;
           (activeSeries as ISeriesApi<'Candlestick' | 'Bar'>).update({
-            time: mergedBar.time as UTCTimestamp,
-            open: mergedBar.open,
-            high: mergedBar.high,
-            low: mergedBar.low,
-            close: mergedBar.close,
+            time: displayBar.time as UTCTimestamp,
+            open: displayBar.open,
+            high: displayBar.high,
+            low: displayBar.low,
+            close: displayBar.close,
           });
         }
       } catch {
@@ -2312,7 +2321,6 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     let lastRealBarWallAt = 0;
     let lastWatchdogResyncAt = 0;
-    let lastLiveFullSyncAt = 0;
     let staleWatchdogTimerId: number | null = null;
 
     if (isRealMarketSymbol(selectedSymbol)) {

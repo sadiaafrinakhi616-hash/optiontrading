@@ -134,3 +134,36 @@ test('reconcileRealBarPair normalizes bridging prevBar when appending past last 
   assert.equal(res.candles[1].high, 1.06102);
   assert.equal(res.candles[1].volume, 0);
 });
+
+import { smoothRealMicroGapBar, smoothRealMicroGapCandles } from './candles';
+
+test('smoothRealMicroGapCandles snaps tiny spread micro-gaps to prevClose while preserving close and real large gaps', () => {
+  const raw: Candle[] = [
+    { time: 1798642800, open: 1.27181, high: 1.27216, low: 1.27181, close: 1.27212, volume: 285 },
+    { time: 1798642860, open: 1.27214, high: 1.27214, low: 1.27190, close: 1.27193, volume: 337 }, // +0.2 pip micro-gap
+    { time: 1798642920, open: 1.27194, high: 1.27214, low: 1.27193, close: 1.27202, volume: 176 }, // +0.1 pip micro-gap
+    { time: 1798642980, open: 1.27350, high: 1.27360, low: 1.27340, close: 1.27355, volume: 90 },  // +14.8 pip real news gap
+  ];
+
+  const smoothed = smoothRealMicroGapCandles(raw);
+  assert.equal(smoothed[0].open, 1.27181);
+  assert.equal(smoothed[1].open, 1.27212); // snapped cleanly to prev close
+  assert.equal(smoothed[1].close, 1.27193); // close untouched
+  assert.equal(smoothed[2].open, 1.27193); // snapped cleanly to prev close
+  assert.equal(smoothed[2].close, 1.27202);
+  assert.equal(smoothed[3].open, 1.27350); // large real gap preserved verbatim
+
+  // Single-bar helper extends low/high cleanly when anchored open falls outside raw wick
+  const extended = smoothRealMicroGapBar(1.27192, {
+    time: 1798643040,
+    open: 1.27195,
+    high: 1.27198,
+    low: 1.27194,
+    close: 1.27197,
+  });
+  assert.equal(extended.open, 1.27192);
+  assert.equal(extended.low, 1.27192);
+  assert.equal(extended.high, 1.27198);
+  assert.equal(extended.close, 1.27197);
+});
+
