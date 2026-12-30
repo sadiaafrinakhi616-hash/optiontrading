@@ -502,6 +502,54 @@ export function getResponsivePriceScaleMargins(
   return { top: 0.17, bottom: 0.16 };
 }
 
+export const MIN_VISIBLE_CANDLE_BAND_RATIO = 0.16;
+
+export function getMaxPriceScaleCompressionPad(base: {
+  top: number;
+  bottom: number;
+}): number {
+  const remaining = 1 - MIN_VISIBLE_CANDLE_BAND_RATIO - base.top - base.bottom;
+  if (!Number.isFinite(remaining) || remaining <= 0) return 0;
+  return Math.round((remaining / 2) * 1000) / 1000;
+}
+
+/**
+ * Applies symmetric vertical compression to auto-scaled price margins.
+ * pad === 0 keeps the exact default Quotex framing; pad > 0 shrinks candles
+ * cleanly around center so extra round-number levels appear. Never allows
+ * expanding candles larger than the base default size (pad is clamped >= 0).
+ */
+export function computeCompressedPriceScaleMargins(
+  base: { top: number; bottom: number },
+  compressionPad: number
+): { top: number; bottom: number } {
+  const maxPad = getMaxPriceScaleCompressionPad(base);
+  const clampedPad = Number.isFinite(compressionPad)
+    ? Math.max(0, Math.min(maxPad, compressionPad))
+    : 0;
+  return {
+    top: Math.round((base.top + clampedPad) * 1000) / 1000,
+    bottom: Math.round((base.bottom + clampedPad) * 1000) / 1000,
+  };
+}
+
+export function updatePriceScaleCompressionFromDrag(params: {
+  startPad: number;
+  deltaY: number;
+  containerHeight: number;
+  baseMargins: { top: number; bottom: number };
+}): number {
+  const maxPad = getMaxPriceScaleCompressionPad(params.baseMargins);
+  if (maxPad <= 0) return 0;
+  const safeStart = Number.isFinite(params.startPad)
+    ? Math.max(0, Math.min(maxPad, params.startPad))
+    : 0;
+  const safeDeltaY = Number.isFinite(params.deltaY) ? params.deltaY : 0;
+  const dragSpan = Math.max(220, (Number.isFinite(params.containerHeight) ? params.containerHeight : 560) * 0.9);
+  const next = safeStart + (safeDeltaY / dragSpan) * maxPad;
+  return Math.round(Math.max(0, Math.min(maxPad, next)) * 1000) / 1000;
+}
+
 export function clampBarSpacing(value: unknown, isMobile: boolean): number {
   const fallback = getDefaultChartZoom(isMobile).barSpacing;
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {

@@ -70,6 +70,7 @@ import {
   clampBarSpacing,
   clampRightOffset,
   computeCandleTimerCoordinates,
+  computeCompressedPriceScaleMargins,
   computeZoomStepSpacing,
   detectSupportResistanceLevels,
   doesPointOverlapBoxes,
@@ -82,6 +83,7 @@ import {
   getResponsivePriceScaleMargins,
   parseSavedChartZoom,
   shouldAutoScrollToLiveCandle,
+  updatePriceScaleCompressionFromDrag,
   type OverlayBox,
 } from '../utils/chartOverlay';
 import {
@@ -301,6 +303,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     rightOffset: 11,
     hasSaved: false,
   });
+  const priceScaleCompressRef = useRef(0);
   const zoomPersistTimerRef = useRef<number | null>(null);
   const suppressRangeEventsRef = useRef(false);
   const rangeSuppressTokenRef = useRef(0);
@@ -534,7 +537,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const initialWidth = container.clientWidth || 1024;
     const initialHeight = Math.max(container.clientHeight, 260);
     let lastIsMobile = initialWidth < 768;
-    let lastScaleMargins = getResponsivePriceScaleMargins(initialWidth, initialHeight);
+    let lastBaseScaleMargins = getResponsivePriceScaleMargins(initialWidth, initialHeight);
+    let lastScaleMargins = computeCompressedPriceScaleMargins(
+      lastBaseScaleMargins,
+      priceScaleCompressRef.current
+    );
     const initialZoom = parseSavedChartZoom(
       typeof window !== 'undefined' ? window.localStorage.getItem(CHART_ZOOM_STORAGE_KEY) : null,
       lastIsMobile
@@ -738,7 +745,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
           const isMobile = width < 768;
-          const nextMargins = getResponsivePriceScaleMargins(width, height);
+          lastBaseScaleMargins = getResponsivePriceScaleMargins(width, height);
+          const nextMargins = computeCompressedPriceScaleMargins(
+            lastBaseScaleMargins,
+            priceScaleCompressRef.current
+          );
+          priceScaleCompressRef.current = Math.max(0, nextMargins.top - lastBaseScaleMargins.top);
           const marginsChanged =
             Math.abs(nextMargins.top - lastScaleMargins.top) > 0.001 ||
             Math.abs(nextMargins.bottom - lastScaleMargins.bottom) > 0.001;
@@ -798,11 +810,136 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     });
     resizeObserver.observe(container);
 
+    // One-way vertical price-axis drag: dragging round numbers DOWN shrinks candles
+    // symmetrically around center to reveal more price levels, while dragging UP
+    // expands back ONLY up to the default responsive size (never larger).
+    let axisDragState: { pointerId: number; startY: number; startPad: number } | null = null;
+    let axisCursorApplied = false;
+
+    const isPointOnRightPriceAxis = (clientX: number, clientY: number): boolean => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const reportedWidth = chart.priceScale('right').width();
+      const axisWidth = Math.max(56, Number.isFinite(reportedWidth) && reportedWidth > 0 ? reportedWidth : lastIsMobile ? 64 : 68);
+      return (
+        clientX >= rect.right - axisWidth &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom - 26
+      );
+    };
+
+    const setAxisCursor = (active: boolean) => {
+      if (active) {
+        container.style.cursor = 'ns-resize';
+        axisCursorApplied = true;
+      } else if (axisCursorApplied) {
+        container.style.cursor = '';
+        axisCursorApplied = false;
+      }
+    };
+
+    const applyCompressedMargins = (pad: number) => {
+      const nextMargins = computeCompressedPriceScaleMargins(lastBaseScaleMargins, pad);
+      priceScaleCompressRef.current = Math.max(0, nextMargins.top - lastBaseScaleMargins.top);
+      lastScaleMargins = nextMargins;
+      const rightScale = chart.priceScale('right');
+      rightScale.applyOptions({
+        scaleMargins: nextMargins,
+        autoScale: true,
+      });
+      rightScale.setAutoScale(true);
+      triggerPrimitiveSync();
+    };
+
+    const handleAxisPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (!isPointOnRightPriceAxis(e.clientX, e.clientY)) return;
+      axisDragState = {
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startPad: priceScaleCompressRef.current,
+      };
+      setAxisCursor(true);
+      try {
+        container.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore unsupported capture
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const handleAxisPointerMove = (e: PointerEvent) => {
+      if (axisDragState && e.pointerId === axisDragState.pointerId) {
+        const nextPad = updatePriceScaleCompressionFromDrag({
+          startPad: axisDragState.startPad,
+          deltaY: e.clientY - axisDragState.startY,
+          containerHeight: container.clientHeight || initialHeight,
+          baseMargins: lastBaseScaleMargins,
+        });
+        applyCompressedMargins(nextPad);
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (e.pointerType === 'mouse') {
+        const overAxis = isPointOnRightPriceAxis(e.clientX, e.clientY);
+        if (overAxis) {
+          setAxisCursor(true);
+        } else if (axisCursorApplied) {
+          setAxisCursor(false);
+        }
+      }
+    };
+
+    const finishAxisDrag = (e: PointerEvent) => {
+      if (!axisDragState || e.pointerId !== axisDragState.pointerId) return;
+      try {
+        if (container.hasPointerCapture(e.pointerId)) {
+          container.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore release errors
+      }
+      axisDragState = null;
+      if (e.pointerType !== 'mouse' || !isPointOnRightPriceAxis(e.clientX, e.clientY)) {
+        setAxisCursor(false);
+      }
+    };
+
+    const handleAxisDoubleClick = (e: MouseEvent) => {
+      if (!isPointOnRightPriceAxis(e.clientX, e.clientY)) return;
+      applyCompressedMargins(0);
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    const handleAxisPointerLeave = () => {
+      if (!axisDragState) {
+        setAxisCursor(false);
+      }
+    };
+
+    container.addEventListener('pointerdown', handleAxisPointerDown, true);
+    container.addEventListener('pointermove', handleAxisPointerMove, true);
+    container.addEventListener('pointerup', finishAxisDrag, true);
+    container.addEventListener('pointercancel', finishAxisDrag, true);
+    container.addEventListener('pointerleave', handleAxisPointerLeave);
+    container.addEventListener('dblclick', handleAxisDoubleClick, true);
+
     return () => {
       if (zoomPersistTimerRef.current !== null) {
         window.clearTimeout(zoomPersistTimerRef.current);
         zoomPersistTimerRef.current = null;
       }
+      container.removeEventListener('pointerdown', handleAxisPointerDown, true);
+      container.removeEventListener('pointermove', handleAxisPointerMove, true);
+      container.removeEventListener('pointerup', finishAxisDrag, true);
+      container.removeEventListener('pointercancel', finishAxisDrag, true);
+      container.removeEventListener('pointerleave', handleAxisPointerLeave);
+      container.removeEventListener('dblclick', handleAxisDoubleClick, true);
+      setAxisCursor(false);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleRangeChange);
       resizeObserver.disconnect();
@@ -1026,6 +1163,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     suppressRangeEventsRef.current = true;
     try {
+      priceScaleCompressRef.current = 0;
       const resetWidth = chartContainerRef.current?.clientWidth ?? 1024;
       const resetHeight = chartContainerRef.current?.clientHeight ?? 560;
       const resetMargins = getResponsivePriceScaleMargins(resetWidth, resetHeight);

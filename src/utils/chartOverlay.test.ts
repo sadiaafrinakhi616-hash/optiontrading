@@ -9,6 +9,7 @@ import {
   clampRightOffset,
   computeCandleAnchorBarTime,
   computeCandleTimerCoordinates,
+  computeCompressedPriceScaleMargins,
   computeFutureTimeCoordinate,
   computeZoomStepSpacing,
   detectSupportResistanceLevels,
@@ -23,11 +24,13 @@ import {
   getChartZoomBounds,
   layoutHorizontalEntryPills,
   getDefaultRightOffsetPixels,
+  getMaxPriceScaleCompressionPad,
   getResponsivePriceScaleMargins,
   parseSavedChartZoom,
   resolveCollisionFreeOffsets,
   resolveTimeCoordinateStable,
   shouldAutoScrollToLiveCandle,
+  updatePriceScaleCompressionFromDrag,
 } from './chartOverlay';
 
 test('getCandleRemainingSeconds and formatCandleCountdown track active bar countdown accurately', () => {
@@ -322,3 +325,47 @@ test('vertical pan/scale is locked for phone and PC while horizontal scroll, zoo
   assert.deepEqual(getResponsivePriceScaleMargins(1920, 900), { top: 0.18, bottom: 0.18 });
   assert.deepEqual(getResponsivePriceScaleMargins(Number.NaN, -10), { top: 0.17, bottom: 0.16 });
 });
+
+test('price-axis downward drag shrinks chart symmetrically around center and never grows larger than default', () => {
+  const basePc = getResponsivePriceScaleMargins(1280, 620); // { top: 0.17, bottom: 0.16 }
+  const maxPad = getMaxPriceScaleCompressionPad(basePc);
+  assert.equal(maxPad, 0.255); // leaves 0.16 minimum visible candle band
+
+  // Default (0) and negative drag attempts must stay at base default size
+  assert.deepEqual(computeCompressedPriceScaleMargins(basePc, 0), basePc);
+  assert.deepEqual(computeCompressedPriceScaleMargins(basePc, -0.2), basePc);
+
+  // Dragging DOWN shrinks candles symmetrically around center
+  const midPad = updatePriceScaleCompressionFromDrag({
+    startPad: 0,
+    deltaY: 200,
+    containerHeight: 600,
+    baseMargins: basePc,
+  });
+  assert.ok(midPad > 0 && midPad < maxPad);
+  const midMargins = computeCompressedPriceScaleMargins(basePc, midPad);
+  assert.ok(midMargins.top > basePc.top && midMargins.bottom > basePc.bottom);
+  assert.equal(
+    Math.round((midMargins.top - basePc.top) * 1000),
+    Math.round((midMargins.bottom - basePc.bottom) * 1000)
+  );
+
+  // Extreme downward drag caps cleanly at maxPad (never collapses flat)
+  const maxedPad = updatePriceScaleCompressionFromDrag({
+    startPad: 0,
+    deltaY: 5000,
+    containerHeight: 600,
+    baseMargins: basePc,
+  });
+  assert.equal(maxedPad, maxPad);
+
+  // Dragging UP restores toward default and hard-stops at 0 (never larger than default)
+  const restoredPad = updatePriceScaleCompressionFromDrag({
+    startPad: midPad,
+    deltaY: -5000,
+    containerHeight: 600,
+    baseMargins: basePc,
+  });
+  assert.equal(restoredPad, 0);
+});
+
