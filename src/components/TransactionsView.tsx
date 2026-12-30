@@ -53,7 +53,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   const [page, setPage] = useState(1);
 
   const filtered = useMemo(() => {
-    if (filter === 'ALL') return transactions;
+    if (filter === 'ALL') {
+      return transactions.filter((t) => t.type === 'DEPOSIT' || t.type === 'WITHDRAWAL');
+    }
     if (filter === 'DEPOSIT') return transactions.filter((t) => t.type === 'DEPOSIT');
     if (filter === 'WITHDRAWAL') return transactions.filter((t) => t.type === 'WITHDRAWAL');
     if (filter === 'TRADES') return transactions.filter((t) => t.type.startsWith('TRADE_'));
@@ -89,7 +91,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               Transactions
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
-              Deposits, withdrawals, daily balances, and settled trade payouts.
+              Deposit and withdrawal history. Use the Trades or Daily Balances tabs for trade records.
             </p>
           </div>
 
