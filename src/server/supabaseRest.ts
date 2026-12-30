@@ -1913,7 +1913,12 @@ export async function applyWalletDeltaInSupabaseRest(params: {
   country?: string;
   idempotencyKey?: string;
 }): Promise<{ ok: boolean; newBalance?: number; alreadyApplied?: boolean; reason?: string; error?: string }> {
-  if (!isServerSupabaseConfigured()) return { ok: false, error: 'Supabase not configured on server' };
+  if (!isServerSupabaseAdminConfigured()) {
+    return {
+      ok: false,
+      error: 'Server Supabase service_role / secret key required for wallet mutations.',
+    };
+  }
   const cleanId = params.uid.trim();
   if (!cleanId) return { ok: false, error: 'Missing user id' };
   const roundedDelta = roundUsd(params.deltaUsd);
@@ -2148,7 +2153,7 @@ export async function syncUserSessionStateInSupabaseRest(params: {
   ledgerUpdatedAt?: number;
   lastSeenAt?: number;
 }): Promise<boolean> {
-  if (!isServerSupabaseConfigured()) return false;
+  if (!isServerSupabaseAdminConfigured()) return false;
   const cleanId = params.uid.trim();
   if (!cleanId) return false;
   try {
@@ -2409,11 +2414,13 @@ export async function openLiveTradeInSupabaseRest(params: {
   pendingTrade?: ActiveTrade;
 }): Promise<{
   ok: boolean;
-  reason?: 'INSUFFICIENT_BALANCE' | 'UNAVAILABLE';
+  reason?: 'INSUFFICIENT_BALANCE' | 'RLS_BLOCKED' | 'UNAVAILABLE';
   newBalance?: number;
   currentBalance?: number;
 }> {
-  if (!isServerSupabaseConfigured()) return { ok: false, reason: 'UNAVAILABLE' };
+  if (!isServerSupabaseAdminConfigured()) {
+    return { ok: false, reason: 'RLS_BLOCKED' };
+  }
   const cleanId = params.uid.trim();
   if (!cleanId) return { ok: false, reason: 'UNAVAILABLE' };
 
@@ -2472,6 +2479,20 @@ export async function openLiveTradeInSupabaseRest(params: {
     if (!res || !res.ok) {
       if (res) {
         const detail = await formatSupabaseRestError(res, 'open_live_trade_atomic failed');
+        const isPermissionDenied =
+          (res.status === 401 || res.status === 403) &&
+          (detail.includes('42501') || detail.toLowerCase().includes('permission denied'));
+        if (isPermissionDenied) {
+          const adminCfg = getServerSupabaseAdminConfig();
+          if (adminCfg.fingerprint) {
+            adminPermissionDeniedUntil.set(
+              adminCfg.fingerprint,
+              Date.now() + ADMIN_PERMISSION_DENIED_COOLDOWN_MS
+            );
+          }
+          console.warn(`[supabaseRest] ${detail} (set SUPABASE_SERVICE_ROLE_KEY to your service_role or sb_secret_* key)`);
+          return { ok: false, reason: 'RLS_BLOCKED' };
+        }
         console.warn(`[supabaseRest] ${detail}`);
       } else {
         console.warn('[supabaseRest] open_live_trade_atomic failed: no response');
@@ -2512,7 +2533,7 @@ export async function settleTradeAtomicInSupabaseRest(params: {
   newBalance?: number;
   pnl?: number;
 }> {
-  if (!isServerSupabaseConfigured()) return { ok: false };
+  if (!isServerSupabaseAdminConfigured()) return { ok: false };
   const cleanId = params.uid.trim();
   const trade = params.trade;
   if (!cleanId || !trade.id) return { ok: false };
@@ -3185,8 +3206,11 @@ export async function auditUserBalanceInSupabaseRest(params: {
   uid?: string;
   email?: string;
 }): Promise<{ ok: boolean; audit?: Record<string, unknown>; error?: string }> {
-  if (!isServerSupabaseConfigured()) {
-    return { ok: false, error: 'Supabase not configured on server' };
+  if (!isServerSupabaseAdminConfigured()) {
+    return {
+      ok: false,
+      error: 'Server Supabase service_role / secret key required for balance audit.',
+    };
   }
   const cleanId = (params.uid ?? '').trim();
   const cleanEmail = normalizeEmail(params.email) ?? null;
@@ -3226,8 +3250,11 @@ export async function auditUserBalanceInSupabaseRest(params: {
 export async function cleanupStalePendingTradesInSupabaseRest(
   uid?: string
 ): Promise<{ ok: boolean; profilesCleaned?: number; openedTradesMarkedSettled?: number; error?: string }> {
-  if (!isServerSupabaseConfigured()) {
-    return { ok: false, error: 'Supabase not configured on server' };
+  if (!isServerSupabaseAdminConfigured()) {
+    return {
+      ok: false,
+      error: 'Server Supabase service_role / secret key required for stale pending cleanup.',
+    };
   }
   const cleanId = (uid ?? '').trim() || null;
   try {

@@ -15,8 +15,11 @@ import {
   getPublicSupabaseClientConfigServer,
   getServerSupabaseAdminSyncStatus,
   isServerSupabaseAdminConfigured,
+  openLiveTradeInSupabaseRest,
   pickAuthoritativeProfileRowRest,
   runWithSupabaseRequestConfig,
+  settleTradeAtomicInSupabaseRest,
+  syncUserSessionStateInSupabaseRest,
 } from './supabaseRest';
 
 test('hydrateVerifiedScryptAdminPasscodeHash validates scrypt format and enables immediate verification', async () => {
@@ -482,6 +485,89 @@ test('server config supports SUPABASE_SECRET_KEY and NEXT_PUBLIC_SUPABASE_* whil
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
+  }
+});
+
+test('service_role-only trade RPCs skip anon/publishable keys and mark RLS_BLOCKED on 401/42501', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevSecret = process.env.SUPABASE_SECRET_KEY;
+  const prevAnon = process.env.SUPABASE_ANON_KEY;
+  const prevFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  try {
+    __resetSupabaseAdminFetchCooldownForTests();
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.SUPABASE_SECRET_KEY;
+    process.env.SUPABASE_URL = 'https://mock-proj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = makeFakeJwt('anon');
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({ code: '42501', message: 'permission denied for function open_live_trade_atomic' }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const openAnon = await openLiveTradeInSupabaseRest({
+      uid: 'usr-test-1',
+      amount: 10,
+      email: 'trader@example.com',
+    });
+    assert.deepEqual(openAnon, { ok: false, reason: 'RLS_BLOCKED' });
+
+    const settleAnon = await settleTradeAtomicInSupabaseRest({
+      uid: 'usr-test-1',
+      trade: {
+        id: 'tr-1',
+        symbol: 'EURUSD_OTC',
+        pair: 'EUR/USD (OTC)',
+        direction: 'UP',
+        amount: 10,
+        payoutPercent: 85,
+        entryPrice: 1.1,
+        closePrice: 1.2,
+        openedAt: 1000,
+        expiresAt: 61000,
+        settledAt: 61000,
+        durationSeconds: 60,
+        outcome: 'WON',
+        profitLoss: 8.5,
+        totalReturn: 18.5,
+      },
+    });
+    assert.deepEqual(settleAnon, { ok: false });
+
+    const syncAnon = await syncUserSessionStateInSupabaseRest({
+      uid: 'usr-test-1',
+      email: 'trader@example.com',
+    });
+    assert.equal(syncAnon, false);
+    assert.equal(fetchCalls, 0);
+
+    // If a non-anon key unexpectedly gets 401/42501, openLiveTradeInSupabaseRest marks RLS_BLOCKED and cools down
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'opaque-bad-rpc-key-0123456789';
+    const openDenied = await openLiveTradeInSupabaseRest({
+      uid: 'usr-test-1',
+      amount: 10,
+      email: 'trader@example.com',
+    });
+    assert.deepEqual(openDenied, { ok: false, reason: 'RLS_BLOCKED' });
+    assert.equal(fetchCalls, 1);
+    assert.equal(isServerSupabaseAdminConfigured(), false);
+  } finally {
+    __resetSupabaseAdminFetchCooldownForTests();
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+    if (prevSecret === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = prevSecret;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
   }
 });
 

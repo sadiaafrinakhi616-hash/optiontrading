@@ -4142,35 +4142,48 @@ export async function createBrokerApp(
       const safeBalance = Number.isFinite(ctx.ledger.balance) ? ctx.ledger.balance : 0;
       let openFallbackBalance = Math.max(0, Math.round((safeBalance - parsedAmount) * 100) / 100);
       if (ctx.account.activeMode === 'LIVE' && ctx.user && isServerSupabaseConfigured()) {
-        const fbAuth = verifiedFirebaseRequestAuth.get(req);
-        const targetUid =
-          fbAuth?.uid || userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) || ctx.user.id;
-        const sbOpen = await openLiveTradeInSupabaseRest({
-          uid: targetUid,
-          amount: parsedAmount,
-          displayName: ctx.user.fullName,
-          country: ctx.user.country,
-          email: ctx.user.email,
-          seedInitialBalance: safeBalance,
-          tradeId: trade.id,
-          pendingTrade: trade,
-        });
-        if (!sbOpen.ok && sbOpen.reason === 'INSUFFICIENT_BALANCE') {
-          if (typeof sbOpen.currentBalance === 'number' && Number.isFinite(sbOpen.currentBalance)) {
-            ctx.ledger.balance = Math.max(0, Math.round(sbOpen.currentBalance * 100) / 100);
-            ctx.persist();
+        if (!isServerSupabaseAdminConfigured()) {
+          if (isServerless) {
+            res.status(503).json({
+              error:
+                'Server database key missing or not privileged. Set SUPABASE_SERVICE_ROLE_KEY to your service_role or sb_secret_* key.',
+            });
+            return;
           }
-          res.status(400).json({ error: 'Insufficient Live balance for this trade.' });
-          return;
-        }
-        if (!sbOpen.ok) {
-          res.status(503).json({
-            error: 'Could not lock live trade balance in database. Please try again.',
+        } else {
+          const fbAuth = verifiedFirebaseRequestAuth.get(req);
+          const targetUid =
+            fbAuth?.uid || userFirebaseUidByEmail.get(canonicalizeEmail(ctx.user.email)) || ctx.user.id;
+          const sbOpen = await openLiveTradeInSupabaseRest({
+            uid: targetUid,
+            amount: parsedAmount,
+            displayName: ctx.user.fullName,
+            country: ctx.user.country,
+            email: ctx.user.email,
+            seedInitialBalance: safeBalance,
+            tradeId: trade.id,
+            pendingTrade: trade,
           });
-          return;
-        }
-        if (typeof sbOpen.newBalance === 'number' && Number.isFinite(sbOpen.newBalance)) {
-          openFallbackBalance = Math.max(0, Math.round(sbOpen.newBalance * 100) / 100);
+          if (!sbOpen.ok && sbOpen.reason === 'INSUFFICIENT_BALANCE') {
+            if (typeof sbOpen.currentBalance === 'number' && Number.isFinite(sbOpen.currentBalance)) {
+              ctx.ledger.balance = Math.max(0, Math.round(sbOpen.currentBalance * 100) / 100);
+              ctx.persist();
+            }
+            res.status(400).json({ error: 'Insufficient Live balance for this trade.' });
+            return;
+          }
+          if (!sbOpen.ok) {
+            res.status(503).json({
+              error:
+                sbOpen.reason === 'RLS_BLOCKED'
+                  ? 'Server database key lacks permission for live trades. Set SUPABASE_SERVICE_ROLE_KEY to your service_role or sb_secret_* key.'
+                  : 'Could not lock live trade balance in database. Please try again.',
+            });
+            return;
+          }
+          if (typeof sbOpen.newBalance === 'number' && Number.isFinite(sbOpen.newBalance)) {
+            openFallbackBalance = Math.max(0, Math.round(sbOpen.newBalance * 100) / 100);
+          }
         }
       }
       ctx.ledger.balance = openFallbackBalance;
