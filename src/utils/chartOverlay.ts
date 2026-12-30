@@ -465,6 +465,43 @@ export function getDefaultRightOffsetPixels(isMobile: boolean): number {
   return Math.round(defaults.barSpacing * defaults.rightOffset);
 }
 
+export const CHART_HANDLE_SCROLL_LOCKED_VERTICAL = {
+  mouseWheel: true,
+  pressedMouseMove: true,
+  horzTouchDrag: true,
+  vertTouchDrag: false,
+} as const;
+
+export const CHART_HANDLE_SCALE_LOCKED_VERTICAL = {
+  mouseWheel: true,
+  pinch: true,
+  axisPressedMouseMove: { time: true, price: false },
+  axisDoubleClickReset: { time: true, price: false },
+} as const;
+
+/**
+ * Returns balanced Quotex-style vertical price-scale margins tailored to the
+ * active chart container dimensions so live candles always stay centered and
+ * clear of top/bottom toolbars across phones, tablets, laptops, and large PCs.
+ */
+export function getResponsivePriceScaleMargins(
+  width: number,
+  height: number
+): { top: number; bottom: number } {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 1024;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 560;
+  if (safeH < 360) {
+    return { top: 0.14, bottom: 0.14 };
+  }
+  if (safeW < 768) {
+    return { top: 0.16, bottom: 0.16 };
+  }
+  if (safeW >= 1440 || safeH >= 760) {
+    return { top: 0.18, bottom: 0.18 };
+  }
+  return { top: 0.17, bottom: 0.16 };
+}
+
 export function clampBarSpacing(value: unknown, isMobile: boolean): number {
   const fallback = getDefaultChartZoom(isMobile).barSpacing;
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {

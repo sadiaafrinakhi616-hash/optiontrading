@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CHART_HANDLE_SCALE_LOCKED_VERTICAL,
+  CHART_HANDLE_SCROLL_LOCKED_VERTICAL,
   CHART_ZOOM_MAX_BAR_SPACING,
   CHART_ZOOM_MIN_BAR_SPACING,
   clampBarSpacing,
@@ -21,6 +23,7 @@ import {
   getChartZoomBounds,
   layoutHorizontalEntryPills,
   getDefaultRightOffsetPixels,
+  getResponsivePriceScaleMargins,
   parseSavedChartZoom,
   resolveCollisionFreeOffsets,
   resolveTimeCoordinateStable,
@@ -298,5 +301,24 @@ test('resolveTimeCoordinateStable interpolates between candles cleanly when exac
   );
 });
 
+test('vertical pan/scale is locked for phone and PC while horizontal scroll, zoom, and pinch stay enabled', () => {
+  assert.deepEqual(CHART_HANDLE_SCROLL_LOCKED_VERTICAL, {
+    mouseWheel: true,
+    pressedMouseMove: true,
+    horzTouchDrag: true,
+    vertTouchDrag: false,
+  });
+  assert.deepEqual(CHART_HANDLE_SCALE_LOCKED_VERTICAL, {
+    mouseWheel: true,
+    pinch: true,
+    axisPressedMouseMove: { time: true, price: false },
+    axisDoubleClickReset: { time: true, price: false },
+  });
 
-
+  // Responsive Quotex-style vertical margins across viewports
+  assert.deepEqual(getResponsivePriceScaleMargins(390, 320), { top: 0.14, bottom: 0.14 });
+  assert.deepEqual(getResponsivePriceScaleMargins(390, 560), { top: 0.16, bottom: 0.16 });
+  assert.deepEqual(getResponsivePriceScaleMargins(1280, 620), { top: 0.17, bottom: 0.16 });
+  assert.deepEqual(getResponsivePriceScaleMargins(1920, 900), { top: 0.18, bottom: 0.18 });
+  assert.deepEqual(getResponsivePriceScaleMargins(Number.NaN, -10), { top: 0.17, bottom: 0.16 });
+});

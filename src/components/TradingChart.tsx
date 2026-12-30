@@ -64,6 +64,8 @@ import {
   stepClientFallbackCandle,
 } from '../utils/apiClient';
 import {
+  CHART_HANDLE_SCALE_LOCKED_VERTICAL,
+  CHART_HANDLE_SCROLL_LOCKED_VERTICAL,
   CHART_ZOOM_STORAGE_KEY,
   clampBarSpacing,
   clampRightOffset,
@@ -77,6 +79,7 @@ import {
   getChartZoomBounds,
   getDefaultChartZoom,
   getDefaultRightOffsetPixels,
+  getResponsivePriceScaleMargins,
   parseSavedChartZoom,
   shouldAutoScrollToLiveCandle,
   type OverlayBox,
@@ -157,19 +160,9 @@ interface ChartGeometryState {
   barSpacing: number;
 }
 
-const DEFAULT_CHART_HANDLE_SCROLL = {
-  mouseWheel: true,
-  pressedMouseMove: true,
-  horzTouchDrag: true,
-  vertTouchDrag: true,
-};
+const DEFAULT_CHART_HANDLE_SCROLL = { ...CHART_HANDLE_SCROLL_LOCKED_VERTICAL };
 
-const DEFAULT_CHART_HANDLE_SCALE = {
-  mouseWheel: true,
-  pinch: true,
-  axisPressedMouseMove: { time: true, price: true },
-  axisDoubleClickReset: { time: true, price: true },
-};
+const DEFAULT_CHART_HANDLE_SCALE = { ...CHART_HANDLE_SCALE_LOCKED_VERTICAL };
 
 type ActiveChartSeries =
   | ISeriesApi<'Candlestick'>
@@ -538,7 +531,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const container = chartContainerRef.current;
     if (!container) return;
 
-    let lastIsMobile = container.clientWidth < 768;
+    const initialWidth = container.clientWidth || 1024;
+    const initialHeight = Math.max(container.clientHeight, 260);
+    let lastIsMobile = initialWidth < 768;
+    let lastScaleMargins = getResponsivePriceScaleMargins(initialWidth, initialHeight);
     const initialZoom = parseSavedChartZoom(
       typeof window !== 'undefined' ? window.localStorage.getItem(CHART_ZOOM_STORAGE_KEY) : null,
       lastIsMobile
@@ -577,7 +573,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       handleScale: DEFAULT_CHART_HANDLE_SCALE,
       rightPriceScale: {
         borderColor: initialPalette.borderColor,
-        scaleMargins: { top: 0.14, bottom: 0.14 },
+        scaleMargins: lastScaleMargins,
         autoScale: true,
         minimumWidth: lastIsMobile ? 64 : 68,
       },
@@ -650,6 +646,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const atLiveEdge = shouldAutoScrollToLiveCandle(logicalRange?.to, candleLen);
       autoScrollRef.current = autoScrollEnabledRef.current && atLiveEdge;
       setIsScrolledBack((prev) => (prev === !atLiveEdge ? prev : !atLiveEdge));
+
+      // Keep vertical auto-scale permanently locked so candles stay centered like Quotex
+      const rightScale = chart.priceScale('right');
+      if (!rightScale.options().autoScale) {
+        rightScale.applyOptions({ autoScale: true });
+        rightScale.setAutoScale(true);
+      }
 
       // Capture wheel/pinch zoom changes so reload preserves the user's exact zoom
       const tsOpts = chart.timeScale().options();
@@ -735,15 +738,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
           const isMobile = width < 768;
+          const nextMargins = getResponsivePriceScaleMargins(width, height);
+          const marginsChanged =
+            Math.abs(nextMargins.top - lastScaleMargins.top) > 0.001 ||
+            Math.abs(nextMargins.bottom - lastScaleMargins.bottom) > 0.001;
           if (isMobile !== lastIsMobile) {
             lastIsMobile = isMobile;
+            lastScaleMargins = nextMargins;
             const nextDefaults = getDefaultChartZoom(isMobile);
             chart.applyOptions({
               width,
               height,
               layout: { fontSize: isMobile ? 10.5 : 11 },
+              handleScroll: DEFAULT_CHART_HANDLE_SCROLL,
+              handleScale: DEFAULT_CHART_HANDLE_SCALE,
               rightPriceScale: {
                 minimumWidth: isMobile ? 64 : 68,
+                scaleMargins: nextMargins,
+                autoScale: true,
               },
               ...(savedZoomRef.current.hasSaved
                 ? {
@@ -762,8 +774,23 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                     },
                   }),
             });
+            chart.priceScale('right').setAutoScale(true);
+          } else if (marginsChanged) {
+            lastScaleMargins = nextMargins;
+            chart.applyOptions({
+              width,
+              height,
+              rightPriceScale: {
+                scaleMargins: nextMargins,
+                autoScale: true,
+              },
+            });
+            chart.priceScale('right').setAutoScale(true);
           } else {
             chart.applyOptions({ width, height });
+            if (!chart.priceScale('right').options().autoScale) {
+              chart.priceScale('right').setAutoScale(true);
+            }
           }
           triggerPrimitiveSync();
         }
@@ -999,6 +1026,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     }
     suppressRangeEventsRef.current = true;
     try {
+      const resetWidth = chartContainerRef.current?.clientWidth ?? 1024;
+      const resetHeight = chartContainerRef.current?.clientHeight ?? 560;
+      const resetMargins = getResponsivePriceScaleMargins(resetWidth, resetHeight);
+      chart.priceScale('right').applyOptions({
+        autoScale: true,
+        scaleMargins: resetMargins,
+      });
       chart.priceScale('right').setAutoScale(true);
       chart.applyOptions({
         handleScroll: DEFAULT_CHART_HANDLE_SCROLL,
@@ -1040,6 +1074,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     const nextSpacing = computeZoomStepSpacing(currentSpacing, direction, isMobile);
     suppressRangeEventsRef.current = true;
     try {
+      chart.priceScale('right').applyOptions({ autoScale: true });
+      chart.priceScale('right').setAutoScale(true);
       chart.applyOptions({
         timeScale: {
           barSpacing: nextSpacing,
@@ -2686,6 +2722,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (!force && !chartGesturesLockedRef.current) return;
       chartGesturesLockedRef.current = false;
       try {
+        chart.priceScale('right').applyOptions({ autoScale: true });
+        chart.priceScale('right').setAutoScale(true);
         chart.applyOptions({
           handleScroll: DEFAULT_CHART_HANDLE_SCROLL,
           handleScale: DEFAULT_CHART_HANDLE_SCALE,
