@@ -3606,7 +3606,26 @@ export async function createBrokerApp(
         }
       }
       if (validActive.length > 0 || user.account.live.activeTrades.some((t) => closedIdSet.has(t.id))) {
-        const nextActive = validActive.length > 0 ? validActive : user.account.live.activeTrades.filter((t) => !closedIdSet.has(t.id));
+        const nowSyncMs = Date.now();
+        const activeById = new Map<string, ActiveTrade>();
+        for (const t of validActive) {
+          if (!closedIdSet.has(t.id)) {
+            activeById.set(t.id, t);
+          }
+        }
+        for (const t of user.account.live.activeTrades) {
+          if (
+            !closedIdSet.has(t.id) &&
+            !recentlySettledCloudTradeIds.has(t.id) &&
+            !activeById.has(t.id) &&
+            (t.openedAt > cloudLedgerAt || nowSyncMs - t.openedAt < 15_000)
+          ) {
+            activeById.set(t.id, t);
+          }
+        }
+        const nextActive = Array.from(activeById.values()).sort(
+          (a, b) => b.openedAt - a.openedAt
+        );
         if (nextActive.map((t) => t.id).join('|') !== user.account.live.activeTrades.map((t) => t.id).join('|')) {
           user.account.live.activeTrades = nextActive;
           changed = true;
@@ -4069,7 +4088,15 @@ export async function createBrokerApp(
       cloudLedgerUpdatedAt,
     } = req.body ?? {};
     const alreadyDeductedInSupabase = cloudStakeDeducted === true;
-    await hydrateAuthenticatedUserFromHeaders(req, alreadyDeductedInSupabase);
+    const hasWarmCloudHint =
+      alreadyDeductedInSupabase &&
+      typeof cloudBalanceAfter === 'number' &&
+      Number.isFinite(cloudBalanceAfter) &&
+      cloudBalanceAfter >= 0 &&
+      typeof cloudLedgerUpdatedAt === 'number' &&
+      Number.isFinite(cloudLedgerUpdatedAt) &&
+      cloudLedgerUpdatedAt > 0;
+    await hydrateAuthenticatedUserFromHeaders(req, alreadyDeductedInSupabase && !hasWarmCloudHint);
     const ctx = getActiveAccountContext(req);
     const settled = await settleExpiredTradesForAccount(
       ctx.account,
@@ -4277,13 +4304,17 @@ export async function createBrokerApp(
           cloudLedgerUpdatedAt > 0
             ? Math.floor(cloudLedgerUpdatedAt)
             : 0;
+        const prevCloudTs = userLastCloudBalanceTs.get(lockKey) ?? 0;
         const canApplyCloudBalance =
           cloudPostOpenBalance !== null &&
-          (incomingCloudTs === 0 ||
-            incomingCloudTs >= (ctx.account.ledgerUpdatedAt ?? 0) ||
-            ctx.ledger.balance === 0);
+          (incomingCloudTs > 0
+            ? incomingCloudTs >= prevCloudTs || ctx.ledger.balance === 0
+            : prevCloudTs === 0 || ctx.ledger.balance === 0);
         if (canApplyCloudBalance && cloudPostOpenBalance !== null) {
           ctx.ledger.balance = cloudPostOpenBalance;
+          if (incomingCloudTs > 0) {
+            userLastCloudBalanceTs.set(lockKey, Math.max(prevCloudTs, incomingCloudTs));
+          }
         }
       } else if (sbOpenSucceeded) {
         if (sbOpenNewBalance !== undefined) {

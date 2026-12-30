@@ -802,7 +802,6 @@ export default function App() {
   const lastLocalLiveOpenAtRef = useRef<number>(0);
   const lastConfirmedCloudUpdatedAtMsRef = useRef<number>(0);
   const settleCloudQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const serverTradeMirrorQueueRef = useRef<Promise<void>>(Promise.resolve());
   const hasExplicitlyLoggedOutRef = useRef<boolean>(readExplicitLogoutFlag());
   const authRequestEpochRef = useRef<number>(0);
   const ledgerUpdatedAtRef = useRef<number>(0);
@@ -1628,12 +1627,20 @@ export default function App() {
             pendingCloudOpenIdsRef.current.size > 0 ||
             uncloudedOpenTradeIdsRef.current.size > 0 ||
             inFlightOpenPromisesRef.current.size > 0;
+          const nowGuardMs = Date.now() + clockOffsetMsRef.current;
+          const hasRecentLocalOpens =
+            allowMerge &&
+            prev.activeTrades.some(
+              (t) =>
+                !closedIds.has(t.id) &&
+                !failedOpenTradeIdsRef.current.has(t.id) &&
+                nowGuardMs - t.openedAt < 15_000
+            );
           const activeTradesBase = (() => {
-            if (!allowMerge || !hasInFlightOpens) {
+            if (!allowMerge || (!hasInFlightOpens && !hasRecentLocalOpens)) {
               return mergedIncomingActive;
             }
             const byId = new Map<string, ActiveTrade>();
-            const nowGuardMs = Date.now() + clockOffsetMsRef.current;
             for (const t of mergedIncomingActive) {
               if (!closedIds.has(t.id) && !failedOpenTradeIdsRef.current.has(t.id)) {
                 byId.set(t.id, t);
@@ -1644,7 +1651,9 @@ export default function App() {
                 !byId.has(t.id) &&
                 !closedIds.has(t.id) &&
                 !failedOpenTradeIdsRef.current.has(t.id) &&
-                t.expiresAt > nowGuardMs - 5_000
+                (hasInFlightOpens
+                  ? t.expiresAt > nowGuardMs - 5_000
+                  : nowGuardMs - t.openedAt < 15_000)
               ) {
                 byId.set(t.id, t);
               }
@@ -2598,6 +2607,8 @@ export default function App() {
         const pendingOpenSnapAtHydrate = new Set(pendingCloudOpenIdsRef.current);
         const hasInFlightLiveMutationsAtHydrate =
           pendingOpenSnapAtHydrate.size > 0 ||
+          uncloudedOpenTradeIdsRef.current.size > 0 ||
+          inFlightOpenPromisesRef.current.size > 0 ||
           pendingCloudSettlementIdsRef.current.size > 0 ||
           settlingRef.current ||
           lastLocalLiveOpenAtRef.current > 0 ||
@@ -4057,6 +4068,8 @@ export default function App() {
       settlingRef.current ||
       pendingCloudSettlementIdsRef.current.size > 0 ||
       pendingCloudOpenIdsRef.current.size > 0 ||
+      uncloudedOpenTradeIdsRef.current.size > 0 ||
+      inFlightOpenPromisesRef.current.size > 0 ||
       queuedPending.length > 0 ||
       (lastConfirmedCloudUpdatedAtMsRef.current > 0 &&
         ((quotexUser.updatedAtMs ?? 0) === 0 ||
@@ -4257,6 +4270,8 @@ export default function App() {
       .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
     const hasPendingTradeMutations =
       pendingCloudOpenIdsRef.current.size > 0 ||
+      uncloudedOpenTradeIdsRef.current.size > 0 ||
+      inFlightOpenPromisesRef.current.size > 0 ||
       pendingCloudSettlementIdsRef.current.size > 0 ||
       settlingRef.current;
     const safeBackupLiveBalance =
@@ -4333,6 +4348,8 @@ export default function App() {
       if (
         !getSupabaseConfig().configured ||
         pendingCloudOpenIdsRef.current.size > 0 ||
+        uncloudedOpenTradeIdsRef.current.size > 0 ||
+        inFlightOpenPromisesRef.current.size > 0 ||
         pendingCloudSettlementIdsRef.current.size > 0 ||
         settlingRef.current ||
         quotexSubsLoadedUidRef.current !== payload.uid
@@ -4718,7 +4735,9 @@ export default function App() {
           roundUsd(accountRef.current.liveBalance + unDeductedExpiredStakes + remainingOpenUnDeductedStakes)
         );
         const hasUncommittedCloudOpen =
-          pendingCloudOpenIdsRef.current.size > 0 || uncloudedOpenTradeIdsRef.current.size > 0;
+          pendingCloudOpenIdsRef.current.size > 0 ||
+          uncloudedOpenTradeIdsRef.current.size > 0 ||
+          inFlightOpenPromisesRef.current.size > 0;
         const allExpiredWereDeducted = expiredTrades.every(isStakeDeducted);
         const quotexMatchesExpectedBase =
           !hasUncommittedCloudOpen &&
@@ -5248,6 +5267,8 @@ export default function App() {
               const noOtherCloudMutationsInFlight =
                 pendingCloudSettlementIdsRef.current.size === 0 &&
                 pendingCloudOpenIdsRef.current.size === 0 &&
+                uncloudedOpenTradeIdsRef.current.size === 0 &&
+                inFlightOpenPromisesRef.current.size === 0 &&
                 !settlingRef.current;
 
               const prevQAtSettle = quotexUserRef.current;
@@ -5333,6 +5354,8 @@ export default function App() {
                     ? currAccount.activeTrades.map((t) => t.id).join(',')
                     : '';
                 const nextLiveStateSig = `${currAccount.accountMode}:${liveAvailableNow}:${liveActiveSig}:${currAccount.closedTrades.length}`;
+                // settle_trade_atomic already removed only the settled trade ID inside Postgres FOR UPDATE.
+                // Never send pendingLiveTrades here or older SQL deployments will wipe concurrently opened trades.
                 void syncSessionStateAtomicallyInSupabase({
                   uid: job.effectiveCloudUid,
                   email: job.activeEmail,
@@ -5342,9 +5365,6 @@ export default function App() {
                   activeMode: currAccount.accountMode,
                   ledgerUpdatedAt: ledgerUpdatedAtRef.current,
                   depositedMethodIds: approvedMethods,
-                  pendingLiveTrades: currAccount.activeTrades,
-                  // Only exclude trade IDs that Supabase has CONFIRMED settled — never wipe unconfirmed trades!
-                  excludeTradeIds: Array.from(confirmedCloudSettledIdsRef.current),
                 })
                   .then((savedParent) => {
                     ensuredCloudAccountUidRef.current = job.effectiveCloudUid;
@@ -6573,7 +6593,13 @@ export default function App() {
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
                 const pendingOpenSnapshot = new Set(pendingCloudOpenIdsRef.current);
                 const committedAtOpen = openRes.nextUser.committedOpenTradeIds;
-                const isLastPendingOpen = pendingOpenSnapshot.size === 0;
+                const otherOpensInFlight = Array.from(inFlightOpenPromisesRef.current.keys()).some(
+                  (id) => id !== localTrade.id
+                );
+                const isLastPendingOpen =
+                  pendingOpenSnapshot.size === 0 &&
+                  uncloudedOpenTradeIdsRef.current.size === 0 &&
+                  !otherOpensInFlight;
                 const hasPendingSettlement =
                   pendingCloudSettlementIdsRef.current.size > 0 || settlingRef.current;
                 const isStaleComparedToConfirmed =
@@ -6938,10 +6964,7 @@ export default function App() {
           };
 
           if (cloudOpenSucceeded) {
-            const queued = serverTradeMirrorQueueRef.current
-              .catch(() => undefined)
-              .then(mirrorToBackend);
-            serverTradeMirrorQueueRef.current = queued;
+            void runLimitedServerTradeMirror(mirrorToBackend, 4);
             return;
           }
 
@@ -7054,6 +7077,8 @@ export default function App() {
             : liveSnap.closedTrades;
         const hasInFlightLiveSwitch =
           pendingCloudOpenIdsRef.current.size > 0 ||
+          uncloudedOpenTradeIdsRef.current.size > 0 ||
+          inFlightOpenPromisesRef.current.size > 0 ||
           pendingCloudSettlementIdsRef.current.size > 0 ||
           settlingRef.current;
         const avail =

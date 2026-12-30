@@ -1737,6 +1737,38 @@ export async function loadUserProfileSnapshotFromSupabase(
   }
 }
 
+export function mergePendingLiveTradesLists(
+  existingRaw: unknown,
+  incomingList: readonly ActiveTrade[] | null | undefined,
+  excludeTradeIds?: readonly string[],
+  limit = 50
+): ActiveTrade[] {
+  const excluded = new Set(excludeTradeIds ?? []);
+  const byId = new Map<string, ActiveTrade>();
+  const addTrade = (t: ActiveTrade) => {
+    if (!t || !t.id || excluded.has(t.id)) return;
+    if (!byId.has(t.id)) {
+      byId.set(t.id, { ...t, stakeDeducted: true });
+    }
+  };
+  if (Array.isArray(incomingList)) {
+    for (const t of incomingList) {
+      addTrade(t);
+    }
+  }
+  const existingDecoded = Array.isArray(existingRaw)
+    ? decodePendingTradesJson(JSON.stringify(existingRaw))
+    : typeof existingRaw === 'string'
+      ? decodePendingTradesJson(existingRaw)
+      : [];
+  for (const t of existingDecoded) {
+    addTrade(t);
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (b.openedAt ?? 0) - (a.openedAt ?? 0))
+    .slice(0, Math.max(1, limit));
+}
+
 export async function syncSessionStateAtomicallyInSupabase(params: {
   uid: string;
   email?: string;
@@ -1799,7 +1831,7 @@ export async function syncSessionStateAtomicallyInSupabase(params: {
     }
 
     // Fallback if sync_user_session_state_atomic RPC is not yet deployed:
-    // Monotonic non-live-balance PATCH on profiles (never overwrites live_balance).
+    // Monotonic non-live-balance PATCH on profiles (never overwrites live_balance or drops concurrent pending trades).
     const existingRow = await resolveProfileRow(client, { uid: cleanUid, email: cleanEmail });
     if (!existingRow || typeof existingRow.id !== 'string') return null;
     const existingLedgerAt = Math.max(0, Math.floor(toNum(existingRow.ledger_updated_at, 0)));
@@ -1809,7 +1841,14 @@ export async function syncSessionStateAtomicallyInSupabase(params: {
     if (incomingLedgerAt >= existingLedgerAt) {
       if (params.activeMode) patchPayload.active_mode = params.activeMode === 'LIVE' ? 'LIVE' : 'DEMO';
       if (safeDemo !== null) patchPayload.demo_balance = safeDemo;
-      if (cleanedPending !== null) patchPayload.pending_live_trades = cleanedPending;
+      if (cleanedPending !== null) {
+        patchPayload.pending_live_trades = mergePendingLiveTradesLists(
+          existingRow.pending_live_trades,
+          cleanedPending,
+          params.excludeTradeIds,
+          50
+        );
+      }
       if (cleanedMethods !== null) patchPayload.deposited_method_ids = cleanedMethods;
       patchPayload.ledger_updated_at = Math.max(existingLedgerAt, incomingLedgerAt);
     }
@@ -1844,16 +1883,17 @@ export async function syncPendingLiveTradesToSupabase(params: {
         : '';
     if (!targetId) return false;
 
-    const excluded = new Set(params.excludeTradeIds ?? []);
-    const cleanedPending = params.activeTrades
-      .filter((t) => t && t.id && !excluded.has(t.id))
-      .slice(0, 30)
-      .map((t) => ({ ...t, stakeDeducted: true }));
+    const mergedPending = mergePendingLiveTradesLists(
+      existingRow?.pending_live_trades,
+      params.activeTrades,
+      params.excludeTradeIds,
+      50
+    );
 
     const { error } = await client
       .from('profiles')
       .update({
-        pending_live_trades: cleanedPending,
+        pending_live_trades: mergedPending,
         updated_at: new Date().toISOString(),
       })
       .eq('id', targetId);
@@ -1890,7 +1930,7 @@ export async function saveUserAccountToSupabase(
 
     if (existingItem && existingItem.ledgerUpdatedAt > incomingLedgerAt) {
       // Even if Postgres ledger_updated_at is slightly ahead due to clock skew,
-      // allow safe metadata & pending_live_trades cleanup when live_balance is NOT overwritten.
+      // allow safe metadata & merged pending_live_trades cleanup when live_balance is NOT overwritten.
       if (input.skipLiveBalanceOverwrite && (pendingTrades !== undefined || input.activeMode)) {
         const safePatch: Record<string, unknown> = {
           active_mode: input.activeMode === 'LIVE' ? 'LIVE' : 'DEMO',
@@ -1898,7 +1938,12 @@ export async function saveUserAccountToSupabase(
           updated_at: new Date().toISOString(),
         };
         if (pendingTrades !== undefined) {
-          safePatch.pending_live_trades = pendingTrades;
+          safePatch.pending_live_trades = mergePendingLiveTradesLists(
+            existingRow?.pending_live_trades,
+            pendingTrades,
+            undefined,
+            50
+          );
         }
         const { data: patchedRow } = await client
           .from('profiles')
@@ -1942,7 +1987,12 @@ export async function saveUserAccountToSupabase(
         updated_at: new Date().toISOString(),
       };
       if (pendingTrades !== undefined) {
-        updateOnlyPayload.pending_live_trades = pendingTrades;
+        updateOnlyPayload.pending_live_trades = mergePendingLiveTradesLists(
+          existingRow?.pending_live_trades,
+          pendingTrades,
+          undefined,
+          50
+        );
       }
       const { data, error } = await client
         .from('profiles')

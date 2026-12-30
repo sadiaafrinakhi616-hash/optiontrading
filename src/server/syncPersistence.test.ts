@@ -917,3 +917,160 @@ test('createBrokerApp LIVE concurrent opens with out-of-order Supabase RPCs keep
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('mergePendingLiveTradesLists merges concurrent trades, excludes settled IDs, deduplicates, and caps at 50', async () => {
+  const { mergePendingLiveTradesLists } = await import('../lib/supabaseStore');
+  const now = Date.now();
+  const makeTrade = (id: string, openedAt: number) => ({
+    id,
+    symbol: 'EURUSD_OTC' as const,
+    pair: 'EUR/USD (OTC)',
+    direction: 'UP' as const,
+    amount: 10,
+    payoutPercent: 85,
+    entryPrice: 1.085,
+    openedAt,
+    expiresAt: openedAt + 60_000,
+    durationSeconds: 60 as const,
+    stakeDeducted: true,
+  });
+
+  const existing = Array.from({ length: 35 }, (_, i) => makeTrade(`tr-ex-${i}`, now - 5_000 + i));
+  const incoming = [
+    ...Array.from({ length: 20 }, (_, i) => makeTrade(`tr-in-${i}`, now + i)),
+    makeTrade('tr-ex-10', now - 4_990), // duplicate
+  ];
+  const merged = mergePendingLiveTradesLists(existing, incoming, ['tr-ex-0', 'tr-ex-1'], 50);
+
+  assert.equal(merged.length, 50, 'should cap at 50 trades (not 30)');
+  const ids = new Set(merged.map((t) => t.id));
+  assert.equal(ids.size, 50, 'all merged trades must be unique');
+  assert.ok(!ids.has('tr-ex-0') && !ids.has('tr-ex-1'), 'excluded settled IDs must be omitted');
+  assert.ok(ids.has('tr-in-19'), 'newest incoming trade must be preserved');
+  assert.ok(merged[0].openedAt >= merged[merged.length - 1].openedAt, 'must sort newest first');
+});
+
+test('POST /api/account/sync-cloud merges recent local activeTrades and out-of-order cloudStakeDeducted opens keep newest balance', async () => {
+  const prevDataDir = process.env.OT_DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-sync-merge-'));
+  process.env.OT_DATA_DIR = tmpDir;
+
+  const authStore = await import('./authStore');
+  authStore.reloadUsersFromDisk();
+  const user = authStore.createUser({
+    fullName: 'Merge Trader',
+    email: 'mergetrader@example.com',
+    password: 'Password123!',
+    country: 'BD',
+  });
+  user.account.activeMode = 'LIVE';
+  user.account.live.balance = 500;
+  user.account.ledgerUpdatedAt = Date.now() - 10_000;
+  authStore.saveUsersToDisk();
+
+  const { createBrokerApp } = await import('./app');
+  const { app } = await createBrokerApp();
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'mergetrader@example.com', password: 'Password123!' }),
+    });
+    const loginBody = (await loginRes.json()) as { token?: string };
+    assert.ok(loginBody.token);
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${loginBody.token}`,
+    };
+
+    const now = Date.now();
+    // Newer cloud-deducted trade arrives FIRST (#2 -> balance 480, ts now+2)
+    const mirror2 = await fetch(`${baseUrl}/api/trades`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        symbol: 'EURUSD_OTC',
+        direction: 'UP',
+        amount: 10,
+        durationSeconds: 60,
+        entryPrice: 1.085,
+        clientTradeId: `tr-mirror-${now}-2`,
+        clientOpenedAt: now,
+        cloudStakeDeducted: true,
+        cloudBalanceAfter: 480,
+        cloudLedgerUpdatedAt: now + 2,
+      }),
+    });
+    assert.equal(mirror2.status, 201);
+
+    // Older cloud-deducted trade arrives SECOND (#1 -> stale balance 490, ts now+1)
+    const mirror1 = await fetch(`${baseUrl}/api/trades`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        symbol: 'EURUSD_OTC',
+        direction: 'DOWN',
+        amount: 10,
+        durationSeconds: 60,
+        entryPrice: 1.085,
+        clientTradeId: `tr-mirror-${now}-1`,
+        clientOpenedAt: now - 5,
+        cloudStakeDeducted: true,
+        cloudBalanceAfter: 490,
+        cloudLedgerUpdatedAt: now + 1,
+      }),
+    });
+    assert.equal(mirror1.status, 201);
+
+    // Stale sync-cloud only carries trade #1 (missing trade #2)
+    const syncRes = await fetch(`${baseUrl}/api/account/sync-cloud`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        liveBalance: 490,
+        activeMode: 'LIVE',
+        ledgerUpdatedAt: now + 1,
+        activeTrades: [
+          {
+            id: `tr-mirror-${now}-1`,
+            symbol: 'EURUSD_OTC',
+            pair: 'EUR/USD (OTC)',
+            direction: 'DOWN',
+            amount: 10,
+            payoutPercent: 85,
+            entryPrice: 1.085,
+            openedAt: now - 5,
+            expiresAt: now + 59_995,
+            durationSeconds: 60,
+            stakeDeducted: true,
+          },
+        ],
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+
+    const stateRes = await fetch(`${baseUrl}/api/state`, { headers: authHeaders });
+    assert.equal(stateRes.status, 200);
+    const state = (await stateRes.json()) as {
+      liveBalance: number;
+      activeTrades: Array<{ id: string }>;
+    };
+    assert.equal(state.liveBalance, 480, 'out-of-order older mirror must never raise liveBalance');
+    const ids = new Set(state.activeTrades.map((t) => t.id));
+    assert.ok(ids.has(`tr-mirror-${now}-1`) && ids.has(`tr-mirror-${now}-2`), 'both active trades must remain after stale sync-cloud');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDataDir === undefined) delete process.env.OT_DATA_DIR;
+    else process.env.OT_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
