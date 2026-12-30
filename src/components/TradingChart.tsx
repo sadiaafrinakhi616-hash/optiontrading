@@ -248,6 +248,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   const candlesRef = useRef<Candle[]>([]);
   const haCandlesRef = useRef<Candle[]>([]);
   const rawCandleMapRef = useRef<Map<number, Candle>>(new Map());
+  const provisionalRolloverRef = useRef<(() => void) | null>(null);
   const autoScrollRef = useRef(autoScrolling);
   const autoScrollEnabledRef = useRef(autoScrolling);
   autoScrollEnabledRef.current = autoScrolling;
@@ -472,6 +473,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           timezoneOffsetRef.current,
           true
         );
+      }
+      if (isRealMarketSymbol(selectedSymbol) && provisionalRolloverRef.current) {
+        provisionalRolloverRef.current();
       }
       if (candleTimerTextRef.current) {
         const lastBarTime =
@@ -2148,9 +2152,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       };
 
       if (isRealMarketSymbol(selectedSymbol) || otcFeedModeRef.current === 'EXTERNAL_API_LIVE') {
+        void pollServerLiveQuote();
         externalPollTimerId = window.setInterval(() => {
           void pollServerLiveQuote();
-        }, 1200);
+        }, 650);
       }
 
       fallbackTimerId = window.setInterval(() => {
@@ -2340,13 +2345,13 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           latestBar && latestBar.time > 0 && serverNowSec - latestBar.time > maxBarLagSec
         );
         const silentMs = lastRealBarWallAt > 0 ? nowWall - lastRealBarWallAt : 0;
-        // Tolerate quiet Forex minutes before forcing resync or tearing down a healthy SSE stream.
-        const streamSilent = lastRealBarWallAt > 0 && silentMs > 45_000;
+        // Resync promptly if a proxy/network silently stalls ticks; failover SSE only after 45s.
+        const streamSilent = lastRealBarWallAt > 0 && silentMs > 20_000;
 
-        if ((barTimeStale || streamSilent) && nowWall - lastWatchdogResyncAt > 15_000) {
+        if ((barTimeStale || streamSilent) && nowWall - lastWatchdogResyncAt > 12_000) {
           lastWatchdogResyncAt = nowWall;
           scheduleAtomicResync();
-          if (silentMs > 75_000 && eventSource) {
+          if (silentMs > 45_000 && eventSource) {
             eventSource.close();
             eventSource = null;
             startServerlessLiveStream();
@@ -2369,6 +2374,41 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
+    // Immediately open a continuous volume:0 forming candle once the server-synced clock passes
+    // a real FX candle close boundary (+250ms grace for an on-time broker packet) so the timer
+    // never sits frozen at 00:00 waiting 2–4s for the next quiet broker tick. Because volume is 0,
+    // the authoritative TradingView bar replaces it verbatim the instant it arrives.
+    const checkProvisionalRollover = () => {
+      if (
+        cancelled ||
+        usedClientFallback ||
+        !seriesRef.current ||
+        activeSymbolTfKeyRef.current !== expectedKey ||
+        loadedSymbolTfKeyRef.current !== expectedKey ||
+        !isRealMarketSymbol(selectedSymbol)
+      ) {
+        return;
+      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const nowWallAdjusted = Date.now() + clockOffsetRef.current;
+      if (!isForexMarketOpenUtc(nowWallAdjusted).open) return;
+      const stepSec = intervalSecondsRef.current;
+      const targetBucket = Math.floor(nowWallAdjusted / 1000 / stepSec) * stepSec;
+      if (nowWallAdjusted - targetBucket * 1000 < 250) return;
+      const list = candlesRef.current;
+      const last = list.length > 0 ? list[list.length - 1] : null;
+      if (!last || last.close <= 0 || targetBucket !== last.time + stepSec) return;
+      pushLiveBarToSeries({
+        time: targetBucket,
+        open: last.close,
+        high: last.close,
+        low: last.close,
+        close: last.close,
+        volume: 0,
+      });
+    };
+    provisionalRolloverRef.current = checkProvisionalRollover;
+
     void loadInitialCandles().then(() => {
       if (cancelled) return;
       connectSseStream();
@@ -2376,6 +2416,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
     return () => {
       cancelled = true;
+      if (provisionalRolloverRef.current === checkProvisionalRollover) {
+        provisionalRolloverRef.current = null;
+      }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }

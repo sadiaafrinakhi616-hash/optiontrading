@@ -175,8 +175,83 @@ let tvStream: TradingViewFxStream | null = null;
 let tvStreamBroadcastFn: RealForexBroadcastFn | null = null;
 const lastWsBroadcastAt: Partial<Record<RealMarketSymbol, number>> = {};
 const lastStaleRefreshAt: Partial<Record<RealMarketSymbol, number>> = {};
+const lastRolloverPatchAt: Partial<Record<RealMarketSymbol, number>> = {};
 const dirtyRealArchive = new Set<RealMarketSymbol>();
 let lastRealArchiveFlushMs = 0;
+
+/**
+ * Detects a suspicious seam gap (> 0.01%, ~1 pip on EUR/USD or ~1.6 pips on USD/JPY)
+ * between the previous bar's close and the current bar's open — typically meaning
+ * prevBar was truncated mid-minute during rollover without a live WebSocket.
+ */
+export function hasSuspiciousRolloverGap(candles: readonly Candle[], maxRatio = 0.0001): boolean {
+  if (candles.length < 2) return false;
+  const prev = candles[candles.length - 2];
+  const cur = candles[candles.length - 1];
+  if (!prev || !cur || prev.close <= 0 || cur.open <= 0) return false;
+  return Math.abs(cur.open - prev.close) / prev.close > maxRatio;
+}
+
+async function patchRecentExactBars(
+  symbol: RealMarketSymbol,
+  interval: '1m' | '5m',
+  nowMs: number
+): Promise<boolean> {
+  const state = fxStore[symbol];
+  const decimals = ASSET_MAP[symbol].decimals;
+  const intervalSec = interval === '1m' ? 60 : 300;
+  const nowSec = Math.floor(nowMs / 1000);
+  const nowBucket = Math.floor(nowSec / intervalSec) * intervalSec;
+  const tvSnap = await fetchTradingViewHistorySnapshotWithMeta(
+    symbol,
+    interval,
+    12,
+    2400,
+    state.activeTvSymbol
+  ).catch(() => null);
+  if (!tvSnap || tvSnap.bars.length === 0) return false;
+
+  const exact = normalizeExactRealOhlcBars(tvSnap.bars, decimals, nowBucket, 20);
+  if (exact.length === 0) return false;
+  const exactLatestTime = getSeriesLatestBarTimeSec(exact);
+  if (isForexMarketOpenUtc(nowMs).open && !isTvBarFresh(exactLatestTime, nowSec, intervalSec)) {
+    return false;
+  }
+
+  const maxBars = getArchiveLimitForTimeframe(interval);
+  const sourceChanged = Boolean(
+    tvSnap.tvSymbol && state.activeTvSymbol && tvSnap.tvSymbol !== state.activeTvSymbol
+  );
+  if (!sourceChanged && state.tvExactLoaded[interval]) {
+    const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, nowBucket, maxBars);
+    state.candles[interval] = merged.candles;
+  } else {
+    const olderNonOverlap = state.candles[interval].filter((b) => b.time < exact[0].time);
+    const seamOk =
+      olderNonOverlap.length > 0 &&
+      Math.abs(olderNonOverlap[olderNonOverlap.length - 1].close - exact[0].open) /
+        Math.max(exact[0].open, 1e-6) <=
+        0.005;
+    const base = seamOk ? [...olderNonOverlap, ...exact] : exact;
+    state.candles[interval] = base.length > maxBars ? base.slice(-maxBars) : base;
+  }
+  state.tvExactLoaded[interval] = true;
+  state.lastBarTimeSec[interval] = exactLatestTime;
+  state.activeTvSymbol = tvSnap.tvSymbol;
+  markRealArchiveDirty(symbol);
+
+  const last = exact[exact.length - 1];
+  if (last && last.close > 0 && interval === '1m') {
+    state.price = last.close;
+    state.updatedAt = nowMs;
+    state.provider = 'tradingview_fx';
+    const max15 = getArchiveLimitForTimeframe('15s');
+    const m15 = mergeLiveTickIntoCandles(state.candles['15s'], last.close, nowMs, 15);
+    state.candles['15s'] = m15.candles.length > max15 ? m15.candles.slice(-max15) : m15.candles;
+    updateExtraCandlesLive(state, last.close, nowMs);
+  }
+  return true;
+}
 
 function markRealArchiveDirty(symbol: RealMarketSymbol): void {
   dirtyRealArchive.add(symbol);
@@ -1380,7 +1455,8 @@ function recordPriceTick(
   if (
     provider !== 'tradingview_fx' &&
     state.tvExactLoaded['1m'] &&
-    nowMs - state.lastTvWsAt['1m'] < 120_000 &&
+    ((tvStream?.isConnected() && nowMs - state.lastTvWsAt['1m'] < 120_000) ||
+      (state.provider === 'tradingview_fx' && nowMs - state.updatedAt < 20_000)) &&
     isTvBarFresh(state.lastBarTimeSec['1m'], nowSec, 60)
   ) {
     return null;
@@ -1442,18 +1518,24 @@ export async function refreshRealForexHistory(
     state.candles[interval].length > 0 &&
     (!marketOpen || isTvBarFresh(state.lastBarTimeSec[interval], nowSec, intervalSec));
 
+  const wsConnected = Boolean(tvStream?.isConnected());
   const minCooldown = hasFreshCached
     ? state.tvExactLoaded[interval]
-      ? interval === '1m'
-        ? 60_000
-        : 120_000
+      ? wsConnected
+        ? interval === '1m'
+          ? 60_000
+          : 120_000
+        : interval === '1m'
+          ? 15_000
+          : 30_000
       : interval === '1m'
-        ? 35_000
-        : 60_000
+        ? 20_000
+        : 45_000
     : 5_000;
 
   // If TradingView WebSocket is actively streaming FRESH bars for this series, return them directly!
   if (
+    wsConnected &&
     hasFreshCached &&
     state.tvExactLoaded[interval] &&
     nowMs - state.lastTvWsAt[interval] < 30_000
@@ -1501,7 +1583,8 @@ export async function refreshRealForexHistory(
           }
           state.tvExactLoaded[interval] = true;
           state.lastHistFetchAt[interval] = nowMs;
-          state.lastTvWsAt[interval] = nowMs;
+          // Do NOT stamp lastTvWsAt from a REST snapshot fetch — only live WebSocket frames
+          // may mark the persistent stream as actively ticking, otherwise polling freezes!
           state.lastBarTimeSec[interval] = exactLatestTime;
           state.activeTvSymbol = tvSnap.tvSymbol;
           markRealArchiveDirty(symbol);
@@ -2015,7 +2098,7 @@ let lastFreshPollAt = 0;
  * Throttled on-demand real forex quote refresh for serverless deployments
  * (where background setInterval loops do not run) and ticker requests.
  */
-export async function ensureFreshRealForexQuotes(minIntervalMs = 1000): Promise<void> {
+export async function ensureFreshRealForexQuotes(minIntervalMs = 500): Promise<void> {
   if (!isForexMarketOpenUtc().open) return;
   if (Date.now() - lastFreshPollAt < minIntervalMs) return;
   await pollRealForexMarkets();
@@ -2035,7 +2118,7 @@ export async function pollRealForexMarkets(
     const nowMs = Date.now();
 
     // Primary: single fast batch call to TradingView FX/OANDA Scanner with live bid/ask midpoint
-    const tvQuotes = await fetchTradingViewFxQuotes(500);
+    const tvQuotes = await fetchTradingViewFxQuotes(400);
 
     const results = await Promise.all(
       REAL_MARKET_SYMBOLS.map(async (sym) => {
@@ -2077,8 +2160,10 @@ export async function pollRealForexMarkets(
         }
 
         if (tv) {
-          // Avoid mixing REST scanner midpoint ticks over recently-updated exact WS bars.
+          // Avoid mixing REST scanner midpoint ticks over recently-updated exact live WS bars
+          // (only when the persistent WebSocket is actually connected!).
           if (
+            tvStream?.isConnected() &&
             barIsFresh &&
             state.tvExactLoaded['1m'] &&
             state.lastTvWsAt['1m'] > 0 &&
@@ -2093,12 +2178,25 @@ export async function pollRealForexMarkets(
             const bar15s = arr15s[arr15s.length - 1];
             const bar1m = arr1m[arr1m.length - 1];
             const bar5m = arr5m[arr5m.length - 1];
+            const prev15s = arr15s.length >= 2 ? arr15s[arr15s.length - 2] : undefined;
+            const prev1m = arr1m.length >= 2 ? arr1m[arr1m.length - 2] : undefined;
+            const prev5m = arr5m.length >= 2 ? arr5m[arr5m.length - 2] : undefined;
             return {
               sym,
               bars: bar15s && bar1m && bar5m ? { '15s': bar15s, '1m': bar1m, '5m': bar5m } : null,
-              prevBars: undefined,
+              prevBars: {
+                ...(prev15s ? { '15s': prev15s } : {}),
+                ...(prev1m ? { '1m': prev1m } : {}),
+                ...(prev5m ? { '5m': prev5m } : {}),
+              },
             };
           }
+
+          const before1mTime =
+            state.candles['1m'].length > 0 ? state.candles['1m'][state.candles['1m'].length - 1].time : 0;
+          const before5mTime =
+            state.candles['5m'].length > 0 ? state.candles['5m'][state.candles['5m'].length - 1].time : 0;
+
           const bars = recordPriceTick(sym, tv.price, 'tradingview_fx', undefined, tv.change24h);
           if (bars) {
             // Reconcile the current 1m/5m bar OHLC with TradingView scanner's exact bar hint when valid
@@ -2131,8 +2229,50 @@ export async function pollRealForexMarkets(
             };
             applyHint('1m', tv.bar1m, 60);
             applyHint('5m', tv.bar5m, 300);
+
+            const after1mTime = bars['1m']?.time ?? 0;
+            const after5mTime = bars['5m']?.time ?? 0;
+            const rolled1m = before1mTime > 0 && after1mTime > before1mTime;
+            const rolled5m = before5mTime > 0 && after5mTime > before5mTime;
+            const gap1m = hasSuspiciousRolloverGap(state.candles['1m']);
+            const gap5m = hasSuspiciousRolloverGap(state.candles['5m']);
+
+            // Right after a minute/5m rollover or whenever a seam gap appears between prevBar and curBar
+            // in non-WS/serverless mode, patch the recent exact TradingView bars immediately so prevBar
+            // is never frozen truncated high/low above/below the new candle.
+            if (
+              (rolled1m || rolled5m || gap1m || gap5m) &&
+              nowMs - (lastRolloverPatchAt[sym] ?? 0) >= 4_000
+            ) {
+              lastRolloverPatchAt[sym] = nowMs;
+              const tasks: Array<Promise<boolean>> = [];
+              if (rolled1m || gap1m) tasks.push(patchRecentExactBars(sym, '1m', nowMs));
+              if (rolled5m || gap5m) tasks.push(patchRecentExactBars(sym, '5m', nowMs));
+              await Promise.all(tasks);
+              const patched15s = state.candles['15s'][state.candles['15s'].length - 1];
+              const patched1m = state.candles['1m'][state.candles['1m'].length - 1];
+              const patched5m = state.candles['5m'][state.candles['5m'].length - 1];
+              if (patched15s) bars['15s'] = patched15s;
+              if (patched1m) bars['1m'] = patched1m;
+              if (patched5m) bars['5m'] = patched5m;
+            }
           }
-          return { sym, bars, prevBars: undefined };
+
+          const arr15s = state.candles['15s'];
+          const arr1m = state.candles['1m'];
+          const arr5m = state.candles['5m'];
+          const prev15s = arr15s.length >= 2 ? arr15s[arr15s.length - 2] : undefined;
+          const prev1m = arr1m.length >= 2 ? arr1m[arr1m.length - 2] : undefined;
+          const prev5m = arr5m.length >= 2 ? arr5m[arr5m.length - 2] : undefined;
+          return {
+            sym,
+            bars,
+            prevBars: {
+              ...(prev15s ? { '15s': prev15s } : {}),
+              ...(prev1m ? { '1m': prev1m } : {}),
+              ...(prev5m ? { '5m': prev5m } : {}),
+            },
+          };
         }
 
         // Prevent transient TV scanner timeouts from injecting Yahoo/Binance price spikes
@@ -2149,10 +2289,17 @@ export async function pollRealForexMarkets(
           const bar15s = arr15s[arr15s.length - 1];
           const bar1m = arr1m[arr1m.length - 1];
           const bar5m = arr5m[arr5m.length - 1];
+          const prev15s = arr15s.length >= 2 ? arr15s[arr15s.length - 2] : undefined;
+          const prev1m = arr1m.length >= 2 ? arr1m[arr1m.length - 2] : undefined;
+          const prev5m = arr5m.length >= 2 ? arr5m[arr5m.length - 2] : undefined;
           return {
             sym,
             bars: bar15s && bar1m && bar5m ? { '15s': bar15s, '1m': bar1m, '5m': bar5m } : null,
-            prevBars: undefined,
+            prevBars: {
+              ...(prev15s ? { '15s': prev15s } : {}),
+              ...(prev1m ? { '1m': prev1m } : {}),
+              ...(prev5m ? { '5m': prev5m } : {}),
+            },
           };
         }
 

@@ -3801,7 +3801,7 @@ export async function createBrokerApp(
     const allLiveTrades = getAllPlatformLiveActiveTrades();
     if (isValidAssetSymbol(symbolParam)) {
       if (isRealMarketSymbol(symbolParam)) {
-        await ensureFreshRealForexQuotes(1000).catch(() => {});
+        await ensureFreshRealForexQuotes(500).catch(() => {});
         const realCandles = await getRealForexCandles(symbolParam, interval);
         activeBar = realCandles.length > 0 ? realCandles[realCandles.length - 1] : null;
         activePrevBar = realCandles.length >= 2 ? realCandles[realCandles.length - 2] : null;

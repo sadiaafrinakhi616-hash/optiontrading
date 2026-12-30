@@ -4,6 +4,7 @@ import {
   buildSubCandlesFromHigherTf,
   getFlatCandleRatio,
   getRealForexLiveBar,
+  hasSuspiciousRolloverGap,
   mergePreservingCurrentLiveBar,
   repairAndNormalizeRealCandles,
   resolveLiveFxSpotPrice,
@@ -236,4 +237,52 @@ test('reconcileRealBarPair ignores stale volume:0 fallback overwrites and malfor
 
 test('getRealForexLiveBar returns null instead of synthesizing a changing-open flat bar before seeding', () => {
   assert.equal(getRealForexLiveBar('EURUSD', '5s'), null);
+});
+
+test('hasSuspiciousRolloverGap detects truncated prevBar seam gaps like USD/JPY 162.285 -> 162.250', () => {
+  const truncated: Candle[] = [
+    { time: 1798644420, open: 162.294, high: 162.294, low: 162.285, close: 162.285, volume: 40 },
+    { time: 1798644480, open: 162.250, high: 162.276, low: 162.250, close: 162.254, volume: 283 },
+  ];
+  assert.equal(hasSuspiciousRolloverGap(truncated), true);
+
+  const continuous: Candle[] = [
+    { time: 1798644420, open: 162.294, high: 162.294, low: 162.240, close: 162.247, volume: 180 },
+    { time: 1798644480, open: 162.250, high: 162.276, low: 162.250, close: 162.254, volume: 283 },
+  ];
+  assert.equal(hasSuspiciousRolloverGap(continuous), false);
+});
+
+test('reconcileRealBarPair seamlessly replaces provisional volume:0 rollover candle with real broker bar and finalized prevBar', () => {
+  const tPrev = 1798644420;
+  const tCur = 1798644480;
+  const withProvisional: Candle[] = [
+    { time: tPrev, open: 162.294, high: 162.294, low: 162.285, close: 162.285, volume: 40 },
+    { time: tCur, open: 162.285, high: 162.285, low: 162.285, close: 162.285, volume: 0 },
+  ];
+
+  const finalizedPrev: Candle = {
+    time: tPrev,
+    open: 162.294,
+    high: 162.294,
+    low: 162.240,
+    close: 162.247,
+    volume: 180,
+  };
+  const realCur: Candle = {
+    time: tCur,
+    open: 162.250,
+    high: 162.276,
+    low: 162.250,
+    close: 162.254,
+    volume: 283,
+  };
+
+  const res = reconcileRealBarPair(withProvisional, finalizedPrev, realCur);
+  assert.equal(res.changed, true);
+  assert.equal(res.needsFullSync, true);
+  assert.equal(res.isNewCandle, false);
+  assert.deepEqual(res.candles[0], finalizedPrev);
+  assert.deepEqual(res.candles[1], realCur);
+  assert.equal(hasSuspiciousRolloverGap(res.candles), false);
 });
