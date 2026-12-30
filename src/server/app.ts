@@ -43,6 +43,8 @@ import {
   compareLeaderboardEntries,
   getLeaderboardUtcDayKey,
   getLeaderboardWindowBounds,
+  isSyntheticLeaderboardUid,
+  normalizeLeaderboardCountryCode,
   type CloudDailyLeaderboardRow,
   type LiveTraderParticipant,
 } from '../shared/leaderboard.ts';
@@ -799,6 +801,17 @@ export async function createBrokerApp(
     // cloud leaderboard_daily row (which has all UTC-day trades summed accurately).
     const cloudByUid = new Map(cloudEntries.map((r) => [r.uid, r]));
     const cloudByName = new Map(cloudEntries.map((r) => [r.displayName.trim().toLowerCase(), r]));
+    const registeredNameCounts = new Map<string, number>();
+    const registeredOwnedUids = new Set<string>();
+    for (const entry of dedupedUsers.values()) {
+      const normName = entry.user.fullName.trim().toLowerCase();
+      if (normName) {
+        registeredNameCounts.set(normName, (registeredNameCounts.get(normName) ?? 0) + 1);
+      }
+      if (entry.user.id) registeredOwnedUids.add(entry.user.id);
+      const mappedUid = userFirebaseUidByEmail.get(canonicalizeEmail(entry.user.email));
+      if (mappedUid) registeredOwnedUids.add(mappedUid);
+    }
 
     const participants: LiveTraderParticipant[] = [];
     for (const entry of dedupedUsers.values()) {
@@ -806,12 +819,26 @@ export async function createBrokerApp(
       const todayLocalCount = entry.liveClosedTrades.filter(
         (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
       ).length;
-      const nameCandidate = cloudByName.get(entry.user.fullName.trim().toLowerCase());
+      const normEntryName = entry.user.fullName.trim().toLowerCase();
+      const normEntryCountry = normalizeLeaderboardCountryCode(entry.user.country || 'BD');
+      const nameCandidate = cloudByName.get(normEntryName);
+      const isUniqueUnlinkedNameMatch = Boolean(
+        nameCandidate &&
+          !cloudUid &&
+          registeredNameCounts.get(normEntryName) === 1 &&
+          normalizeLeaderboardCountryCode(nameCandidate.country) === normEntryCountry &&
+          (!nameCandidate.uid ||
+            nameCandidate.uid === entry.user.id ||
+            !registeredOwnedUids.has(nameCandidate.uid))
+      );
       const matchingCloud =
         (cloudUid ? cloudByUid.get(cloudUid) : undefined) ??
         cloudByUid.get(entry.user.id) ??
         (nameCandidate &&
-        (!nameCandidate.uid || nameCandidate.uid === cloudUid || nameCandidate.uid === entry.user.id)
+        (isUniqueUnlinkedNameMatch ||
+          !nameCandidate.uid ||
+          nameCandidate.uid === cloudUid ||
+          nameCandidate.uid === entry.user.id)
           ? nameCandidate
           : undefined);
       const useCloudInstead = Boolean(matchingCloud && matchingCloud.tradesCount > todayLocalCount);
@@ -819,9 +846,15 @@ export async function createBrokerApp(
         // Skip truncated non-current server slice so buildLiveDailyLeaderboard renders the full cloudRow directly
         continue;
       }
+      const aliasUids = [
+        entry.user.id,
+        ...(cloudUid ? [cloudUid] : []),
+        ...(matchingCloud?.uid && !isSyntheticLeaderboardUid(matchingCloud.uid) ? [matchingCloud.uid] : []),
+      ];
       participants.push({
         id: entry.user.id,
-        cloudUid,
+        cloudUid: cloudUid ?? (isUniqueUnlinkedNameMatch ? matchingCloud?.uid : undefined),
+        aliasUids,
         traderName: entry.user.fullName,
         country: entry.user.country || 'BD',
         avatarUrl: entry.user.avatarUrl || undefined,
@@ -883,10 +916,22 @@ export async function createBrokerApp(
     const patchedCurrentName = patchedCurrentUser
       ? patchedCurrentUser.traderName.trim().toLowerCase()
       : '';
+    const patchedCurrentCountry = patchedCurrentUser
+      ? normalizeLeaderboardCountryCode(patchedCurrentUser.country)
+      : '';
     const dedupedPatchedEntries = patchedCurrentUser
-      ? patchedEntries.filter(
-          (e) => e.isCurrentUser || Boolean(e.uid) || e.traderName.trim().toLowerCase() !== patchedCurrentName
-        )
+      ? patchedEntries.filter((e) => {
+          if (e.isCurrentUser) return true;
+          if (e.traderName.trim().toLowerCase() !== patchedCurrentName) return true;
+          if (isSyntheticLeaderboardUid(e.uid)) return false;
+          if (
+            normalizeLeaderboardCountryCode(e.country) === patchedCurrentCountry &&
+            Math.abs(e.netProfit - patchedCurrentUser.netProfit) < 0.01
+          ) {
+            return false;
+          }
+          return true;
+        })
       : patchedEntries;
     const winners = dedupedPatchedEntries
       .filter((e) => e.tradesCount > 0 && e.netProfit > 0)

@@ -85,12 +85,18 @@ export interface LeaderboardWindowBounds {
 export interface LiveTraderParticipant {
   id: string;
   cloudUid?: string;
+  aliasUids?: readonly string[];
   traderName: string;
   country: string;
   /** Strictly live real-account settled trades. Demo trades must never be passed here. */
   liveClosedTrades: readonly ClosedTrade[];
   isCurrentUser?: boolean;
   avatarUrl?: string;
+}
+
+export function isSyntheticLeaderboardUid(uid?: string | null): boolean {
+  const clean = uid?.trim().toLowerCase() ?? '';
+  return !clean || clean.startsWith('srv:');
 }
 
 const LEADERBOARD_COUNTRY_ALIASES: Record<string, string> = {
@@ -598,6 +604,13 @@ export function applyAdminLeaderboardSettingsToSummaries(
   const filteredAuto = automaticSummaries.filter((s) => {
     if (s.isCurrentUser) return true;
     const nameKey = s.traderName.trim().toLowerCase();
+    if (
+      currentUserIsRanked &&
+      isSyntheticLeaderboardUid(s.uid) &&
+      currentUserMatchNames.has(nameKey)
+    ) {
+      return false;
+    }
     const keptCustomProfit = customProfitByName.get(nameKey);
     if (keptCustomProfit === undefined) return true;
     // Drop the duplicate auto entry when a higher-or-equal custom entry with the same name is kept.
@@ -623,6 +636,7 @@ export function buildLiveDailyLeaderboard(
 
   const seenUids = new Set<string>();
   const currentUserNames = new Set<string>();
+  const currentUserActiveSummaries: Array<{ normName: string; normCountry: string; netProfit: number }> = [];
   const seenNames = new Set<string>();
 
   for (let idx = 0; idx < participants.length; idx += 1) {
@@ -630,11 +644,24 @@ export function buildLiveDailyLeaderboard(
     const summary = realSummaries[idx];
     if (p.id) seenUids.add(p.id);
     if (p.cloudUid) seenUids.add(p.cloudUid);
+    if (p.aliasUids) {
+      for (const aliasUid of p.aliasUids) {
+        const cleanAliasUid = aliasUid?.trim();
+        if (cleanAliasUid) seenUids.add(cleanAliasUid);
+      }
+    }
     const normName = summary.traderName.trim().toLowerCase();
     const normCountry = normalizeLeaderboardCountryCode(summary.country);
     seenNames.add(`${normName}::${normCountry}`);
     if (p.isCurrentUser && normName) {
       currentUserNames.add(normName);
+      if (summary.tradesCount > 0 && summary.netProfit > 0) {
+        currentUserActiveSummaries.push({
+          normName,
+          normCountry,
+          netProfit: summary.netProfit,
+        });
+      }
     }
   }
 
@@ -642,16 +669,29 @@ export function buildLiveDailyLeaderboard(
     if (cloudRow.dayKey !== currentDayKey) continue;
     if (cloudRow.tradesCount <= 0) continue;
     const cleanCloudUid = cloudRow.uid?.trim() || '';
-    if (cleanCloudUid && seenUids.has(cleanCloudUid)) continue;
+    const isSyntheticUid = isSyntheticLeaderboardUid(cleanCloudUid);
+    if (cleanCloudUid && !isSyntheticUid && seenUids.has(cleanCloudUid)) continue;
     const normName = cloudRow.displayName.trim().toLowerCase();
     const normCountry = normalizeLeaderboardCountryCode(cloudRow.country);
-    // Only filter by name collision when the row has no distinct uid (prevents hiding other traders sharing a name)
-    if (!cleanCloudUid && currentUserNames.has(normName)) continue;
-    const dedupeKey = cleanCloudUid
+    const netProfit = Math.round(cloudRow.netProfitUsd * 100) / 100;
+    // Block uid-less and synthetic (e.g. srv:) entries that collide with the current user
+    if (isSyntheticUid && currentUserNames.has(normName)) continue;
+    // Block cross-UID duplicate of the active current user with identical name, country, and profit
+    if (
+      currentUserActiveSummaries.some(
+        (cur) =>
+          cur.normName === normName &&
+          cur.normCountry === normCountry &&
+          Math.abs(cur.netProfit - netProfit) < 0.01
+      )
+    ) {
+      continue;
+    }
+    const dedupeKey = !isSyntheticUid
       ? `uid:${cleanCloudUid}`
       : `${normName}::${normCountry}`;
-    if (!cleanCloudUid && seenNames.has(dedupeKey)) continue;
-    if (cleanCloudUid) {
+    if (isSyntheticUid && seenNames.has(dedupeKey)) continue;
+    if (!isSyntheticUid) {
       seenUids.add(cleanCloudUid);
     }
     seenNames.add(dedupeKey);
@@ -659,9 +699,8 @@ export function buildLiveDailyLeaderboard(
       cloudRow.tradesCount > 0
         ? Math.round((cloudRow.winCount / cloudRow.tradesCount) * 1000) / 10
         : 0;
-    const netProfit = Math.round(cloudRow.netProfitUsd * 100) / 100;
     realSummaries.push({
-      uid: cleanCloudUid || undefined,
+      uid: !isSyntheticUid ? cleanCloudUid : undefined,
       traderName: cloudRow.displayName,
       country: cloudRow.country || 'BD',
       winRate,
@@ -695,6 +734,7 @@ export function buildLiveDailyLeaderboard(
 export function reconcileCurrentUserLeaderboardEntries(params: {
   entries: readonly LeaderboardEntry[];
   userId?: string;
+  currentUserIds?: readonly string[];
   traderName?: string;
   currentUserAliases?: readonly string[];
   country?: string;
@@ -744,27 +784,49 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
       }
     : baseCurrentSummary;
 
-  const currentUserId = params.userId?.trim() || '';
+  const ownedUidSet = new Set<string>();
+  const primaryUid = params.userId?.trim();
+  if (primaryUid) ownedUidSet.add(primaryUid);
+  if (params.currentUserIds) {
+    for (const candidateUid of params.currentUserIds) {
+      const cleaned = candidateUid?.trim();
+      if (cleaned) ownedUidSet.add(cleaned);
+    }
+  }
+  const currentNormCountry = normalizeLeaderboardCountryCode(currentSummary.country);
+  const currentIsActiveWinner = currentSummary.tradesCount > 0 && currentSummary.netProfit > 0;
+
   const otherEntries: Omit<LeaderboardEntry, 'rank'>[] = [];
   const seenOtherKeys = new Set<string>();
   const seenOtherUids = new Set<string>();
   for (const entry of params.entries) {
     if (entry.isCurrentUser) continue;
     const entryUid = entry.uid?.trim() || '';
-    if (entryUid && currentUserId && entryUid === currentUserId) continue;
+    const isSyntheticUid = isSyntheticLeaderboardUid(entryUid);
+    if (!isSyntheticUid && ownedUidSet.has(entryUid)) continue;
     const entryNormName = entry.traderName.trim().toLowerCase();
-    // Only skip by alias name collision when entry has no distinct uid
-    if (!entryUid && aliasSet.has(entryNormName)) continue;
-    if (entryUid) {
+    const entryNormCountry = normalizeLeaderboardCountryCode(entry.country);
+    // Drop uid-less and synthetic (srv:) entries matching any current user alias
+    if (isSyntheticUid && aliasSet.has(entryNormName)) continue;
+    // Drop cross-UID duplicate of the active current user with identical alias, country, and profit
+    if (
+      currentIsActiveWinner &&
+      aliasSet.has(entryNormName) &&
+      entryNormCountry === currentNormCountry &&
+      Math.abs(entry.netProfit - currentSummary.netProfit) < 0.01
+    ) {
+      continue;
+    }
+    if (!isSyntheticUid) {
       if (seenOtherUids.has(entryUid)) continue;
       seenOtherUids.add(entryUid);
     } else {
-      const dedupeKey = `${entryNormName}::${normalizeLeaderboardCountryCode(entry.country)}`;
+      const dedupeKey = `${entryNormName}::${entryNormCountry}`;
       if (seenOtherKeys.has(dedupeKey)) continue;
       seenOtherKeys.add(dedupeKey);
     }
     const { rank: _rank, ...rest } = entry;
-    otherEntries.push(rest);
+    otherEntries.push(isSyntheticUid ? { ...rest, uid: undefined } : rest);
   }
 
   const merged = applyAdminLeaderboardSettingsToSummaries(

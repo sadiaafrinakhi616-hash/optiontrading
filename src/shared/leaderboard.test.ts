@@ -859,4 +859,84 @@ test('custom admin entry matching active user never duplicates #4/#5 or pushes #
   assert.equal(upgradedView[14].traderName, 'juga');
 });
 
+test('synthetic srv: UIDs and mismatched local/cloud UIDs never duplicate shifatfx86 as #4 and #5', () => {
+  const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+  const dayKey = new Date(now).toISOString().slice(0, 10);
 
+  // Case 1: buildLiveDailyLeaderboard receives srv:shifatfx86::BD and a mismatched Firebase UID row
+  const built = buildLiveDailyLeaderboard(
+    [
+      {
+        id: 'usr-local-shifat',
+        aliasUids: ['usr-local-shifat', 'fb-shifat'],
+        traderName: 'shifatfx86',
+        country: 'BD',
+        liveClosedTrades: [makeClosedTrade({ id: 's1', settledAt: now - 5000, profitLoss: 3382 })],
+        isCurrentUser: true,
+      },
+    ],
+    now,
+    [
+      { uid: 'u1', dayKey, displayName: 'Boss trader official', country: 'AE', netProfitUsd: 11748, tradesCount: 20, winCount: 16, turnoverUsd: 5000 },
+      { uid: 'u2', dayKey, displayName: 'tarikul 10x', country: 'BD', netProfitUsd: 8520, tradesCount: 18, winCount: 14, turnoverUsd: 4000 },
+      { uid: 'u3', dayKey, displayName: 'michal', country: 'US', netProfitUsd: 7230, tradesCount: 15, winCount: 11, turnoverUsd: 3500 },
+      // Synthetic srv: duplicate that previously broke #4/#5
+      { uid: 'srv:shifatfx86::BD', dayKey, displayName: 'shifatfx86', country: 'BD', netProfitUsd: 3382, tradesCount: 45, winCount: 35, turnoverUsd: 0 },
+      // Mismatched second UID with identical profit/country/name (e.g. cold-start unlinked UID)
+      { uid: 'other-unlinked-uid', dayKey, displayName: 'shifatfx86', country: 'BD', netProfitUsd: 3382, tradesCount: 12, winCount: 9, turnoverUsd: 2000 },
+      { uid: 'u5', dayKey, displayName: 'aisa', country: 'PK', netProfitUsd: 2970, tradesCount: 10, winCount: 7, turnoverUsd: 1200 },
+    ]
+  ).entries.filter((e) => e.rank > 0);
+
+  assert.equal(built.filter((e) => e.traderName === 'shifatfx86').length, 1);
+  assert.equal(built[3].traderName, 'shifatfx86');
+  assert.equal(built[3].rank, 4);
+  assert.equal(built[3].isCurrentUser, true);
+  assert.equal(built[4].traderName, 'aisa');
+  assert.equal(built[4].rank, 5);
+
+  // Case 2: reconcileCurrentUserLeaderboardEntries receives stale srv: and secondary-UID rows
+  const reconciled = reconcileCurrentUserLeaderboardEntries({
+    entries: [
+      { rank: 1, uid: 'u1', traderName: 'Boss trader official', country: 'AE', winRate: 80, tradesCount: 20, netProfit: 11748, isCurrentUser: false },
+      { rank: 2, uid: 'u2', traderName: 'tarikul 10x', country: 'BD', winRate: 78, tradesCount: 18, netProfit: 8520, isCurrentUser: false },
+      { rank: 3, uid: 'u3', traderName: 'michal', country: 'US', winRate: 73, tradesCount: 15, netProfit: 7230, isCurrentUser: false },
+      { rank: 4, uid: 'srv:shifatfx86::BD', traderName: 'shifatfx86', country: 'BD', winRate: 78.5, tradesCount: 45, netProfit: 3382, isCurrentUser: false },
+      { rank: 5, uid: 'fb-shifat', traderName: 'shifatfx86', country: 'BD', winRate: 75, tradesCount: 12, netProfit: 3382, isCurrentUser: false },
+      { rank: 6, uid: 'unlinked-third-uid', traderName: 'shifatfx86', country: 'BD', winRate: 75, tradesCount: 12, netProfit: 3382, isCurrentUser: false },
+      { rank: 7, uid: 'u5', traderName: 'aisa', country: 'PK', winRate: 70, tradesCount: 10, netProfit: 2970, isCurrentUser: false },
+    ],
+    userId: 'usr-local-shifat',
+    currentUserIds: ['usr-local-shifat', 'fb-shifat'],
+    traderName: 'shifatfx86',
+    country: 'BD',
+    liveClosedTrades: [makeClosedTrade({ id: 's1', settledAt: now - 5000, profitLoss: 3382 })],
+    nowMs: now,
+  }).filter((e) => e.rank > 0);
+
+  assert.equal(reconciled.length, 5);
+  assert.equal(reconciled.filter((e) => e.traderName === 'shifatfx86').length, 1);
+  assert.equal(reconciled[3].traderName, 'shifatfx86');
+  assert.equal(reconciled[3].rank, 4);
+  assert.equal(reconciled[3].isCurrentUser, true);
+  assert.equal(reconciled[4].traderName, 'aisa');
+  assert.equal(reconciled[4].rank, 5);
+
+  // Case 3: Current user with different local profit than stale secondary UID still deduplicates via currentUserIds
+  const reconciledWithUpdatedProfit = reconcileCurrentUserLeaderboardEntries({
+    entries: [
+      { rank: 1, uid: 'fb-shifat', traderName: 'shifatfx86', country: 'BD', winRate: 75, tradesCount: 12, netProfit: 3382, isCurrentUser: false },
+      { rank: 2, uid: 'u5', traderName: 'aisa', country: 'PK', winRate: 70, tradesCount: 10, netProfit: 2970, isCurrentUser: false },
+    ],
+    userId: 'usr-local-shifat',
+    currentUserIds: ['usr-local-shifat', 'fb-shifat'],
+    traderName: 'shifatfx86',
+    country: 'BD',
+    liveClosedTrades: [makeClosedTrade({ id: 's2', settledAt: now - 3000, profitLoss: 3900 })],
+    nowMs: now,
+  }).filter((e) => e.rank > 0);
+
+  assert.equal(reconciledWithUpdatedProfit.length, 2);
+  assert.equal(reconciledWithUpdatedProfit[0].netProfit, 3900);
+  assert.equal(reconciledWithUpdatedProfit[0].isCurrentUser, true);
+});

@@ -49,6 +49,7 @@ import {
   compareDailyLeaderboardRows,
   compareLeaderboardEntries,
   getLeaderboardWindowBounds,
+  isSyntheticLeaderboardUid,
   normalizeLeaderboardCountryCode,
   reconcileCurrentUserLeaderboardEntries,
   resolveAuthoritativeDailyUserSummary,
@@ -1746,6 +1747,11 @@ export default function App() {
             ? reconcileCurrentUserLeaderboardEntries({
                 entries: safeLeaderboard,
                 userId: currentUser.id,
+                currentUserIds: [
+                  currentUser.id,
+                  quotexUserRef.current?.uid ?? '',
+                  firebaseUidRef.current ?? '',
+                ].filter(Boolean),
                 traderName: currentUser.fullName,
                 currentUserAliases: [
                   currentUser.fullName,
@@ -3587,13 +3593,23 @@ export default function App() {
           ]);
           let resolvedNow = localAdjustedNowMs;
           let serverLeaderboard: AccountState['leaderboard'] = [];
+          let activeLbSettings = leaderboardSettingsRef.current;
           if (serverRes) {
             const serverParsed = await parseApiResponse<{
               leaderboard?: AccountState['leaderboard'];
+              leaderboardSettings?: AdminLeaderboardSettings;
+              settingsUpdatedAt?: number;
               resetAtMs?: number;
               serverTime?: number;
             }>(serverRes, 'Failed to sync leaderboard clock.').catch(() => null);
             if (serverParsed?.ok && serverParsed.data) {
+              if (serverParsed.data.leaderboardSettings) {
+                applySettingsWithTimestamp({
+                  leaderboardSettings: serverParsed.data.leaderboardSettings,
+                  settingsUpdatedAt: serverParsed.data.settingsUpdatedAt,
+                });
+                activeLbSettings = serverParsed.data.leaderboardSettings;
+              }
               if (
                 typeof serverParsed.data.serverTime === 'number' &&
                 Number.isFinite(serverParsed.data.serverTime)
@@ -3610,21 +3626,46 @@ export default function App() {
           if (cloudBoardRes.ok) {
             commitDailyLeaderboardEntries(cloudEntries);
           }
+          const ownedIds = [
+            user?.id ?? '',
+            quotexUserRef.current?.uid ?? '',
+            firebaseUidRef.current ?? '',
+          ].filter(Boolean);
+          const ownedUidSet = new Set(ownedIds);
+          const activeCustomKeys = new Set<string>(
+            activeLbSettings.enabled
+              ? activeLbSettings.customEntries.map(
+                  (c) =>
+                    `${c.traderName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(c.country)}`
+                )
+              : []
+          );
           const mergedCloudEntries = [...cloudEntries];
-          const seenCloudUids = new Set(cloudEntries.map((c) => c.uid).filter(Boolean));
+          const seenCloudUids = new Set(
+            cloudEntries
+              .map((c) => c.uid?.trim() || '')
+              .filter((id) => Boolean(id) && !isSyntheticLeaderboardUid(id))
+          );
           const seenCloudNames = new Set(
-            cloudEntries.map((c) => `${c.displayName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(c.country)}`)
+            cloudEntries.map(
+              (c) =>
+                `${c.displayName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(c.country)}`
+            )
           );
           for (const se of serverLeaderboard) {
             if (se.isCurrentUser || se.tradesCount <= 0) continue;
             const seUid = se.uid?.trim() || '';
+            const isSyntheticUid = isSyntheticLeaderboardUid(seUid);
+            if (!isSyntheticUid && ownedUidSet.has(seUid)) continue;
             const nameKey = `${se.traderName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(se.country)}`;
-            if ((seUid && seenCloudUids.has(seUid)) || seenCloudNames.has(nameKey)) continue;
-            if (seUid) seenCloudUids.add(seUid);
+            // Custom admin entries are already injected from activeLbSettings — never synthesize fake UIDs for them
+            if (isSyntheticUid && activeCustomKeys.has(nameKey)) continue;
+            if ((!isSyntheticUid && seenCloudUids.has(seUid)) || seenCloudNames.has(nameKey)) continue;
+            if (!isSyntheticUid) seenCloudUids.add(seUid);
             seenCloudNames.add(nameKey);
             const approxWins = Math.round((Math.max(0, Math.min(100, se.winRate)) / 100) * se.tradesCount);
             mergedCloudEntries.push({
-              uid: seUid || `srv:${nameKey}`,
+              uid: isSyntheticUid ? '' : seUid,
               dayKey: localDayKey,
               displayName: se.traderName,
               country: se.country || 'BD',
@@ -3643,6 +3684,7 @@ export default function App() {
                   {
                     id: user.id,
                     cloudUid: quotexUserRef.current?.uid ?? firebaseUidRef.current ?? user.id,
+                    aliasUids: ownedIds,
                     traderName: user.fullName,
                     country: user.country,
                     liveClosedTrades: liveTradesSnapshot,
@@ -3654,7 +3696,7 @@ export default function App() {
             participants,
             resolvedNow,
             mergedCloudEntries,
-            leaderboardSettingsRef.current
+            activeLbSettings
           );
           setAccount((prev) => ({
             ...prev,
@@ -3699,6 +3741,11 @@ export default function App() {
                 ? reconcileCurrentUserLeaderboardEntries({
                     entries: parsed.data.leaderboard,
                     userId: user.id,
+                    currentUserIds: [
+                      user.id,
+                      quotexUserRef.current?.uid ?? '',
+                      firebaseUidRef.current ?? '',
+                    ].filter(Boolean),
                     traderName: user.fullName,
                     currentUserAliases: [
                       user.fullName,
@@ -3734,12 +3781,20 @@ export default function App() {
         if (!cloudBoardRes.ok) return;
         const cloudEntries = cloudBoardRes.entries;
         commitDailyLeaderboardEntries(cloudEntries);
+        const ownedFallbackIds = user
+          ? [
+              user.id,
+              quotexUserRef.current?.uid ?? '',
+              firebaseUidRef.current ?? '',
+            ].filter(Boolean)
+          : [];
         const participants =
           user && (account.accountMode === 'LIVE' || liveTradesSnapshot.length > 0)
             ? [
                 {
                   id: user.id,
                   cloudUid: quotexUserRef.current?.uid ?? firebaseUidRef.current ?? user.id,
+                  aliasUids: ownedFallbackIds,
                   traderName: user.fullName,
                   country: user.country,
                   liveClosedTrades: liveTradesSnapshot,
@@ -5322,6 +5377,11 @@ export default function App() {
                 ? reconcileCurrentUserLeaderboardEntries({
                     entries: prev.leaderboard,
                     userId: curUser.id,
+                    currentUserIds: [
+                      curUser.id,
+                      quotexUserRef.current?.uid ?? '',
+                      firebaseUidRef.current ?? '',
+                    ].filter(Boolean),
                     traderName: displayName,
                     currentUserAliases: [
                       displayName,
@@ -8015,8 +8075,10 @@ export default function App() {
           : quotexLeaderboardUsers;
     for (const u of cloudLeaderboardSources) {
       if (currentOwnedUidSet.has(u.uid)) continue;
-      // Only skip by name collision when no distinct uid is present (preserves other users with same name)
-      if (!u.uid && activeTraderAliasSet.has(u.displayName.trim().toLowerCase())) continue;
+      // Skip uid-less or synthetic entries colliding with the active user's aliases
+      if (isSyntheticLeaderboardUid(u.uid) && activeTraderAliasSet.has(u.displayName.trim().toLowerCase())) {
+        continue;
+      }
       const hasActivity = u.wins + u.losses > 0 || u.totalProfit !== 0;
       if (!hasActivity) continue;
       if (typeof u.updatedAtMs === 'number' && u.updatedAtMs < bounds.periodStartMs) {
@@ -8031,27 +8093,41 @@ export default function App() {
       null
     );
     const firestoreUidSet = new Set(
-      firestoreOtherEntries.map((e) => e.uid?.trim() || '').filter(Boolean)
+      firestoreOtherEntries
+        .map((e) => e.uid?.trim() || '')
+        .filter((id) => Boolean(id) && !isSyntheticLeaderboardUid(id))
     );
     const firestoreNameSet = new Set(
       firestoreOtherEntries.map(
         (e) => `${e.traderName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(e.country)}`
       )
     );
+    const activeCustomEntryKeys = new Set(
+      leaderboardSettings.enabled
+        ? leaderboardSettings.customEntries.map(
+            (c) =>
+              `${c.traderName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(c.country)}`
+          )
+        : []
+    );
     const serverOtherEntries = (Array.isArray(account.leaderboard) ? account.leaderboard : []).filter(
       (e) => {
         if (e.isCurrentUser || e.tradesCount <= 0) return false;
         const entryUid = e.uid?.trim() || '';
+        const isSyntheticUid = isSyntheticLeaderboardUid(entryUid);
         const nameKey = `${e.traderName.trim().toLowerCase()}::${normalizeLeaderboardCountryCode(e.country)}`;
-        if (entryUid && currentOwnedUidSet.has(entryUid)) return false;
-        if (activeTraderAliasSet.has(e.traderName.trim().toLowerCase()) && !entryUid) return false;
+        if (!isSyntheticUid && currentOwnedUidSet.has(entryUid)) return false;
+        if (isSyntheticUid && activeTraderAliasSet.has(e.traderName.trim().toLowerCase())) return false;
+        // Skip uid-less/synthetic rows managed by leaderboardSettings (injected cleanly during reconcile)
+        if (isSyntheticUid && activeCustomEntryKeys.has(nameKey)) return false;
         // Skip cross-backend duplicate if already present in Supabase dailyLeaderboardEntries
-        if ((entryUid && firestoreUidSet.has(entryUid)) || firestoreNameSet.has(nameKey)) return false;
+        if ((!isSyntheticUid && firestoreUidSet.has(entryUid)) || firestoreNameSet.has(nameKey)) return false;
         return true;
       }
     );
     // Always preserve real server-side entries missing from dailyLeaderboardEntries (fixes 15 -> 13 drops)
     const combinedOtherEntries = [...firestoreOtherEntries, ...serverOtherEntries];
+    const currentOwnedUidList = Array.from(currentOwnedUidSet);
 
     const todayTrades = liveTrades.filter(
       (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
@@ -8071,6 +8147,7 @@ export default function App() {
       return reconcileCurrentUserLeaderboardEntries({
         entries: combinedOtherEntries,
         userId: user?.id || activeUid || 'current-user',
+        currentUserIds: currentOwnedUidList,
         traderName: activeTraderName,
         currentUserAliases: activeTraderAliases,
         country: activeTraderCountry,
@@ -8091,6 +8168,7 @@ export default function App() {
     return reconcileCurrentUserLeaderboardEntries({
       entries: combinedOtherEntries,
       userId: user?.id || activeUid || 'current-user',
+      currentUserIds: currentOwnedUidList,
       traderName: activeTraderName,
       currentUserAliases: activeTraderAliases,
       country: activeTraderCountry,
