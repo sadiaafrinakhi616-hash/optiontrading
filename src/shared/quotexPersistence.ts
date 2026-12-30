@@ -470,6 +470,7 @@ export function quotexUsersToLeaderboardEntries(
     }
     return {
       rank: isPositive ? profitableRank : 0,
+      uid: u.uid,
       traderName: u.displayName || 'Trader',
       country: u.country || 'BD',
       winRate,

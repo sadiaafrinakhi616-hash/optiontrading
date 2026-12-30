@@ -419,6 +419,7 @@ function summarizeLiveParticipant(
   const netProfit = Math.round((grossProfit24h - grossLoss24h) * 100) / 100;
 
   return {
+    uid: participant.cloudUid || participant.id,
     traderName: participant.traderName,
     country: participant.country || 'BD',
     winRate,
@@ -563,13 +564,19 @@ export function buildLiveDailyLeaderboard(
   for (const cloudRow of cloudDailyEntries) {
     if (cloudRow.dayKey !== currentDayKey) continue;
     if (cloudRow.tradesCount <= 0) continue;
-    if (cloudRow.uid && seenUids.has(cloudRow.uid)) continue;
+    const cleanCloudUid = cloudRow.uid?.trim() || '';
+    if (cleanCloudUid && seenUids.has(cleanCloudUid)) continue;
     const normName = cloudRow.displayName.trim().toLowerCase();
     const normCountry = normalizeLeaderboardCountryCode(cloudRow.country);
-    if (currentUserNames.has(normName)) continue;
-    const dedupeKey = `${normName}::${normCountry}`;
-    if (seenNames.has(dedupeKey)) continue;
-    if (cloudRow.uid) seenUids.add(cloudRow.uid);
+    // Only filter by name collision when the row has no distinct uid (prevents hiding other traders sharing a name)
+    if (!cleanCloudUid && currentUserNames.has(normName)) continue;
+    const dedupeKey = cleanCloudUid
+      ? `uid:${cleanCloudUid}`
+      : `${normName}::${normCountry}`;
+    if (!cleanCloudUid && seenNames.has(dedupeKey)) continue;
+    if (cleanCloudUid) {
+      seenUids.add(cleanCloudUid);
+    }
     seenNames.add(dedupeKey);
     const winRate =
       cloudRow.tradesCount > 0
@@ -577,6 +584,7 @@ export function buildLiveDailyLeaderboard(
         : 0;
     const netProfit = Math.round(cloudRow.netProfitUsd * 100) / 100;
     realSummaries.push({
+      uid: cleanCloudUid || undefined,
       traderName: cloudRow.displayName,
       country: cloudRow.country || 'BD',
       winRate,
@@ -638,15 +646,25 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
     bounds
   );
 
+  const currentUserId = params.userId?.trim() || '';
   const otherEntries: Omit<LeaderboardEntry, 'rank'>[] = [];
   const seenOtherKeys = new Set<string>();
+  const seenOtherUids = new Set<string>();
   for (const entry of params.entries) {
     if (entry.isCurrentUser) continue;
+    const entryUid = entry.uid?.trim() || '';
+    if (entryUid && currentUserId && entryUid === currentUserId) continue;
     const entryNormName = entry.traderName.trim().toLowerCase();
-    if (aliasSet.has(entryNormName)) continue;
-    const dedupeKey = `${entryNormName}::${normalizeLeaderboardCountryCode(entry.country)}`;
-    if (seenOtherKeys.has(dedupeKey)) continue;
-    seenOtherKeys.add(dedupeKey);
+    // Only skip by alias name collision when entry has no distinct uid
+    if (!entryUid && aliasSet.has(entryNormName)) continue;
+    if (entryUid) {
+      if (seenOtherUids.has(entryUid)) continue;
+      seenOtherUids.add(entryUid);
+    } else {
+      const dedupeKey = `${entryNormName}::${normalizeLeaderboardCountryCode(entry.country)}`;
+      if (seenOtherKeys.has(dedupeKey)) continue;
+      seenOtherKeys.add(dedupeKey);
+    }
     const { rank: _rank, ...rest } = entry;
     otherEntries.push(rest);
   }

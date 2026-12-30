@@ -804,10 +804,14 @@ export async function createBrokerApp(
       const todayLocalCount = entry.liveClosedTrades.filter(
         (t) => t.settledAt >= bounds.periodStartMs && t.settledAt < bounds.nextResetAtMs
       ).length;
+      const nameCandidate = cloudByName.get(entry.user.fullName.trim().toLowerCase());
       const matchingCloud =
         (cloudUid ? cloudByUid.get(cloudUid) : undefined) ??
         cloudByUid.get(entry.user.id) ??
-        cloudByName.get(entry.user.fullName.trim().toLowerCase());
+        (nameCandidate &&
+        (!nameCandidate.uid || nameCandidate.uid === cloudUid || nameCandidate.uid === entry.user.id)
+          ? nameCandidate
+          : undefined);
       const useCloudInstead = Boolean(matchingCloud && matchingCloud.tradesCount > todayLocalCount);
       if (useCloudInstead && !entry.isCurrentUser) {
         // Skip truncated non-current server slice so buildLiveDailyLeaderboard renders the full cloudRow directly

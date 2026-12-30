@@ -1172,6 +1172,7 @@ export interface WalletTransaction {
 
 export interface LeaderboardEntry {
   rank: number;
+  uid?: string;
   traderName: string;
   country: string;
   winRate: number;

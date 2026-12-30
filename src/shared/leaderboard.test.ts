@@ -669,3 +669,76 @@ test('resolveAuthoritativeDailyUserSummary prevents 30k->70k->30k truncated 400-
   assert.equal(resolvedFresh.netProfit, -500);
   assert.equal(resolvedFresh.hasCloudLeaderboardDrift, true);
 });
+
+test('buildLiveDailyLeaderboard keeps distinct traders sharing display name and country (no 15 -> 13 drop)', () => {
+  const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+  const dayKey = new Date(now).toISOString().slice(0, 10);
+
+  const cloudRows = [
+    ...Array.from({ length: 13 }, (_, idx) => ({
+      uid: `uid-trader-${idx + 1}`,
+      dayKey,
+      displayName: `Trader${idx + 1}`,
+      country: 'BD',
+      netProfitUsd: 1000 - idx * 50,
+      tradesCount: 10,
+      winCount: 7,
+      turnoverUsd: 500,
+    })),
+    {
+      uid: 'uid-dup-name-a',
+      dayKey,
+      displayName: 'Sifat',
+      country: 'BD',
+      netProfitUsd: 240,
+      tradesCount: 8,
+      winCount: 6,
+      turnoverUsd: 400,
+    },
+    {
+      uid: 'uid-dup-name-b',
+      dayKey,
+      displayName: 'Sifat',
+      country: 'BD',
+      netProfitUsd: 180,
+      tradesCount: 6,
+      winCount: 4,
+      turnoverUsd: 300,
+    },
+  ];
+
+  const built = buildLiveDailyLeaderboard([], now, cloudRows);
+  assert.equal(built.entries.length, 15);
+  assert.equal(built.entries.filter((e) => e.traderName === 'Sifat').length, 2);
+});
+
+test('reconcileCurrentUserLeaderboardEntries shows shifatfx86 at #4 consistently for a second account', () => {
+  const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+  const dayKey = new Date(now).toISOString().slice(0, 10);
+  const cloudRows = [
+    { uid: 'u1', dayKey, displayName: 'Alpha', country: 'BD', netProfitUsd: 9000, tradesCount: 20, winCount: 16, turnoverUsd: 5000 },
+    { uid: 'u2', dayKey, displayName: 'Beta', country: 'IN', netProfitUsd: 7500, tradesCount: 18, winCount: 14, turnoverUsd: 4000 },
+    { uid: 'u3', dayKey, displayName: 'Gamma', country: 'PK', netProfitUsd: 6000, tradesCount: 15, winCount: 11, turnoverUsd: 3500 },
+    { uid: 'u-shifat', dayKey, displayName: 'shifatfx86', country: 'BD', netProfitUsd: 4200, tradesCount: 12, winCount: 9, turnoverUsd: 2000 },
+    { uid: 'u5', dayKey, displayName: 'Delta', country: 'BD', netProfitUsd: 2100, tradesCount: 9, winCount: 6, turnoverUsd: 1200 },
+  ];
+
+  const built = buildLiveDailyLeaderboard([], now, cloudRows);
+  const fromNewAccount = reconcileCurrentUserLeaderboardEntries({
+    entries: built.entries,
+    userId: 'u-new-account',
+    traderName: 'New Trader',
+    currentUserAliases: ['new trader'],
+    country: 'BD',
+    liveClosedTrades: [],
+    nowMs: now,
+  });
+
+  const shifatEntry = fromNewAccount.find((e) => e.traderName === 'shifatfx86');
+  assert.ok(shifatEntry);
+  assert.equal(shifatEntry.rank, 4);
+  assert.equal(shifatEntry.isCurrentUser, false);
+  // All 5 ranked traders + unranked current user summary
+  assert.equal(fromNewAccount.length, 6);
+});
+

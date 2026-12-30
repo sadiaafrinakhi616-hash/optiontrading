@@ -2384,12 +2384,13 @@ export async function fetchFreshLiveStateAndLeaderboardFromSupabase(params: {
   subcollections: LoadedUserSubcollections | null;
   dailyBalances: DailyBalanceDoc[];
   leaderboardEntries: CloudRestoredLeaderboardDailyEntry[];
+  leaderboardOk: boolean;
 }> {
   const cleanUid = params.uid?.trim() || undefined;
   const cleanEmail = normalizeEmail(params.email);
   const dayKey = params.dayKey || getUtcDayKey();
 
-  const [snapshot, subcollections, dailyBalances, leaderboardEntries] = await Promise.all([
+  const [snapshot, subcollections, dailyBalances, leaderboardResult] = await Promise.all([
     cleanUid || cleanEmail
       ? loadUserProfileSnapshotFromSupabase(cleanUid, cleanEmail).catch(() => ({
           quotexUser: null,
@@ -2407,14 +2408,18 @@ export async function fetchFreshLiveStateAndLeaderboardFromSupabase(params: {
     cleanUid || cleanEmail
       ? loadDailyBalancesFromSupabase(cleanUid, cleanEmail).catch(() => [])
       : Promise.resolve([]),
-    loadDailyLeaderboardFromSupabase(dayKey).catch(() => []),
+    loadDailyLeaderboardFromSupabaseSafe(dayKey).catch(() => ({
+      ok: false,
+      entries: [] as CloudRestoredLeaderboardDailyEntry[],
+    })),
   ]);
 
   return {
     snapshot,
     subcollections,
     dailyBalances,
-    leaderboardEntries,
+    leaderboardEntries: leaderboardResult.entries,
+    leaderboardOk: leaderboardResult.ok,
   };
 }
 
@@ -2615,11 +2620,11 @@ export async function syncUserLiveLeaderboardDailyToSupabase(params: {
   }
 }
 
-export async function loadDailyLeaderboardFromSupabase(
+export async function loadDailyLeaderboardFromSupabaseSafe(
   dayKey: string = getUtcDayKey()
-): Promise<CloudRestoredLeaderboardDailyEntry[]> {
+): Promise<{ ok: boolean; entries: CloudRestoredLeaderboardDailyEntry[] }> {
   const client = getSupabaseClient();
-  if (!client) return [];
+  if (!client) return { ok: false, entries: [] };
 
   try {
     const { data, error } = await client
@@ -2632,9 +2637,9 @@ export async function loadDailyLeaderboardFromSupabase(
 
     if (error) {
       console.warn('[supabaseStore] loadDailyLeaderboardFromSupabase failed:', error.code, error.message);
-      return [];
+      return { ok: false, entries: [] };
     }
-    if (!Array.isArray(data)) return [];
+    if (!Array.isArray(data)) return { ok: false, entries: [] };
     const out: CloudRestoredLeaderboardDailyEntry[] = [];
     for (const row of data as Record<string, unknown>[]) {
       const uid = typeof row.user_id === 'string' ? row.user_id : '';
@@ -2650,10 +2655,17 @@ export async function loadDailyLeaderboardFromSupabase(
         turnoverUsd: roundUsd(Math.max(0, toNum(row.turnover_usd, 0))),
       });
     }
-    return out;
+    return { ok: true, entries: out };
   } catch {
-    return [];
+    return { ok: false, entries: [] };
   }
+}
+
+export async function loadDailyLeaderboardFromSupabase(
+  dayKey: string = getUtcDayKey()
+): Promise<CloudRestoredLeaderboardDailyEntry[]> {
+  const result = await loadDailyLeaderboardFromSupabaseSafe(dayKey);
+  return result.entries;
 }
 
 // ============================================================================
@@ -4783,8 +4795,10 @@ export function subscribeDailyLeaderboardFromSupabase(
 
   const refresh = async () => {
     try {
-      const entries = await loadDailyLeaderboardFromSupabase(dayKey);
-      onEntries(entries);
+      const result = await loadDailyLeaderboardFromSupabaseSafe(dayKey);
+      if (result.ok) {
+        onEntries(result.entries);
+      }
     } catch {
       // Non-fatal
     }
