@@ -571,4 +571,349 @@ test('service_role-only trade RPCs skip anon/publishable keys and mark RLS_BLOCK
   }
 });
 
+test('openLiveTradeInSupabaseRest returns updatedAtMs and alreadyOpened from atomic RPC response', async () => {
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
 
+  try {
+    __resetSupabaseAdminFetchCooldownForTests();
+    process.env.SUPABASE_URL = 'https://mock-proj.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_valid_admin_key_0123456789';
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          already_opened: true,
+          new_balance: 90,
+          profile: { id: 'usr-1', live_balance: 90, ledger_updated_at: 1700000009999 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )) as typeof fetch;
+
+    const res = await openLiveTradeInSupabaseRest({
+      uid: 'usr-1',
+      amount: 10,
+      email: 'trader@example.com',
+      tradeId: 'tr-atomic-1',
+    });
+    assert.deepEqual(res, {
+      ok: true,
+      newBalance: 90,
+      updatedAtMs: 1700000009999,
+      alreadyOpened: true,
+    });
+  } finally {
+    __resetSupabaseAdminFetchCooldownForTests();
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+  }
+});
+
+test('encodePendingTradesJson preserves up to 50 rapid active trades without truncating at 15', async () => {
+  const { encodePendingTradesJson, decodePendingTradesJson } = await import(
+    '../shared/firestorePayload'
+  );
+  const baseNow = Date.now();
+  const trades = Array.from({ length: 40 }, (_, i) => ({
+    id: `tr-rapid-${baseNow}-${i}`,
+    symbol: 'EURUSD_OTC' as const,
+    pair: 'EUR/USD (OTC)',
+    direction: i % 2 === 0 ? ('UP' as const) : ('DOWN' as const),
+    amount: 5,
+    payoutPercent: 85,
+    entryPrice: 1.08512,
+    openedAt: baseNow + i,
+    expiresAt: baseNow + 60_000 + i,
+    durationSeconds: 60 as const,
+    stakeDeducted: true,
+  }));
+
+  const encoded = encodePendingTradesJson(trades);
+  const decoded = decodePendingTradesJson(encoded);
+  assert.equal(decoded.length, 40);
+  assert.equal(decoded[0]?.id, trades[0].id);
+  assert.equal(decoded[39]?.id, trades[39].id);
+});
+
+test('createBrokerApp persists 10 rapid concurrent trades (timer & delayed clock-mode) across /api/state refresh', async () => {
+  const prevDataDir = process.env.OT_DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-rapid-trades-'));
+  process.env.OT_DATA_DIR = tmpDir;
+
+  const { createBrokerApp } = await import('./app');
+  const { getFirstAvailableClockExpiryMs } = await import('../shared/trading');
+  const { app } = await createBrokerApp();
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const initialStateRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(initialStateRes.status, 200);
+    const initialState = (await initialStateRes.json()) as { demoBalance: number; activeTrades: unknown[] };
+    const startBal = initialState.demoBalance;
+
+    // 1. Fire 10 rapid concurrent timer-mode trades
+    const nowTimer = Date.now();
+    const timerIds = Array.from({ length: 10 }, (_, i) => `tr-timer-${nowTimer}-${i}`);
+    const timerResponses = await Promise.all(
+      timerIds.map((clientTradeId) =>
+        fetch(`${baseUrl}/api/trades`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: 'EURUSD_OTC',
+            direction: 'UP',
+            amount: 10,
+            durationSeconds: 60,
+            entryPrice: 1.085,
+            clientTradeId,
+            clientOpenedAt: nowTimer,
+          }),
+        })
+      )
+    );
+    for (const r of timerResponses) {
+      assert.equal(r.status, 201, `expected 201 for timer trade, got ${r.status}`);
+    }
+
+    // Duplicate retry of first trade must return 200 and not double-deduct
+    const dupRes = await fetch(`${baseUrl}/api/trades`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: 'EURUSD_OTC',
+        direction: 'UP',
+        amount: 10,
+        durationSeconds: 60,
+        entryPrice: 1.085,
+        clientTradeId: timerIds[0],
+        clientOpenedAt: nowTimer,
+      }),
+    });
+    assert.equal(dupRes.status, 200);
+
+    // 2. Fire 10 rapid concurrent clock-mode trades simulating a 10s delayed queue near minute cutoff
+    const simulatedClickMs = Date.now() - 10_000;
+    const clockExpiryMs = getFirstAvailableClockExpiryMs(simulatedClickMs) + 60_000;
+    const oddDurationSeconds = Math.max(25, Math.round((clockExpiryMs - simulatedClickMs) / 1000));
+    const clockIds = Array.from({ length: 10 }, (_, i) => `tr-clock-${simulatedClickMs}-${i}`);
+    const clockResponses = await Promise.all(
+      clockIds.map((clientTradeId) =>
+        fetch(`${baseUrl}/api/trades`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: 'EURUSD_OTC',
+            direction: 'DOWN',
+            amount: 5,
+            durationSeconds: oddDurationSeconds,
+            expiresAt: clockExpiryMs,
+            entryPrice: 1.085,
+            clientTradeId,
+            clientOpenedAt: simulatedClickMs,
+          }),
+        })
+      )
+    );
+    for (const r of clockResponses) {
+      assert.equal(r.status, 201, `expected 201 for queued clock trade, got ${r.status}`);
+    }
+
+    // 3. Refresh state via GET /api/state -> all 20 trades must exist and balance must match exactly
+    const refreshedRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(refreshedRes.status, 200);
+    const refreshed = (await refreshedRes.json()) as {
+      demoBalance: number;
+      activeTrades: Array<{ id: string }>;
+    };
+    const activeIds = new Set(refreshed.activeTrades.map((t) => t.id));
+    for (const id of [...timerIds, ...clockIds]) {
+      assert.ok(activeIds.has(id), `missing trade ${id} after refresh`);
+    }
+    assert.equal(refreshed.demoBalance, Math.round((startBal - 10 * 10 - 10 * 5) * 100) / 100);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevDataDir === undefined) delete process.env.OT_DATA_DIR;
+    else process.env.OT_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createBrokerApp LIVE concurrent opens with out-of-order Supabase RPCs keep exact balance and all 10 trades', async () => {
+  const prevDataDir = process.env.OT_DATA_DIR;
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-live-rapid-'));
+  process.env.OT_DATA_DIR = tmpDir;
+  process.env.SUPABASE_URL = 'https://mock-proj.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_valid_admin_key_0123456789';
+  __resetSupabaseAdminFetchCooldownForTests();
+
+  // Simulated Postgres state behind atomic RPC
+  let dbBalance = 1000;
+  let dbUpdatedAt = Date.now();
+  const dbPending: Array<Record<string, unknown>> = [];
+  const dbOpened = new Set<string>();
+  const origFetch = prevFetch;
+  let openCallIndex = 0;
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (!urlStr.includes('mock-proj.supabase.co')) {
+      return origFetch(url, init);
+    }
+    if (urlStr.includes('/rest/v1/rpc/open_live_trade_atomic')) {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        p_trade_id: string;
+        p_amount: number;
+        p_pending_trade?: Record<string, unknown>;
+      };
+      const myIdx = openCallIndex++;
+      if (!dbOpened.has(body.p_trade_id)) {
+        dbOpened.add(body.p_trade_id);
+        dbBalance = Math.round((dbBalance - body.p_amount) * 100) / 100;
+        dbUpdatedAt += 1;
+        if (body.p_pending_trade) dbPending.unshift(body.p_pending_trade);
+      }
+      const snapshotBal = dbBalance;
+      const snapshotTs = dbUpdatedAt;
+      // Intentionally return early opens AFTER later opens to test out-of-order response safety
+      const delayMs = myIdx < 3 ? 60 : 5;
+      await new Promise((r) => setTimeout(r, delayMs));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          already_opened: false,
+          new_balance: snapshotBal,
+          profile: {
+            id: 'usr-live-burst',
+            email: 'liveburst@example.com',
+            live_balance: snapshotBal,
+            ledger_updated_at: snapshotTs,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (urlStr.includes('/rest/v1/profiles?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'usr-live-burst',
+            email: 'liveburst@example.com',
+            display_name: 'Burst Trader',
+            country: 'BD',
+            active_mode: 'LIVE',
+            demo_balance: 10000,
+            live_balance: dbBalance,
+            wins: 0,
+            losses: 0,
+            total_turnover: 0,
+            ledger_updated_at: dbUpdatedAt,
+            pending_live_trades: dbPending,
+          },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const authStore = await import('./authStore');
+  authStore.reloadUsersFromDisk();
+  const user = authStore.createUser({
+    fullName: 'Burst Trader',
+    email: 'liveburst@example.com',
+    password: 'Password123!',
+    country: 'BD',
+  });
+  user.account.activeMode = 'LIVE';
+  user.account.live.balance = 1000;
+  user.account.ledgerUpdatedAt = dbUpdatedAt;
+  authStore.saveUsersToDisk();
+
+  const { createBrokerApp } = await import('./app');
+  const { app } = await createBrokerApp();
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'liveburst@example.com', password: 'Password123!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginBody = (await loginRes.json()) as { token?: string };
+    assert.ok(loginBody.token);
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${loginBody.token}`,
+    };
+
+    const now = Date.now();
+    const tradeIds = Array.from({ length: 10 }, (_, i) => `tr-live-${now}-${i}`);
+    const responses = await Promise.all(
+      tradeIds.map((clientTradeId) =>
+        fetch(`${baseUrl}/api/trades`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            symbol: 'EURUSD_OTC',
+            direction: 'UP',
+            amount: 10,
+            durationSeconds: 60,
+            entryPrice: 1.085,
+            clientTradeId,
+            clientOpenedAt: now,
+          }),
+        })
+      )
+    );
+    for (const r of responses) {
+      assert.equal(r.status, 201, `expected 201 for live trade, got ${r.status}`);
+    }
+
+    const stateRes = await fetch(`${baseUrl}/api/state`, { headers: authHeaders });
+    assert.equal(stateRes.status, 200);
+    const state = (await stateRes.json()) as {
+      liveBalance: number;
+      activeTrades: Array<{ id: string }>;
+    };
+    assert.equal(state.liveBalance, 900);
+    const idsAfter = new Set(state.activeTrades.map((t) => t.id));
+    for (const id of tradeIds) {
+      assert.ok(idsAfter.has(id), `missing LIVE trade ${id} after refresh`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    __resetSupabaseAdminFetchCooldownForTests();
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevService === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevService;
+    if (prevDataDir === undefined) delete process.env.OT_DATA_DIR;
+    else process.env.OT_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

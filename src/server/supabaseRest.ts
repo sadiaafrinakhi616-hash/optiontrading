@@ -2417,6 +2417,8 @@ export async function openLiveTradeInSupabaseRest(params: {
   reason?: 'INSUFFICIENT_BALANCE' | 'RLS_BLOCKED' | 'UNAVAILABLE';
   newBalance?: number;
   currentBalance?: number;
+  updatedAtMs?: number;
+  alreadyOpened?: boolean;
 }> {
   if (!isServerSupabaseAdminConfigured()) {
     return { ok: false, reason: 'RLS_BLOCKED' };
@@ -2510,9 +2512,18 @@ export async function openLiveTradeInSupabaseRest(params: {
       };
     }
 
+    const profileObj =
+      data.profile && typeof data.profile === 'object'
+        ? (data.profile as Record<string, unknown>)
+        : null;
+    const rawUpdatedAt = profileObj ? toNum(profileObj.ledger_updated_at, 0) : 0;
+    const updatedAtMs = rawUpdatedAt > 0 ? Math.floor(rawUpdatedAt) : undefined;
+
     return {
       ok: true,
       newBalance: roundUsd(Math.max(0, toNum(data.new_balance, 0))),
+      ...(updatedAtMs ? { updatedAtMs } : {}),
+      ...(data.already_opened === true ? { alreadyOpened: true } : {}),
     };
   } catch {
     return { ok: false, reason: 'UNAVAILABLE' };

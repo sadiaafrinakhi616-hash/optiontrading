@@ -1648,10 +1648,13 @@ export function encodePendingTradesJson(trades: readonly ActiveTrade[]): string 
           : 60,
       ...(tr.stakeDeducted === true ? { stakeDeducted: true } : {}),
     });
-    if (compact.length >= 30) break;
+    if (compact.length >= 50) break;
   }
   const encoded = JSON.stringify(compact);
-  return encoded.length <= 15500 ? encoded : JSON.stringify(compact.slice(0, 15));
+  if (encoded.length <= 60000) return encoded;
+  const fallback = compact.slice(0, 30);
+  const fallbackEncoded = JSON.stringify(fallback);
+  return fallbackEncoded.length <= 60000 ? fallbackEncoded : JSON.stringify(compact.slice(0, 15));
 }
 
 export function decodePendingTradesJson(raw: unknown): ActiveTrade[] {
@@ -1708,7 +1711,7 @@ export function decodePendingTradesJson(raw: unknown): ActiveTrade[] {
             : 60,
         ...(tr.stakeDeducted === true ? { stakeDeducted: true } : {}),
       });
-      if (result.length >= 30) break;
+      if (result.length >= 50) break;
     }
     return result;
   } catch {

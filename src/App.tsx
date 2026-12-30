@@ -255,6 +255,87 @@ function createDefaultDemoLedger(): LocalDemoLedger {
   };
 }
 
+const DEMO_LEDGER_STORAGE_PREFIX = 'ot_demo_ledger_v2:';
+
+let activeServerTradeMirrors = 0;
+const serverTradeMirrorWaiters: Array<() => void> = [];
+
+async function runLimitedServerTradeMirror<T>(fn: () => Promise<T>, maxConcurrency = 4): Promise<T> {
+  if (activeServerTradeMirrors >= maxConcurrency) {
+    await new Promise<void>((resolve) => serverTradeMirrorWaiters.push(resolve));
+  }
+  activeServerTradeMirrors += 1;
+  try {
+    return await fn();
+  } finally {
+    activeServerTradeMirrors = Math.max(0, activeServerTradeMirrors - 1);
+    const next = serverTradeMirrorWaiters.shift();
+    if (next) next();
+  }
+}
+
+function loadPersistedDemoLedger(ownerKey: string): LocalDemoLedger | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(`${DEMO_LEDGER_STORAGE_PREFIX}${ownerKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalDemoLedger> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const demoBalance =
+      typeof parsed.demoBalance === 'number' && Number.isFinite(parsed.demoBalance) && parsed.demoBalance >= 0
+        ? Math.round(parsed.demoBalance * 100) / 100
+        : DEMO_REFILL_TARGET;
+    const activeTrades = Array.isArray(parsed.activeTrades)
+      ? parsed.activeTrades.filter(
+          (t): t is ActiveTrade =>
+            Boolean(t) &&
+            typeof t === 'object' &&
+            typeof t.id === 'string' &&
+            typeof t.symbol === 'string' &&
+            typeof t.amount === 'number' &&
+            Number.isFinite(t.amount) &&
+            t.amount > 0 &&
+            typeof t.expiresAt === 'number' &&
+            Number.isFinite(t.expiresAt)
+        )
+      : [];
+    const closedTrades = Array.isArray(parsed.closedTrades)
+      ? parsed.closedTrades
+          .filter(
+            (t): t is ClosedTrade =>
+              Boolean(t) && typeof t === 'object' && typeof t.id === 'string' && typeof t.settledAt === 'number'
+          )
+          .slice(0, 200)
+      : [];
+    const transactions = Array.isArray(parsed.transactions)
+      ? parsed.transactions
+          .filter((tx): tx is WalletTransaction => Boolean(tx) && typeof tx === 'object' && typeof tx.id === 'string')
+          .slice(0, 200)
+      : [];
+    return { demoBalance, activeTrades, closedTrades, transactions };
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedDemoLedger(ownerKey: string, ledger: LocalDemoLedger): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload: LocalDemoLedger = {
+      demoBalance:
+        typeof ledger.demoBalance === 'number' && Number.isFinite(ledger.demoBalance) && ledger.demoBalance >= 0
+          ? Math.round(ledger.demoBalance * 100) / 100
+          : DEMO_REFILL_TARGET,
+      activeTrades: ledger.activeTrades.slice(0, 100),
+      closedTrades: ledger.closedTrades.slice(0, 200),
+      transactions: ledger.transactions.slice(0, 200),
+    };
+    window.localStorage.setItem(`${DEMO_LEDGER_STORAGE_PREFIX}${ownerKey}`, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota/access errors
+  }
+}
+
 function purgeLegacyDemoLedgerStorage(): void {
   if (typeof window === 'undefined') return;
   try {
@@ -992,7 +1073,7 @@ export default function App() {
   const initialDemoLedgerRef = useRef<LocalDemoLedger | null>(null);
   if (initialDemoLedgerRef.current === null) {
     purgeLegacyDemoLedgerStorage();
-    const def = createDefaultDemoLedger();
+    const def = loadPersistedDemoLedger('guest') ?? createDefaultDemoLedger();
     demoLedgersByOwnerRef.current.set('guest', def);
     initialDemoLedgerRef.current = def;
   }
@@ -1017,6 +1098,7 @@ export default function App() {
     const ownerKey = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : 'guest';
     demoLedgerRef.current = next;
     demoLedgersByOwnerRef.current.set(ownerKey, next);
+    savePersistedDemoLedger(ownerKey, next);
   }, []);
 
   const switchDemoLedgerOwner = useCallback((userId: string | null): LocalDemoLedger => {
@@ -1024,7 +1106,7 @@ export default function App() {
     const ownerKey = cleanId ?? 'guest';
     demoLedgerOwnerRef.current = cleanId;
     const existing = demoLedgersByOwnerRef.current.get(ownerKey);
-    const loaded = existing ?? createDefaultDemoLedger();
+    const loaded = existing ?? loadPersistedDemoLedger(ownerKey) ?? createDefaultDemoLedger();
     demoLedgersByOwnerRef.current.set(ownerKey, loaded);
     demoLedgerRef.current = loaded;
     return loaded;
@@ -1522,9 +1604,13 @@ export default function App() {
               })
             : safeLeaderboard;
 
+          const hasAnyLocalDemoHistory =
+            demoLedgerRef.current.activeTrades.length > 0 ||
+            demoLedgerRef.current.closedTrades.length > 0 ||
+            demoLedgerRef.current.transactions.length > 0;
           const resolvedLiveModeDemo =
             supabaseDirectReadBlockedRef.current &&
-            demoLedgerRef.current.activeTrades.length === 0 &&
+            !hasAnyLocalDemoHistory &&
             typeof data.demoBalance === 'number' &&
             Number.isFinite(data.demoBalance)
               ? data.demoBalance
@@ -1538,8 +1624,12 @@ export default function App() {
           const closedIds = new Set(nextClosed.map((t) => t.id));
           for (const sid of settledTradeIdsRef.current) closedIds.add(sid);
           const mergedIncomingActive = Array.isArray(data.activeTrades) ? data.activeTrades : prev.activeTrades;
+          const hasInFlightOpens =
+            pendingCloudOpenIdsRef.current.size > 0 ||
+            uncloudedOpenTradeIdsRef.current.size > 0 ||
+            inFlightOpenPromisesRef.current.size > 0;
           const activeTradesBase = (() => {
-            if (!allowMerge || pendingCloudOpenIdsRef.current.size === 0) {
+            if (!allowMerge || !hasInFlightOpens) {
               return mergedIncomingActive;
             }
             const byId = new Map<string, ActiveTrade>();
@@ -1581,7 +1671,7 @@ export default function App() {
           if (
             allowMerge &&
             (options?.preserveLocalLiveBalance ||
-              pendingCloudOpenIdsRef.current.size > 0 ||
+              hasInFlightOpens ||
               pendingCloudSettlementIdsRef.current.size > 0 ||
               lastLocalLiveSettleAtRef.current > (data.ledgerUpdatedAt ?? 0) ||
               (data.ledgerUpdatedAt ?? 0) < ledgerUpdatedAtRef.current)
@@ -1600,9 +1690,13 @@ export default function App() {
         }
 
         const localDemo = demoLedgerRef.current;
+        const localDemoHasHistory =
+          localDemo.activeTrades.length > 0 ||
+          localDemo.closedTrades.length > 0 ||
+          localDemo.transactions.length > 0;
         const resolvedDemoBalance =
           supabaseDirectReadBlockedRef.current &&
-          localDemo.activeTrades.length === 0 &&
+          !localDemoHasHistory &&
           typeof data.demoBalance === 'number' &&
           Number.isFinite(data.demoBalance)
             ? data.demoBalance
@@ -1903,9 +1997,11 @@ export default function App() {
             accountRef.current.accountMode === 'LIVE'
               ? accountRef.current.activeTrades.filter(
                   (t) =>
-                    pendingOpenSnap.has(t.id) &&
                     !pendingIdsFromCloud.has(t.id) &&
-                    !closedIds.has(t.id)
+                    !closedIds.has(t.id) &&
+                    (pendingOpenSnap.has(t.id) ||
+                      uncloudedOpenTradeIdsRef.current.has(t.id) ||
+                      inFlightOpenPromisesRef.current.has(t.id))
                 )
               : [];
           const nextLiveActive = [...localUncommittedOpens, ...pendingLive].filter(
@@ -1920,6 +2016,8 @@ export default function App() {
 
           if (
             demoLedgerRef.current.activeTrades.length === 0 &&
+            demoLedgerRef.current.closedTrades.length === 0 &&
+            demoLedgerRef.current.transactions.length === 0 &&
             typeof cloudAccount.demoBalance === 'number' &&
             Number.isFinite(cloudAccount.demoBalance)
           ) {
@@ -2588,6 +2686,7 @@ export default function App() {
                     !cloudClosedIds.has(t.id) &&
                     (pendingOpenSnapAtHydrate.has(t.id) ||
                       uncloudedOpenTradeIdsRef.current.has(t.id) ||
+                      inFlightOpenPromisesRef.current.has(t.id) ||
                       deductedLiveTradeIdsRef.current.has(t.id))
                 )
               : [];
@@ -2604,7 +2703,10 @@ export default function App() {
               );
 
           if (
-            (!hadSessionDemoLedger || demoLedgerRef.current.activeTrades.length === 0) &&
+            (!hadSessionDemoLedger ||
+              (demoLedgerRef.current.activeTrades.length === 0 &&
+                demoLedgerRef.current.closedTrades.length === 0 &&
+                demoLedgerRef.current.transactions.length === 0)) &&
             typeof cloudAccount.demoBalance === 'number' &&
             Number.isFinite(cloudAccount.demoBalance)
           ) {
@@ -6708,6 +6810,7 @@ export default function App() {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
+                keepalive: true,
               });
               const parsed = await parseApiResponse<{ error?: string; state?: AccountState }>(
                 res,
@@ -6778,7 +6881,13 @@ export default function App() {
               }
 
               if (parsed.data?.state) {
-                const isLastPendingOpenNow = pendingCloudOpenIdsRef.current.size === 0;
+                const otherOpensInFlight = Array.from(inFlightOpenPromisesRef.current.keys()).some(
+                  (id) => id !== localTrade.id
+                );
+                const isLastPendingOpenNow =
+                  pendingCloudOpenIdsRef.current.size === 0 &&
+                  uncloudedOpenTradeIdsRef.current.size === 0 &&
+                  !otherOpensInFlight;
                 const noSettlementInFlight =
                   pendingCloudSettlementIdsRef.current.size === 0 && !settlingRef.current;
                 const stateUpdatedAt = parsed.data.state.ledgerUpdatedAt ?? 0;
@@ -6828,14 +6937,16 @@ export default function App() {
             }
           };
 
-          if (cloudOpenSucceeded || mode === 'LIVE') {
+          if (cloudOpenSucceeded) {
             const queued = serverTradeMirrorQueueRef.current
               .catch(() => undefined)
               .then(mirrorToBackend);
             serverTradeMirrorQueueRef.current = queued;
-            if (!cloudOpenSucceeded) {
-              await queued;
-            }
+            return;
+          }
+
+          if (mode === 'LIVE') {
+            await runLimitedServerTradeMirror(mirrorToBackend, 4);
             return;
           }
 

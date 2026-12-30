@@ -1403,15 +1403,31 @@ BEGIN
   v_can_overwrite_state := (v_incoming_ts >= coalesce(v_profile.ledger_updated_at, 0));
 
   IF p_pending_live_trades IS NOT NULL AND v_can_overwrite_state THEN
-    SELECT coalesce(jsonb_agg(elem), '[]'::jsonb)
+    SELECT coalesce(jsonb_agg(elem ORDER BY opened_at_sort DESC, ord ASC), '[]'::jsonb)
     INTO v_filtered_pending
-    FROM jsonb_array_elements(p_pending_live_trades) AS elem
-    WHERE NOT EXISTS (
-      SELECT 1 FROM public.trades t WHERE t.id = (elem->>'id')
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.opened_trades ot WHERE ot.trade_id = (elem->>'id') AND ot.status = 'SETTLED'
-    );
+    FROM (
+      SELECT elem, opened_at_sort, ord
+      FROM (
+        SELECT DISTINCT ON (elem->>'id')
+          elem,
+          coalesce((elem->>'openedAt')::bigint, 0) AS opened_at_sort,
+          ord
+        FROM jsonb_array_elements(
+          coalesce(v_profile.pending_live_trades, '[]'::jsonb) || p_pending_live_trades
+        ) WITH ORDINALITY AS t(elem, ord)
+        WHERE jsonb_typeof(elem) = 'object'
+          AND NULLIF(trim(coalesce(elem->>'id', '')), '') IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM public.trades tr WHERE tr.id = (elem->>'id')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.opened_trades ot WHERE ot.trade_id = (elem->>'id') AND ot.status = 'SETTLED'
+          )
+        ORDER BY elem->>'id', ord ASC
+      ) deduped
+      ORDER BY opened_at_sort DESC, ord ASC
+      LIMIT 50
+    ) capped;
   ELSE
     v_filtered_pending := coalesce(v_profile.pending_live_trades, '[]'::jsonb);
   END IF;
