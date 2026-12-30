@@ -1720,12 +1720,27 @@ export async function createBrokerApp(
     saveUsersToDisk();
   }
 
+  function invalidateUserCloudHydrationCache(
+    user: StoredUser | null,
+    req?: express.Request
+  ): void {
+    if (req) {
+      const fbAuth = verifiedFirebaseRequestAuth.get(req);
+      if (fbAuth?.uid) userCloudHydrationCache.delete(fbAuth.uid);
+    }
+    if (!user) return;
+    userCloudHydrationCache.delete(user.id);
+    const mappedUid = userFirebaseUidByEmail.get(canonicalizeEmail(user.email));
+    if (mappedUid) userCloudHydrationCache.delete(mappedUid);
+  }
+
   async function persistTradeMutationToCloudIfVerified(
     req: express.Request,
     user: StoredUser | null,
     _newlyClosedDemo: readonly ClosedTrade[] = [],
     newlyClosedLive: readonly ClosedTrade[] = [],
-    awaitInForeground = isServerless || newlyClosedLive.length > 0
+    awaitInForeground = isServerless || newlyClosedLive.length > 0,
+    options?: { skipPendingTradesOverwrite?: boolean }
   ): Promise<void> {
     if (!user) return;
     const auth = verifiedFirebaseRequestAuth.get(req);
@@ -1773,7 +1788,9 @@ export async function createBrokerApp(
         country: user.country,
         activeMode: user.account.activeMode,
         demoBalance: user.account.demo.balance,
-        pendingLiveTrades: user.account.live.activeTrades,
+        ...(options?.skipPendingTradesOverwrite && newlyClosedLive.length === 0
+          ? {}
+          : { pendingLiveTrades: user.account.live.activeTrades }),
         depositedMethodIds,
         ledgerUpdatedAt: user.account.ledgerUpdatedAt ?? Date.now(),
         lastSeenAt: Date.now(),
@@ -2290,15 +2307,28 @@ export async function createBrokerApp(
   app.get('/api/auth/me', async (req, res) => {
     maybeLazyStepMarkets();
     if (isServerSupabaseConfigured()) {
-      await Promise.all([
-        hydratePlatformFromCloud(),
-        hydrateAuthenticatedUserFromHeaders(req),
-      ]);
+      // Hydrate platform first so a cached platform snapshot never overwrites fresh user balance/trades.
+      await hydratePlatformFromCloud();
+      await hydrateAuthenticatedUserFromHeaders(req, true);
     } else {
       await hydrateAuthenticatedUserFromHeaders(req);
     }
     const ctx = getActiveAccountContext(req);
-    await settleExpiredTradesForAccount(ctx.account, ctx.persist, undefined, ctx.user?.id);
+    const settled = await settleExpiredTradesForAccount(
+      ctx.account,
+      ctx.persist,
+      undefined,
+      ctx.user?.id
+    );
+    if (settled.newlyClosedLive.length > 0) {
+      invalidateUserCloudHydrationCache(ctx.user, req);
+      await persistTradeMutationToCloudIfVerified(
+        req,
+        ctx.user,
+        [],
+        settled.newlyClosedLive
+      );
+    }
     if (ctx.user) {
       await syncUserKycFromCloudIfNeeded(ctx.user, false);
     }
@@ -3308,10 +3338,9 @@ export async function createBrokerApp(
 
   app.get('/api/state', async (req, res) => {
     maybeLazyStepMarkets();
-    await Promise.all([
-      hydratePlatformFromCloud(),
-      hydrateAuthenticatedUserFromHeaders(req),
-    ]);
+    // Hydrate platform first so a cached platform snapshot never overwrites fresh user balance/trades.
+    await hydratePlatformFromCloud();
+    await hydrateAuthenticatedUserFromHeaders(req);
     const ctx = getActiveAccountContext(req);
     if (!ctx.user && store.pendingDemoTrade) {
       store.pendingDemoTrade = false;
@@ -3345,6 +3374,7 @@ export async function createBrokerApp(
       ctx.user?.id
     );
     if (settled.newlyClosedLive.length > 0) {
+      invalidateUserCloudHydrationCache(ctx.user, req);
       await persistTradeMutationToCloudIfVerified(
         req,
         ctx.user,
@@ -4208,14 +4238,17 @@ export async function createBrokerApp(
       }
     }
     ctx.persist();
-    const fbAuthTrade = verifiedFirebaseRequestAuth.get(req);
-    if (fbAuthTrade) userCloudHydrationCache.delete(fbAuthTrade.uid);
+    invalidateUserCloudHydrationCache(ctx.user, req);
     if (ctx.account.activeMode === 'LIVE' || settled.newlyClosedLive.length > 0) {
+      // openLiveTradeInSupabaseRest already appended this trade atomically inside Postgres FOR UPDATE;
+      // avoid overwriting pending_live_trades with a potentially stale Lambda-local array on rapid bursts.
       await persistTradeMutationToCloudIfVerified(
         req,
         ctx.user,
         [],
-        settled.newlyClosedLive
+        settled.newlyClosedLive,
+        undefined,
+        { skipPendingTradesOverwrite: ctx.account.activeMode === 'LIVE' }
       );
     }
     if (ctx.account.activeMode === 'LIVE') {
@@ -4333,8 +4366,7 @@ export async function createBrokerApp(
         ctx.persist();
       }
     }
-    const fbAuthSettle = verifiedFirebaseRequestAuth.get(req);
-    if (fbAuthSettle) userCloudHydrationCache.delete(fbAuthSettle.uid);
+    invalidateUserCloudHydrationCache(ctx.user, req);
     if (settled.newlyClosedLive.length > 0) {
       await persistTradeMutationToCloudIfVerified(
         req,

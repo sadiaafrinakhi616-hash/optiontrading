@@ -1535,11 +1535,37 @@ export default function App() {
               demoBalance: resolvedLiveModeDemo,
             };
           }
+          const closedIds = new Set(nextClosed.map((t) => t.id));
+          for (const sid of settledTradeIdsRef.current) closedIds.add(sid);
+          const mergedIncomingActive = Array.isArray(data.activeTrades) ? data.activeTrades : prev.activeTrades;
+          const activeTradesBase = (() => {
+            if (!allowMerge || pendingCloudOpenIdsRef.current.size === 0) {
+              return mergedIncomingActive;
+            }
+            const byId = new Map<string, ActiveTrade>();
+            const nowGuardMs = Date.now() + clockOffsetMsRef.current;
+            for (const t of mergedIncomingActive) {
+              if (!closedIds.has(t.id) && !failedOpenTradeIdsRef.current.has(t.id)) {
+                byId.set(t.id, t);
+              }
+            }
+            for (const t of prev.activeTrades) {
+              if (
+                !byId.has(t.id) &&
+                !closedIds.has(t.id) &&
+                !failedOpenTradeIdsRef.current.has(t.id) &&
+                t.expiresAt > nowGuardMs - 5_000
+              ) {
+                byId.set(t.id, t);
+              }
+            }
+            return Array.from(byId.values()).sort((a, b) => b.openedAt - a.openedAt);
+          })();
           const baseMerged: AccountState = {
             ...data,
             accountMode: 'LIVE',
             demoBalance: resolvedLiveModeDemo,
-            activeTrades: Array.isArray(data.activeTrades) ? data.activeTrades : prev.activeTrades,
+            activeTrades: activeTradesBase,
             closedTrades: nextClosed,
             transactions: nextTransactions,
             leaderboard: Array.isArray(nextLeaderboard) ? nextLeaderboard : [],
@@ -1549,8 +1575,6 @@ export default function App() {
             pendingEntries,
             cloudCommittedOpenIdsRef.current
           );
-          const closedIds = new Set(nextClosed.map((t) => t.id));
-          for (const sid of settledTradeIdsRef.current) closedIds.add(sid);
           if (closedIds.size > 0) {
             reconciled.activeTrades = reconciled.activeTrades.filter((t) => !closedIds.has(t.id));
           }
@@ -6754,12 +6778,20 @@ export default function App() {
               }
 
               if (parsed.data?.state) {
+                const isLastPendingOpenNow = pendingCloudOpenIdsRef.current.size === 0;
+                const noSettlementInFlight =
+                  pendingCloudSettlementIdsRef.current.size === 0 && !settlingRef.current;
+                const stateUpdatedAt = parsed.data.state.ledgerUpdatedAt ?? 0;
+                const isFreshState =
+                  stateUpdatedAt === 0 || stateUpdatedAt >= ledgerUpdatedAtRef.current;
                 if (getSupabaseConfig().configured && !supabaseDirectReadBlockedRef.current) {
                   applyServerMetadataOnly(parsed.data.state);
-                } else {
+                } else if (isLastPendingOpenNow && noSettlementInFlight && isFreshState) {
                   applyAccountState(parsed.data.state, {
                     authoritativeMutation: true,
                   });
+                } else {
+                  applyServerMetadataOnly(parsed.data.state);
                 }
               }
             } catch {
@@ -6796,10 +6828,14 @@ export default function App() {
             }
           };
 
-          if (cloudOpenSucceeded) {
-            serverTradeMirrorQueueRef.current = serverTradeMirrorQueueRef.current
+          if (cloudOpenSucceeded || mode === 'LIVE') {
+            const queued = serverTradeMirrorQueueRef.current
               .catch(() => undefined)
               .then(mirrorToBackend);
+            serverTradeMirrorQueueRef.current = queued;
+            if (!cloudOpenSucceeded) {
+              await queued;
+            }
             return;
           }
 
