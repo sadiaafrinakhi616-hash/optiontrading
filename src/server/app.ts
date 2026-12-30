@@ -877,11 +877,22 @@ export async function createBrokerApp(
         grossLoss24h: netProfit < 0 ? Math.abs(netProfit) : 0,
       };
     });
-    const winners = patchedEntries
+    const patchedCurrentUser = patchedEntries.find(
+      (e) => e.isCurrentUser && e.tradesCount > 0 && e.netProfit > 0
+    );
+    const patchedCurrentName = patchedCurrentUser
+      ? patchedCurrentUser.traderName.trim().toLowerCase()
+      : '';
+    const dedupedPatchedEntries = patchedCurrentUser
+      ? patchedEntries.filter(
+          (e) => e.isCurrentUser || Boolean(e.uid) || e.traderName.trim().toLowerCase() !== patchedCurrentName
+        )
+      : patchedEntries;
+    const winners = dedupedPatchedEntries
       .filter((e) => e.tradesCount > 0 && e.netProfit > 0)
       .sort(compareLeaderboardEntries)
       .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
-    const others = patchedEntries
+    const others = dedupedPatchedEntries
       .filter((e) => !(e.tradesCount > 0 && e.netProfit > 0))
       .sort(compareLeaderboardEntries)
       .map((entry) => ({ ...entry, rank: 0 }));
