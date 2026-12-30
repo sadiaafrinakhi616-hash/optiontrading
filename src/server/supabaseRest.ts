@@ -2469,7 +2469,15 @@ export async function openLiveTradeInSupabaseRest(params: {
         break;
       }
     }
-    if (!res || !res.ok) return { ok: false, reason: 'UNAVAILABLE' };
+    if (!res || !res.ok) {
+      if (res) {
+        const detail = await formatSupabaseRestError(res, 'open_live_trade_atomic failed');
+        console.warn(`[supabaseRest] ${detail}`);
+      } else {
+        console.warn('[supabaseRest] open_live_trade_atomic failed: no response');
+      }
+      return { ok: false, reason: 'UNAVAILABLE' };
+    }
 
     const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (!data) return { ok: false, reason: 'UNAVAILABLE' };

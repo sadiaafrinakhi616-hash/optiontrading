@@ -4947,7 +4947,30 @@ export default function App() {
             > = [];
             let failedCount = 0;
 
-            if (job.effectiveCloudUid) {
+            const canUseBackendForSettle = !staticHostDetectedRef.current || hasExternalApiBase();
+            const bypassDirectBrowserSettle =
+              canUseBackendForSettle && supabaseDirectReadBlockedRef.current;
+
+            if (bypassDirectBrowserSettle) {
+              for (const trade of job.expiredTrades) {
+                const ownOpenPromise = inFlightOpenPromisesRef.current.get(trade.id);
+                if (ownOpenPromise) {
+                  await ownOpenPromise.catch(() => false);
+                }
+                if (failedOpenTradeIdsRef.current.has(trade.id)) {
+                  removePendingCloudTradeSync({
+                    userId: job.curUser?.id ?? job.effectiveCloudUid,
+                    email: job.activeEmail,
+                    tradeId: trade.id,
+                  });
+                  pendingCloudSettlementIdsRef.current.delete(trade.id);
+                  deductedLiveTradeIdsRef.current.delete(trade.id);
+                  uncloudedOpenTradeIdsRef.current.delete(trade.id);
+                }
+              }
+            }
+
+            if (job.effectiveCloudUid && !bypassDirectBrowserSettle) {
               const knownResolvedUid = quotexUserRef.current?.uid || undefined;
               const settleItems = job.expiredTrades.map((trade, idx) => ({ trade, idx }));
               const outcomes = await runWithBoundedConcurrency(
@@ -5218,7 +5241,7 @@ export default function App() {
                 job.optimisticOutputs.length > 0
                   ? job.optimisticOutputs[job.optimisticOutputs.length - 1]
                   : null;
-              const authoritativeUserSnapshot = lastSettledOut?.nextUser ?? lastOptOut?.nextUser;
+              const authoritativeUserSnapshot = lastSettledOut?.nextUser ?? (bypassDirectBrowserSettle ? undefined : lastOptOut?.nextUser);
               const settleBody = JSON.stringify({
                 prices: { ...job.currentPrices, ...job.resolvedSymbolPrices },
                 settledTrades: job.optimisticOutputs.map((s) => ({
@@ -5249,12 +5272,36 @@ export default function App() {
               });
               const parsed = await parseApiResponse<AccountState>(res, 'Failed to settle trades.');
               if (parsed.ok && parsed.data) {
+                if (bypassDirectBrowserSettle) {
+                  for (const trade of job.expiredTrades) {
+                    removePendingCloudTradeSync({
+                      userId: job.curUser?.id ?? job.effectiveCloudUid,
+                      email: job.activeEmail,
+                      tradeId: trade.id,
+                    });
+                    confirmedCloudSettledIdsRef.current.add(trade.id);
+                    pendingCloudSettlementIdsRef.current.delete(trade.id);
+                    deductedLiveTradeIdsRef.current.delete(trade.id);
+                    uncloudedOpenTradeIdsRef.current.delete(trade.id);
+                  }
+                  if (typeof parsed.data.ledgerUpdatedAt === 'number' && parsed.data.ledgerUpdatedAt > 0) {
+                    lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+                      lastConfirmedCloudUpdatedAtMsRef.current,
+                      parsed.data.ledgerUpdatedAt
+                    );
+                    ledgerUpdatedAtRef.current = Math.max(
+                      ledgerUpdatedAtRef.current,
+                      parsed.data.ledgerUpdatedAt
+                    );
+                  }
+                  lastLocalLiveSettleAtRef.current = 0;
+                }
                 if (getSupabaseConfig().configured && !supabaseDirectReadBlockedRef.current) {
                   applyServerMetadataOnly(parsed.data);
                 } else {
                   applyAccountState(parsed.data, {
                     authoritativeMutation: true,
-                    preserveLocalLiveBalance: true,
+                    preserveLocalLiveBalance: !bypassDirectBrowserSettle,
                     preserveLocalClosedTrades: true,
                   });
                 }
@@ -6294,7 +6341,11 @@ export default function App() {
           let cloudOpenBalanceAfter: number | undefined;
           let cloudOpenUpdatedAt: number | undefined;
 
-          if (effectiveCloudUid) {
+          const canUseBackendForOpen = !(staticHostDetectedRef.current && !hasExternalApiBase());
+          const bypassDirectBrowserOpen =
+            canUseBackendForOpen && supabaseDirectReadBlockedRef.current;
+
+          if (effectiveCloudUid && !bypassDirectBrowserOpen) {
             try {
               const tradeEmail = currentUserRef.current?.email || activeFb?.email || undefined;
               const tradeDisplayName = currentUserRef.current?.fullName || activeFb?.displayName || 'Trader';
@@ -6508,7 +6559,7 @@ export default function App() {
                     return nextState;
                   });
                 }
-              } else if (openRes.reason === 'INSUFFICIENT_BALANCE' || getSupabaseConfig().configured) {
+              } else if (openRes.reason === 'INSUFFICIENT_BALANCE' || !canUseBackendForOpen) {
                 pendingOptimisticTradesRef.current.delete(localTrade.id);
                 deductedLiveTradeIdsRef.current.delete(localTrade.id);
                 uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
@@ -6556,6 +6607,11 @@ export default function App() {
                 showToast('error', errMsg);
                 return;
               } else {
+                // Direct browser RPC was blocked (e.g. RLS on anon key) or unavailable;
+                // fall through to POST /api/trades so the server opens the trade via service_role.
+                if (openRes.rlsBlocked) {
+                  supabaseDirectReadBlockedRef.current = true;
+                }
                 uncloudedOpenTradeIdsRef.current.add(localTrade.id);
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
                 if (pendingCloudOpenIdsRef.current.size === 0) {
@@ -6563,7 +6619,7 @@ export default function App() {
                 }
               }
             } catch {
-              if (getSupabaseConfig().configured) {
+              if (!canUseBackendForOpen && getSupabaseConfig().configured) {
                 pendingOptimisticTradesRef.current.delete(localTrade.id);
                 deductedLiveTradeIdsRef.current.delete(localTrade.id);
                 pendingCloudOpenIdsRef.current.delete(localTrade.id);
@@ -6645,6 +6701,13 @@ export default function App() {
 
               if (!parsed.ok) {
                 if (!cloudOpenSucceeded) {
+                  deductedLiveTradeIdsRef.current.delete(localTrade.id);
+                  uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
+                  pendingCloudOpenIdsRef.current.delete(localTrade.id);
+                  failedOpenTradeIdsRef.current.add(localTrade.id);
+                  if (pendingCloudOpenIdsRef.current.size === 0) {
+                    lastLocalLiveOpenAtRef.current = 0;
+                  }
                   setAccount((prev) => {
                     const rolledBack = rollbackOptimisticTradeFromState(
                       prev,
@@ -6662,13 +6725,36 @@ export default function App() {
                     }
                     return rolledBack;
                   });
-                  setTradeError(parsed.error ?? 'Failed to execute trade.');
+                  const errMsg = parsed.error ?? 'Failed to execute trade.';
+                  setTradeError(errMsg);
+                  showToast('error', errMsg);
                 }
                 return;
               }
 
+              if (!cloudOpenSucceeded && mode === 'LIVE') {
+                deductedLiveTradeIdsRef.current.add(localTrade.id);
+                cloudCommittedOpenIdsRef.current.add(localTrade.id);
+                uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
+                pendingCloudOpenIdsRef.current.delete(localTrade.id);
+                if (pendingCloudOpenIdsRef.current.size === 0) {
+                  lastLocalLiveOpenAtRef.current = 0;
+                }
+                const serverUpdatedAt = parsed.data?.state?.ledgerUpdatedAt;
+                if (typeof serverUpdatedAt === 'number' && serverUpdatedAt > 0) {
+                  lastConfirmedCloudUpdatedAtMsRef.current = Math.max(
+                    lastConfirmedCloudUpdatedAtMsRef.current,
+                    serverUpdatedAt
+                  );
+                  ledgerUpdatedAtRef.current = Math.max(
+                    ledgerUpdatedAtRef.current,
+                    serverUpdatedAt
+                  );
+                }
+              }
+
               if (parsed.data?.state) {
-                if (getSupabaseConfig().configured) {
+                if (getSupabaseConfig().configured && !supabaseDirectReadBlockedRef.current) {
                   applyServerMetadataOnly(parsed.data.state);
                 } else {
                   applyAccountState(parsed.data.state, {
@@ -6679,6 +6765,13 @@ export default function App() {
             } catch {
               pendingOptimisticTradesRef.current.delete(localTrade.id);
               if (!cloudOpenSucceeded) {
+                deductedLiveTradeIdsRef.current.delete(localTrade.id);
+                uncloudedOpenTradeIdsRef.current.delete(localTrade.id);
+                pendingCloudOpenIdsRef.current.delete(localTrade.id);
+                failedOpenTradeIdsRef.current.add(localTrade.id);
+                if (pendingCloudOpenIdsRef.current.size === 0) {
+                  lastLocalLiveOpenAtRef.current = 0;
+                }
                 setAccount((prev) => {
                   const rolledBack = rollbackOptimisticTradeFromState(
                     prev,
@@ -6696,7 +6789,9 @@ export default function App() {
                   }
                   return rolledBack;
                 });
-                setTradeError('Network error executing trade. Please try again.');
+                const errMsg = 'Network error executing trade. Please try again.';
+                setTradeError(errMsg);
+                showToast('error', errMsg);
               }
             }
           };

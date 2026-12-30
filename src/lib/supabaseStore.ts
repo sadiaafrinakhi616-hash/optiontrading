@@ -107,6 +107,8 @@ export type OpenLiveTradeSupabaseResult =
       ok: false;
       reason: 'INSUFFICIENT_BALANCE' | 'UNAVAILABLE';
       currentBalance: number;
+      errorCode?: string;
+      rlsBlocked?: boolean;
     };
 
 let channelCounter = 0;
@@ -1093,16 +1095,30 @@ export async function openLiveTradeInSupabase(params: {
       const nonRetryable =
         errCode === '23514' ||
         errCode === '22P02' ||
+        errCode === '42501' ||
         errMsg.includes('permission denied') ||
+        errMsg.includes('row-level security') ||
         errMsg.includes('invalid input syntax');
       if (nonRetryable) break;
     }
 
     if (error || !data || typeof data !== 'object') {
+      const errCode = error?.code || '';
+      const errMsg = (error?.message || '').toLowerCase();
+      const rlsBlocked =
+        errCode === '42501' ||
+        errMsg.includes('permission denied') ||
+        errMsg.includes('row-level security');
       if (error) {
         console.warn('[supabaseStore] open_live_trade_atomic RPC failed:', error.code, error.message);
       }
-      return { ok: false, reason: 'UNAVAILABLE', currentBalance: 0 };
+      return {
+        ok: false,
+        reason: 'UNAVAILABLE',
+        currentBalance: 0,
+        ...(errCode ? { errorCode: errCode } : {}),
+        ...(rlsBlocked ? { rlsBlocked: true } : {}),
+      };
     }
 
     const res = data as Record<string, unknown>;
