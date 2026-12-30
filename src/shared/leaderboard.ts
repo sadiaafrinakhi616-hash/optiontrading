@@ -522,7 +522,8 @@ function adminCustomEntriesToSummaries(
 
 export function applyAdminLeaderboardSettingsToSummaries(
   automaticSummaries: Omit<LeaderboardEntry, 'rank'>[],
-  adminLeaderboardSettings?: AdminLeaderboardSettings | null
+  adminLeaderboardSettings?: AdminLeaderboardSettings | null,
+  currentUserAliases?: Iterable<string>
 ): Omit<LeaderboardEntry, 'rank'>[] {
   if (!adminLeaderboardSettings || !adminLeaderboardSettings.enabled) {
     return automaticSummaries;
@@ -541,16 +542,69 @@ export function applyAdminLeaderboardSettingsToSummaries(
     return normalized.mergeWithAutomatic ? automaticSummaries : automaticSummaries.filter((s) => s.isCurrentUser);
   }
 
-  const customNames = new Set(customSummaries.map((c) => c.traderName.trim().toLowerCase()));
-  if (!normalized.mergeWithAutomatic) {
-    const currentUser = automaticSummaries.find((s) => s.isCurrentUser);
-    return currentUser ? [...customSummaries, currentUser] : customSummaries;
+  const currentUser = automaticSummaries.find((s) => s.isCurrentUser);
+  const currentUserIsRanked = Boolean(
+    currentUser && currentUser.tradesCount > 0 && currentUser.netProfit > 0
+  );
+  const currentUserMatchNames = new Set<string>();
+  if (currentUserIsRanked && currentUser) {
+    const selfName = currentUser.traderName.trim().toLowerCase();
+    if (selfName) currentUserMatchNames.add(selfName);
+    if (currentUserAliases) {
+      for (const alias of currentUserAliases) {
+        const cleaned = alias?.trim().toLowerCase();
+        if (cleaned) currentUserMatchNames.add(cleaned);
+      }
+    }
   }
 
-  const filteredAuto = automaticSummaries.filter(
-    (s) => s.isCurrentUser || !customNames.has(s.traderName.trim().toLowerCase())
-  );
-  return [...customSummaries, ...filteredAuto];
+  if (!normalized.mergeWithAutomatic) {
+    const dedupedCustom = currentUserIsRanked
+      ? customSummaries.filter((c) => !currentUserMatchNames.has(c.traderName.trim().toLowerCase()))
+      : customSummaries;
+    return currentUser ? [...dedupedCustom, currentUser] : dedupedCustom;
+  }
+
+  // Track highest real automatic profit per trader name so a real user who beats a custom row
+  // replaces it cleanly everywhere instead of appearing twice or getting stuck at an old profit.
+  const maxAutoProfitByName = new Map<string, number>();
+  for (const s of automaticSummaries) {
+    if (s.isCurrentUser) continue;
+    if (s.tradesCount <= 0 || s.netProfit <= 0) continue;
+    const nameKey = s.traderName.trim().toLowerCase();
+    const prev = maxAutoProfitByName.get(nameKey);
+    if (prev === undefined || s.netProfit > prev) {
+      maxAutoProfitByName.set(nameKey, s.netProfit);
+    }
+  }
+
+  const customProfitByName = new Map<string, number>();
+  const keptCustom = customSummaries.filter((c) => {
+    const nameKey = c.traderName.trim().toLowerCase();
+    if (currentUserIsRanked && currentUserMatchNames.has(nameKey)) {
+      return false;
+    }
+    const maxAuto = maxAutoProfitByName.get(nameKey);
+    if (maxAuto !== undefined && maxAuto > c.netProfit + 0.0001) {
+      return false;
+    }
+    const prevCustom = customProfitByName.get(nameKey);
+    if (prevCustom === undefined || c.netProfit > prevCustom) {
+      customProfitByName.set(nameKey, c.netProfit);
+    }
+    return true;
+  });
+
+  const filteredAuto = automaticSummaries.filter((s) => {
+    if (s.isCurrentUser) return true;
+    const nameKey = s.traderName.trim().toLowerCase();
+    const keptCustomProfit = customProfitByName.get(nameKey);
+    if (keptCustomProfit === undefined) return true;
+    // Drop the duplicate auto entry when a higher-or-equal custom entry with the same name is kept.
+    return s.netProfit > keptCustomProfit + 0.0001;
+  });
+
+  return [...keptCustom, ...filteredAuto];
 }
 
 /**
@@ -620,7 +674,11 @@ export function buildLiveDailyLeaderboard(
     });
   }
 
-  const combined = applyAdminLeaderboardSettingsToSummaries(realSummaries, adminLeaderboardSettings);
+  const combined = applyAdminLeaderboardSettingsToSummaries(
+    realSummaries,
+    adminLeaderboardSettings,
+    currentUserNames
+  );
 
   return {
     entries: sortAndRankLeaderboardSummaries(combined),
@@ -644,6 +702,13 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
   liveClosedTrades: readonly ClosedTrade[];
   nowMs?: number;
   adminLeaderboardSettings?: AdminLeaderboardSettings | null;
+  currentUserStatsOverride?: {
+    tradesCount: number;
+    winRate: number;
+    netProfit: number;
+    grossProfit24h: number;
+    grossLoss24h: number;
+  } | null;
 }): LeaderboardEntry[] {
   const nowMs = params.nowMs ?? Date.now();
   const bounds = getLeaderboardWindowBounds(nowMs);
@@ -657,7 +722,7 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
     }
   }
 
-  const currentSummary = summarizeLiveParticipant(
+  const baseCurrentSummary = summarizeLiveParticipant(
     {
       id: params.userId || 'current-user',
       traderName: label,
@@ -668,6 +733,16 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
     },
     bounds
   );
+  const currentSummary = params.currentUserStatsOverride
+    ? {
+        ...baseCurrentSummary,
+        tradesCount: params.currentUserStatsOverride.tradesCount,
+        winRate: params.currentUserStatsOverride.winRate,
+        netProfit: params.currentUserStatsOverride.netProfit,
+        grossProfit24h: params.currentUserStatsOverride.grossProfit24h,
+        grossLoss24h: params.currentUserStatsOverride.grossLoss24h,
+      }
+    : baseCurrentSummary;
 
   const currentUserId = params.userId?.trim() || '';
   const otherEntries: Omit<LeaderboardEntry, 'rank'>[] = [];
@@ -694,7 +769,8 @@ export function reconcileCurrentUserLeaderboardEntries(params: {
 
   const merged = applyAdminLeaderboardSettingsToSummaries(
     [currentSummary, ...otherEntries],
-    params.adminLeaderboardSettings
+    params.adminLeaderboardSettings,
+    aliasSet
   );
   return sortAndRankLeaderboardSummaries(merged);
 }

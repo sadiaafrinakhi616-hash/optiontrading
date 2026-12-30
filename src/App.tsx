@@ -8068,7 +8068,7 @@ export default function App() {
     });
 
     if (authSummary.source !== 'LOCAL_TRADES') {
-      const base = reconcileCurrentUserLeaderboardEntries({
+      return reconcileCurrentUserLeaderboardEntries({
         entries: combinedOtherEntries,
         userId: user?.id || activeUid || 'current-user',
         traderName: activeTraderName,
@@ -8078,28 +8078,14 @@ export default function App() {
         liveClosedTrades: [],
         nowMs: adjustedNowMs,
         adminLeaderboardSettings: leaderboardSettings,
+        currentUserStatsOverride: {
+          tradesCount: authSummary.tradesCount,
+          winRate: authSummary.winRate,
+          netProfit: authSummary.netProfit,
+          grossProfit24h: authSummary.grossProfit24h,
+          grossLoss24h: authSummary.grossLoss24h,
+        },
       });
-      const replaced = base.map((entry) =>
-        entry.isCurrentUser
-          ? {
-              ...entry,
-              tradesCount: authSummary.tradesCount,
-              winRate: authSummary.winRate,
-              netProfit: authSummary.netProfit,
-              grossProfit24h: authSummary.grossProfit24h,
-              grossLoss24h: authSummary.grossLoss24h,
-            }
-          : entry
-      );
-      const winners = replaced
-        .filter((e) => e.tradesCount > 0 && e.netProfit > 0)
-        .sort(compareLeaderboardEntries)
-        .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
-      const others = replaced
-        .filter((e) => !(e.tradesCount > 0 && e.netProfit > 0))
-        .sort(compareLeaderboardEntries)
-        .map((entry) => ({ ...entry, rank: 0 }));
-      return [...winners, ...others];
     }
 
     return reconcileCurrentUserLeaderboardEntries({

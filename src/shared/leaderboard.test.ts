@@ -759,3 +759,104 @@ test('buildLiveDailyLeaderboard produces identical order regardless of tied row 
   assert.deepEqual(order3, order1);
 });
 
+test('custom admin entry matching active user never duplicates #4/#5 or pushes #15 off the board', () => {
+  const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+  const dayKey = new Date(now).toISOString().slice(0, 10);
+  const adminSettings = {
+    enabled: true,
+    mergeWithAutomatic: true,
+    maxDisplayCount: 15,
+    updatedAt: now,
+    customEntries: [
+      { id: 'c1', traderName: 'Leader1', country: 'US', netProfit: 10000 },
+      { id: 'c2', traderName: 'Leader2', country: 'AE', netProfit: 9000 },
+      { id: 'c3', traderName: 'michal', country: 'US', netProfit: 7230 },
+      { id: 'c4', traderName: 'shifatfx86', country: 'BD', netProfit: 3382 },
+      { id: 'c5', traderName: 'aisa', country: 'PK', netProfit: 2970 },
+      { id: 'c6', traderName: 'junayed islam', country: 'BD', netProfit: 2500 },
+      { id: 'c7', traderName: 'nur trader', country: 'BD', netProfit: 1220 },
+      { id: 'c8', traderName: 'Joy', country: 'AE', netProfit: 1200 },
+      { id: 'c9', traderName: 'mujahid', country: 'BD', netProfit: 872.9 },
+      { id: 'c10', traderName: 'Md rajib', country: 'BD', netProfit: 754 },
+      { id: 'c11', traderName: 'musa', country: 'BD', netProfit: 640 },
+      { id: 'c12', traderName: 'Shohag', country: 'US', netProfit: 530 },
+      { id: 'c13', traderName: 'shuvo', country: 'BD', netProfit: 399.59 },
+      { id: 'c14', traderName: 'juga', country: 'BR', netProfit: 300 },
+    ],
+  };
+
+  const cloudRows = [
+    { uid: 'u-shifat', dayKey, displayName: 'shifatfx86', country: 'BD', netProfitUsd: 3382, tradesCount: 12, winCount: 9, turnoverUsd: 2000 },
+    { uid: 'u-sifat', dayKey, displayName: 'Sifat', country: 'BD', netProfitUsd: 7.36, tradesCount: 3, winCount: 2, turnoverUsd: 100 },
+  ];
+
+  // View from BN Safik ($0)
+  const bnSafikView = buildLiveDailyLeaderboard(
+    [{ id: 'u-bn', traderName: 'BN Safik', country: 'BD', liveClosedTrades: [], isCurrentUser: true }],
+    now,
+    cloudRows,
+    adminSettings
+  ).entries.filter((e) => e.rank > 0);
+
+  // View from shifatfx86 (both via local trades AND via currentUserStatsOverride)
+  const shifatLocalView = reconcileCurrentUserLeaderboardEntries({
+    entries: bnSafikView,
+    userId: 'u-shifat',
+    traderName: 'shifatfx86',
+    country: 'BD',
+    liveClosedTrades: [makeClosedTrade({ id: 't1', settledAt: now - 5000, profitLoss: 3382 })],
+    nowMs: now,
+    adminLeaderboardSettings: adminSettings,
+  }).filter((e) => e.rank > 0);
+
+  const shifatOverrideView = reconcileCurrentUserLeaderboardEntries({
+    entries: bnSafikView,
+    userId: 'u-shifat',
+    traderName: 'shifatfx86',
+    country: 'BD',
+    liveClosedTrades: [],
+    nowMs: now,
+    adminLeaderboardSettings: adminSettings,
+    currentUserStatsOverride: {
+      tradesCount: 12,
+      winRate: 75,
+      netProfit: 3382,
+      grossProfit24h: 3382,
+      grossLoss24h: 0,
+    },
+  }).filter((e) => e.rank > 0);
+
+  for (const view of [bnSafikView, shifatLocalView, shifatOverrideView]) {
+    assert.equal(view.length, 15);
+    assert.equal(view.filter((e) => e.traderName === 'shifatfx86').length, 1);
+    assert.equal(view[3].traderName, 'shifatfx86');
+    assert.equal(view[3].rank, 4);
+    assert.equal(view[13].traderName, 'juga');
+    assert.equal(view[13].rank, 14);
+    assert.equal(view[14].traderName, 'Sifat');
+    assert.equal(view[14].rank, 15);
+  }
+  assert.equal(shifatLocalView[3].isCurrentUser, true);
+  assert.equal(shifatOverrideView[3].isCurrentUser, true);
+
+  // When real user shifatfx86 earns MORE than custom $3382, other accounts see the higher real profit once
+  const upgradedRows = [
+    { uid: 'u-shifat', dayKey, displayName: 'shifatfx86', country: 'BD', netProfitUsd: 4000, tradesCount: 15, winCount: 11, turnoverUsd: 2500 },
+    { uid: 'u-sifat', dayKey, displayName: 'Sifat', country: 'BD', netProfitUsd: 350, tradesCount: 10, winCount: 8, turnoverUsd: 500 },
+  ];
+  const upgradedView = buildLiveDailyLeaderboard(
+    [{ id: 'u-bn', traderName: 'BN Safik', country: 'BD', liveClosedTrades: [], isCurrentUser: true }],
+    now,
+    upgradedRows,
+    adminSettings
+  ).entries.filter((e) => e.rank > 0);
+
+  assert.equal(upgradedView.length, 15);
+  assert.equal(upgradedView.filter((e) => e.traderName === 'shifatfx86').length, 1);
+  assert.equal(upgradedView[3].netProfit, 4000);
+  // Sifat (+$350) beat juga (+$300), so Sifat moves to #14 and juga to #15
+  assert.equal(upgradedView[13].traderName, 'Sifat');
+  assert.equal(upgradedView[14].traderName, 'juga');
+});
+
+
