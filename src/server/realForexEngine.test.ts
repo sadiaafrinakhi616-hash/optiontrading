@@ -286,3 +286,51 @@ test('reconcileRealBarPair seamlessly replaces provisional volume:0 rollover can
   assert.deepEqual(res.candles[1], realCur);
   assert.equal(hasSuspiciousRolloverGap(res.candles), false);
 });
+
+test('repairAndNormalizeRealCandles preserves real long upper/lower rejection wicks and latestBarHint never shrinks them', () => {
+  const nowSec = 1798744000;
+  const raw: Candle[] = [
+    {
+      time: nowSec - 120,
+      open: 1.26720,
+      high: 1.26810, // +9 pip real upper rejection wick
+      low: 1.26715,
+      close: 1.26724,
+      volume: 95,
+    },
+    {
+      time: nowSec - 60,
+      open: 1.26724,
+      high: 1.26728,
+      low: 1.26630, // -9.4 pip real lower rejection wick
+      close: 1.26726,
+      volume: 110,
+    },
+    {
+      time: nowSec,
+      open: 1.26726,
+      high: 1.26765,
+      low: 1.26705,
+      close: 1.26735,
+      volume: 55,
+    },
+  ];
+
+  // Pass a narrower delayed scanner hint for the forming candle
+  const delayedHint = {
+    open: 1.26726,
+    high: 1.26740, // narrower than live 1.26765
+    low: 1.26720,  // narrower than live 1.26705
+    close: 1.26732,
+  };
+
+  const out = repairAndNormalizeRealCandles(raw, 60, 5, 'GBPUSD', 1.26735, nowSec, delayedHint);
+  assert.equal(out.length, 3);
+  assert.equal(out[0].high, 1.26810);
+  assert.equal(out[0].low, 1.26715);
+  assert.equal(out[1].high, 1.26728);
+  assert.equal(out[1].low, 1.26630);
+  assert.equal(out[2].high, 1.26765);
+  assert.equal(out[2].low, 1.26705);
+});
+

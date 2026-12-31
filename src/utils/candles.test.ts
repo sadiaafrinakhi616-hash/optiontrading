@@ -165,5 +165,46 @@ test('smoothRealMicroGapCandles snaps tiny spread micro-gaps to prevClose while 
   assert.equal(extended.low, 1.27192);
   assert.equal(extended.high, 1.27198);
   assert.equal(extended.close, 1.27197);
+
+  // 0.8-pip real upper wick must NOT be swallowed by open snapping to prevClose
+  const withRealWick = smoothRealMicroGapBar(1.26730, {
+    time: 1798643100,
+    open: 1.26722,
+    high: 1.26730,
+    low: 1.26720,
+    close: 1.26724,
+  });
+  assert.equal(withRealWick.open, 1.26722);
+  assert.equal(withRealWick.high, 1.26730);
 });
 
+test('reconcileRealBarPair never shrinks already-printed real wicks on same-bucket updates', () => {
+  const tPrev = 1798743940;
+  const tCur = 1798744000;
+  const existing: Candle[] = [
+    { time: tPrev, open: 1.26720, high: 1.26765, low: 1.26712, close: 1.26730, volume: 80 },
+    { time: tCur, open: 1.26730, high: 1.26780, low: 1.26705, close: 1.26745, volume: 50 },
+  ];
+
+  // Delayed packet with narrower wicks and lower volume must be ignored cleanly
+  const staleRes = reconcileRealBarPair(
+    existing,
+    { time: tPrev, open: 1.26720, high: 1.26740, low: 1.26718, close: 1.26726, volume: 60 },
+    { time: tCur, open: 1.26730, high: 1.26755, low: 1.26722, close: 1.26738, volume: 35 }
+  );
+  assert.equal(staleRes.changed, false);
+  assert.deepEqual(staleRes.candles, existing);
+
+  // Fresher higher-volume update with narrower high still preserves the printed upper wick
+  const fresherRes = reconcileRealBarPair(
+    existing,
+    { time: tPrev, open: 1.26720, high: 1.26750, low: 1.26700, close: 1.26731, volume: 95 },
+    { time: tCur, open: 1.26730, high: 1.26760, low: 1.26700, close: 1.26742, volume: 70 }
+  );
+  assert.equal(fresherRes.changed, true);
+  assert.equal(fresherRes.candles[0].high, 1.26765);
+  assert.equal(fresherRes.candles[0].low, 1.26700);
+  assert.equal(fresherRes.candles[1].high, 1.26780);
+  assert.equal(fresherRes.candles[1].low, 1.26700);
+  assert.equal(fresherRes.candles[1].close, 1.26742);
+});

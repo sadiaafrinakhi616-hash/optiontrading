@@ -235,13 +235,39 @@ export function mergeExactRealOhlcBars(
     const rClose = roundToDecimals(raw.close, decimals);
     const rHigh = roundToDecimals(Math.max(rOpen, rClose, raw.high), decimals);
     const rLow = roundToDecimals(Math.min(rOpen, rClose, raw.low), decimals);
+    const prev = byTime.get(time);
+    const prevVol = prev?.volume ?? 0;
+    const incomingVol = Number.isFinite(raw.volume) && (raw.volume ?? 0) >= 0 ? Math.round(raw.volume ?? 0) : 0;
+    if (prev && prevVol > 0 && incomingVol > 0) {
+      if (incomingVol < prevVol) {
+        // Stale snapshot for the same candle: never revert close/volume or shrink real wicks.
+        byTime.set(time, {
+          time,
+          open: prev.open,
+          high: roundToDecimals(Math.max(prev.high, rHigh), decimals),
+          low: roundToDecimals(Math.min(prev.low, rLow), decimals),
+          close: prev.close,
+          volume: prevVol,
+        });
+        continue;
+      }
+      byTime.set(time, {
+        time,
+        open: rOpen,
+        high: roundToDecimals(Math.max(prev.high, rHigh), decimals),
+        low: roundToDecimals(Math.min(prev.low, rLow), decimals),
+        close: rClose,
+        volume: incomingVol,
+      });
+      continue;
+    }
     byTime.set(time, {
       time,
       open: rOpen,
       high: rHigh,
       low: rLow,
       close: rClose,
-      volume: Number.isFinite(raw.volume) && (raw.volume ?? 0) >= 0 ? Math.round(raw.volume ?? 0) : 0,
+      volume: incomingVol,
     });
   }
   const candles = Array.from(byTime.values())

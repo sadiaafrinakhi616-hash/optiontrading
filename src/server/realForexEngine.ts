@@ -820,22 +820,41 @@ export function repairAndNormalizeRealCandles(
       low = Math.min(open, close) - wd;
     }
 
-    const smoothed = smoothBarWicks(
-      open,
-      high,
-      low,
-      close,
-      typicalRange,
-      decimals,
-      `${symbol}:${bar.time}`
-    );
+    let rOpen: number;
+    let rClose: number;
+    let rHigh: number;
+    let rLow: number;
+    if (isFlatBar) {
+      const smoothed = smoothBarWicks(
+        open,
+        high,
+        low,
+        close,
+        typicalRange,
+        decimals,
+        `${symbol}:${bar.time}`
+      );
+      rOpen = smoothed.open;
+      rHigh = smoothed.high;
+      rLow = smoothed.low;
+      rClose = smoothed.close;
+    } else {
+      // Preserve real upper and lower wicks verbatim — never chop genuine rejection wicks.
+      rOpen = roundToDecimals(open, decimals);
+      rClose = roundToDecimals(close, decimals);
+      rHigh = roundToDecimals(Math.max(high, rOpen, rClose), decimals);
+      rLow = roundToDecimals(Math.min(low, rOpen, rClose), decimals);
+      if (rHigh <= rLow) {
+        rHigh = roundToDecimals(rHigh + oneTick, decimals);
+      }
+    }
 
     repaired.push({
       time: bar.time,
-      open: smoothed.open,
-      high: smoothed.high,
-      low: smoothed.low,
-      close: smoothed.close,
+      open: rOpen,
+      high: rHigh,
+      low: rLow,
+      close: rClose,
       volume:
         bar.volume && bar.volume > 0
           ? bar.volume
@@ -949,15 +968,15 @@ export function repairAndNormalizeRealCandles(
     const tail = trimmed[trimmed.length - 1];
     const hintIsNonFlat = latestBarHint.high > latestBarHint.low;
     const hintClose = roundToDecimals(latestBarHint.close, decimals);
-    if (hintIsNonFlat) {
+    if (hintIsNonFlat && Math.abs(hintClose - tail.close) / Math.max(tail.close, 1e-6) <= 0.01) {
       tail.open = roundToDecimals(latestBarHint.open, decimals);
       tail.close = hintClose;
       tail.high = roundToDecimals(
-        Math.max(latestBarHint.high, tail.open, tail.close),
+        Math.max(tail.high, latestBarHint.high, tail.open, tail.close),
         decimals
       );
       tail.low = roundToDecimals(
-        Math.min(latestBarHint.low, tail.open, tail.close),
+        Math.min(tail.low, latestBarHint.low, tail.open, tail.close),
         decimals
       );
     } else if (hintClose > 0 && Math.abs(hintClose - tail.close) / Math.max(tail.close, 1e-6) <= 0.01) {
@@ -2250,12 +2269,22 @@ export async function pollRealForexMarkets(
               const bucket = Math.floor(nowSec / tfSec) * tfSec;
               if (!tail || tail.time !== bucket) return;
               if (Math.abs(hint.close - tail.close) / Math.max(tail.close, 1e-6) > 0.01) return;
+              const hasLiveVol = (tail.volume ?? 0) > 0;
+              const mergedOpen = hasLiveVol ? tail.open : roundToDecimals(hint.open, decimals);
+              const mergedClose = tail.close > 0 ? tail.close : roundToDecimals(hint.close, decimals);
+              // Scanner hints can lag behind live ticks — only expand high/low wicks, never shrink them.
               const updated: Candle = {
                 time: bucket,
-                open: roundToDecimals(hint.open, decimals),
-                high: roundToDecimals(Math.max(hint.high, hint.open, hint.close), decimals),
-                low: roundToDecimals(Math.min(hint.low, hint.open, hint.close), decimals),
-                close: roundToDecimals(hint.close, decimals),
+                open: mergedOpen,
+                high: roundToDecimals(
+                  Math.max(tail.high, hint.high, mergedOpen, mergedClose),
+                  decimals
+                ),
+                low: roundToDecimals(
+                  Math.min(tail.low, hint.low, mergedOpen, mergedClose),
+                  decimals
+                ),
+                close: mergedClose,
                 volume: tail.volume ?? 0,
               };
               const next = arr.slice();

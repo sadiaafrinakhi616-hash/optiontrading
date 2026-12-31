@@ -299,18 +299,32 @@ export function reconcileRealBarPair(
       const incomingVol = prevBar.volume ?? 0;
       // Never let a quote-only fallback bar (volume: 0) overwrite an authoritative bar with real tick volume.
       if (!(existingVol > 0 && incomingVol === 0)) {
-        if (next === candles) next = candles.slice();
-        next[matchIdx] = {
+        const existingBar = next[matchIdx];
+        const preserveExistingWicks = existingVol > 0 && incomingVol > 0;
+        const isStalePacket = preserveExistingWicks && incomingVol < existingVol;
+        const mergedOpen = isStalePacket ? existingBar.open : prevBar.open;
+        const mergedClose = isStalePacket ? existingBar.close : prevBar.close;
+        const mergedHigh = preserveExistingWicks
+          ? Math.max(existingBar.high, prevBar.high, mergedOpen, mergedClose)
+          : Math.max(prevBar.high, prevBar.open, prevBar.close);
+        const mergedLow = preserveExistingWicks
+          ? Math.min(existingBar.low, prevBar.low, mergedOpen, mergedClose)
+          : Math.min(prevBar.low, prevBar.open, prevBar.close);
+        const mergedBar: Candle = {
           time: prevBar.time,
-          open: prevBar.open,
-          high: Math.max(prevBar.high, prevBar.open, prevBar.close),
-          low: Math.min(prevBar.low, prevBar.open, prevBar.close),
-          close: prevBar.close,
-          volume: prevBar.volume ?? next[matchIdx].volume,
+          open: mergedOpen,
+          high: mergedHigh,
+          low: mergedLow,
+          close: mergedClose,
+          volume: isStalePacket ? existingVol : (prevBar.volume ?? existingBar.volume),
         };
-        changed = true;
-        if (matchIdx < lastIdx) {
-          needsFullSync = true;
+        if (!barsOhlcEqual(existingBar, mergedBar)) {
+          if (next === candles) next = candles.slice();
+          next[matchIdx] = mergedBar;
+          changed = true;
+          if (matchIdx < lastIdx) {
+            needsFullSync = true;
+          }
         }
       }
     } else if (matchIdx < 0 && prevBar.time > next[lastIdx].time) {
@@ -336,16 +350,29 @@ export function reconcileRealBarPair(
     const incomingVol = currentBar.volume ?? 0;
     // Never let a stale volume:0 fallback overwrite an authoritative forming candle with real tick volume.
     if (!barsOhlcEqual(last, currentBar) && !(existingVol > 0 && incomingVol === 0)) {
-      if (next === candles) next = candles.slice();
-      next[next.length - 1] = {
+      const preserveExistingWicks = existingVol > 0 && incomingVol > 0;
+      const isStalePacket = preserveExistingWicks && incomingVol < existingVol;
+      const mergedOpen = isStalePacket ? last.open : currentBar.open;
+      const mergedClose = isStalePacket ? last.close : currentBar.close;
+      const mergedHigh = preserveExistingWicks
+        ? Math.max(last.high, currentBar.high, mergedOpen, mergedClose)
+        : Math.max(currentBar.high, currentBar.open, currentBar.close);
+      const mergedLow = preserveExistingWicks
+        ? Math.min(last.low, currentBar.low, mergedOpen, mergedClose)
+        : Math.min(currentBar.low, currentBar.open, currentBar.close);
+      const mergedBar: Candle = {
         time: currentBar.time,
-        open: currentBar.open,
-        high: Math.max(currentBar.high, currentBar.open, currentBar.close),
-        low: Math.min(currentBar.low, currentBar.open, currentBar.close),
-        close: currentBar.close,
-        volume: currentBar.volume ?? last.volume,
+        open: mergedOpen,
+        high: mergedHigh,
+        low: mergedLow,
+        close: mergedClose,
+        volume: isStalePacket ? existingVol : (currentBar.volume ?? last.volume),
       };
-      changed = true;
+      if (!barsOhlcEqual(last, mergedBar)) {
+        if (next === candles) next = candles.slice();
+        next[next.length - 1] = mergedBar;
+        changed = true;
+      }
     }
   } else if (isNewCandle) {
     if (next === candles) next = candles.slice();
@@ -564,11 +591,11 @@ export function mergeLiveTickIntoOtcCandles(params: {
 }
 
 /**
- * Maximum relative open-vs-prevClose difference (~1.5–2.3 pips on major FX pairs)
+ * Maximum relative open-vs-prevClose difference (~0.4–0.6 pip on major FX pairs)
  * treated as broker spread/tick micro-gap noise on visual candle rendering.
- * Larger news or weekend gaps are preserved verbatim.
+ * Larger real gaps and candle wicks are preserved verbatim.
  */
-export const MAX_REAL_MICRO_GAP_RATIO = 0.00015;
+export const MAX_REAL_MICRO_GAP_RATIO = 0.00004;
 
 export function smoothRealMicroGapBar(
   prevClose: number | null | undefined,

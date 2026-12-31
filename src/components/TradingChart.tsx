@@ -112,7 +112,6 @@ import {
   formatTimeWithOffset,
   formatUtcOffsetTag,
   getChartThemePalette,
-  hexToRgba,
   isValidChartBgImage,
   type ThemeTemplate,
 } from '../utils/platformSettings';
@@ -1039,8 +1038,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         borderUpColor: upColor,
         borderDownColor: downColor,
         borderVisible: true,
-        wickUpColor: hexToRgba(upColor, 0.85),
-        wickDownColor: hexToRgba(downColor, 0.85),
+        wickUpColor: upColor,
+        wickDownColor: downColor,
         priceLineVisible: true,
         lastValueVisible: true,
         priceLineColor: 'rgba(226, 232, 240, 0.5)',
@@ -1313,8 +1312,8 @@ export const TradingChart: React.FC<TradingChartProps> = ({
         downColor,
         borderUpColor: upColor,
         borderDownColor: downColor,
-        wickUpColor: hexToRgba(upColor, 0.85),
-        wickDownColor: hexToRgba(downColor, 0.85),
+        wickUpColor: upColor,
+        wickDownColor: downColor,
         priceLineColor: palette.guideLineColor,
       });
     }
@@ -1947,7 +1946,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           lastCacheWriteAtRef.current = nowSave;
           const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
             ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
-            : timeframe;
+            : isRealMarketSymbol(selectedSymbol) && loadedRealProviderKeyRef.current
+              ? `${timeframe}:${loadedRealProviderKeyRef.current}`
+              : timeframe;
           void writeCachedCandles(selectedSymbol, cacheKey, effectiveBars);
         }
       }

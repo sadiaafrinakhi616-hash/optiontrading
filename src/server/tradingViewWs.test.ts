@@ -151,3 +151,29 @@ test('isTvBarFresh accepts live bars and rejects frozen multi-hour stale broker 
   assert.equal(getMaxStaleSecondsForInterval(300), 600);
   assert.equal(getMaxStaleSecondsForInterval(3600), 7320);
 });
+
+test('mergeExactRealOhlcBars never shrinks live wicks or reverts close on stale lower-volume snapshot', () => {
+  const existing: Candle[] = [
+    { time: 1798744000, open: 1.26720, high: 1.26775, low: 1.26705, close: 1.26740, volume: 90 },
+  ];
+  const staleSnap: Candle[] = [
+    { time: 1798744000, open: 1.26720, high: 1.26745, low: 1.26718, close: 1.26728, volume: 65 },
+  ];
+  const merged = mergeExactRealOhlcBars(existing, staleSnap, 5, 1798744000, 240);
+  assert.deepEqual(merged.candles[0], existing[0]);
+
+  // A fresher higher-volume snapshot that only reports a narrower high still preserves the printed wick
+  const fresherNarrower: Candle[] = [
+    { time: 1798744000, open: 1.26720, high: 1.26760, low: 1.26695, close: 1.26736, volume: 120 },
+  ];
+  const merged2 = mergeExactRealOhlcBars(existing, fresherNarrower, 5, 1798744000, 240);
+  assert.deepEqual(merged2.candles[0], {
+    time: 1798744000,
+    open: 1.26720,
+    high: 1.26775,
+    low: 1.26695,
+    close: 1.26736,
+    volume: 120,
+  });
+});
+
