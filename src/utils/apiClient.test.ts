@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   BACKEND_UNAVAILABLE_AUTH_MESSAGE,
   buildClientFallbackCandles,
+  fetchWithTimeout,
   parseApiResponse,
   resolveApiUrl,
   stepClientFallbackCandle,
@@ -152,5 +153,34 @@ test('stepClientFallbackCandle interpolates targetPrice smoothly and rolls over 
   assert.equal(step2.open, step1.close);
   assert.ok(step2.high >= Math.max(step2.open, step2.close));
   assert.ok(step2.low <= Math.min(step2.open, step2.close));
+});
+
+test('fetchWithTimeout returns fast responses, aborts stalled requests, and respects caller signals', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch;
+    const okRes = await fetchWithTimeout('https://example.test/fast', {}, 1000);
+    assert.equal(okRes.status, 200);
+
+    globalThis.fetch = ((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => fetchWithTimeout('https://example.test/slow', {}, 250),
+      /Request timed out after 250ms/
+    );
+
+    const caller = new AbortController();
+    const pending = fetchWithTimeout('https://example.test/abort', { signal: caller.signal }, 2000);
+    caller.abort();
+    await assert.rejects(() => pending);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 

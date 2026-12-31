@@ -55,6 +55,7 @@ import {
   resolveAuthoritativeDailyUserSummary,
 } from './shared/leaderboard';
 import {
+  fetchWithTimeout,
   hasExternalApiBase,
   parseApiResponse,
   resolveApiUrl,
@@ -3132,7 +3133,7 @@ export default function App() {
       ).catch(() => getSupabaseConfig());
       const earlyTickersPromise =
         !staticHostDetectedRef.current || hasExternalApiBase()
-          ? fetch(resolveApiUrl('/api/market/tickers'))
+          ? fetchWithTimeout(resolveApiUrl('/api/market/tickers'), {}, 6000)
               .then((res) =>
                 parseApiResponse<{
                   tickers?: Record<AssetSymbol, { price: number; change24h: number }>;
@@ -4864,7 +4865,7 @@ export default function App() {
         return;
       }
       try {
-        const res = await fetch(resolveApiUrl('/api/market/tickers'));
+        const res = await fetchWithTimeout(resolveApiUrl('/api/market/tickers'), {}, 6000);
         const parsed = await parseApiResponse<{
           tickers?: Record<AssetSymbol, { price: number; change24h: number }>;
           otcControls?: OtcControlMap;

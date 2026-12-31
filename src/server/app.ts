@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createCompressionMiddleware } from './httpCompression.ts';
 import {
   ASSET_MAP,
   CLIENT_TRADE_ID_PATTERN,
@@ -2280,6 +2281,8 @@ export async function createBrokerApp(
     res.setHeader('Accept-CH', 'Sec-CH-UA-Model, Sec-CH-UA-Platform');
     next();
   });
+
+  app.use(createCompressionMiddleware());
 
   if (isServerless) {
     app.use((req, _res, next) => {

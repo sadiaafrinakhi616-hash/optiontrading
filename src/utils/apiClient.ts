@@ -62,6 +62,50 @@ export function resolveApiUrl(path: string, explicitBase?: string): string {
   return `${base}${normalizedPath}`;
 }
 
+/**
+ * Wraps fetch with an AbortController timeout (while respecting any caller signal)
+ * so flaky mobile networks or stalled sockets never leave polling/loading stuck forever.
+ */
+export async function fetchWithTimeout(
+  input: string,
+  init: RequestInit = {},
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = init.signal;
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(250, timeoutMs));
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
 function isHtmlPayload(text: string, contentType: string): boolean {
   const ct = contentType.toLowerCase();
   if (ct.includes('text/html') || ct.includes('application/xhtml')) {

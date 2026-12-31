@@ -59,6 +59,7 @@ import {
 } from '../shared/otcEngine';
 import {
   buildClientFallbackCandles,
+  fetchWithTimeout,
   parseApiResponse,
   resolveApiUrl,
   stepClientFallbackCandle,
@@ -1414,9 +1415,11 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       const controller = new AbortController();
       resyncAbort?.abort();
       resyncAbort = controller;
-      void fetch(resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`), {
-        signal: controller.signal,
-      })
+      void fetchWithTimeout(
+        resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`),
+        { signal: controller.signal },
+        8000
+      )
         .then((res) =>
           parseApiResponse<{
             candles?: Candle[];
@@ -1491,11 +1494,12 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       loadingOlderHistoryRef.current = true;
       const controller = new AbortController();
       olderAbort = controller;
-      void fetch(
+      void fetchWithTimeout(
         resolveApiUrl(
           `/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}&before=${Math.floor(oldestTime)}&limit=360`
         ),
-        { signal: controller.signal }
+        { signal: controller.signal },
+        8000
       )
         .then((res) =>
           parseApiResponse<{
@@ -1966,10 +1970,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       loadAbort = controller;
       try {
         const cachedPromise = readCachedCandles(selectedSymbol, timeframe).catch(() => [] as Candle[]);
-        const res = await fetch(
-          resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`),
-          { signal: controller.signal }
-        );
+        const klinesUrl = resolveApiUrl(`/api/market/klines?symbol=${selectedSymbol}&interval=${timeframe}`);
+        let res: Response;
+        try {
+          res = await fetchWithTimeout(klinesUrl, { signal: controller.signal }, 9000);
+        } catch (firstErr) {
+          if (cancelled || controller.signal.aborted) throw firstErr;
+          // One fast retry handles transient packet drops on mobile networks without VPN.
+          res = await fetchWithTimeout(klinesUrl, { signal: controller.signal }, 9000);
+        }
         const parsed = await parseApiResponse<{
           candles?: Candle[];
           hasMore?: boolean;
@@ -2121,8 +2130,10 @@ export const TradingChart: React.FC<TradingChartProps> = ({
 
         pollInFlight = true;
         try {
-          const res = await fetch(
-            resolveApiUrl(`/api/market/tickers?symbol=${selectedSymbol}&interval=${timeframe}`)
+          const res = await fetchWithTimeout(
+            resolveApiUrl(`/api/market/tickers?symbol=${selectedSymbol}&interval=${timeframe}`),
+            {},
+            6000
           );
           const parsed = await parseApiResponse<{
             tickers?: Partial<Record<AssetSymbol, { price: number; change24h: number }>>;
@@ -3651,13 +3662,18 @@ export const TradingChart: React.FC<TradingChartProps> = ({
                   ({isSubMinuteTimeframe(timeframe) ? '1m sync' : timeframe})
                 </span>
               </span>
-              <button
-                type="button"
-                onClick={() => setChartViewMode('interactive')}
-                className="px-2.5 py-0.5 rounded-md bg-[#00c853]/15 hover:bg-[#00c853]/25 border border-[#00c853]/35 text-[#00e676] font-semibold cursor-pointer transition-colors"
-              >
-                Back to Trade Overlay Chart
-              </button>
+              <div className="flex items-center gap-2">
+                <span className="hidden sm:inline text-slate-400">
+                  Slow without VPN?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setChartViewMode('interactive')}
+                  className="px-2.5 py-0.5 rounded-md bg-[#00c853]/15 hover:bg-[#00c853]/25 border border-[#00c853]/35 text-[#00e676] font-semibold cursor-pointer transition-colors"
+                >
+                  Use Fast Built-In Chart
+                </button>
+              </div>
             </div>
             <iframe
               key={`${selectedSymbol}-${timeframe}`}
