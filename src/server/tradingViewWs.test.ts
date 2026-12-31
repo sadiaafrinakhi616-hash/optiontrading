@@ -6,6 +6,7 @@ import {
   buildTvProviderSymbol,
   encodeTvFrame,
   getMaxStaleSecondsForInterval,
+  isLowPrecisionQuantizedSeries,
   isTvBarFresh,
   mergeExactRealOhlcBars,
   normalizeExactRealOhlcBars,
@@ -94,19 +95,41 @@ test('mergeExactRealOhlcBars and mergeCandleBar preserve exact real FXCM bar fie
   assert.equal(clientNext[2].open, 1.27663); // real gap-up preserved on client too
 });
 
-test('TV provider priority prefers live interbank OANDA and includes full failover chain', () => {
+test('TV provider priority prefers live full-precision brokers ahead of quantized FX_IDC', () => {
   assert.deepEqual(TV_FX_PROVIDER_PREFIXES, [
     'OANDA',
-    'FX_IDC',
     'PEPPERSTONE',
-    'CAPITALCOM',
     'FX',
+    'CAPITALCOM',
+    'FX_IDC',
   ]);
   assert.equal(buildTvProviderSymbol('OANDA', 'EURUSD'), 'OANDA:EURUSD');
   assert.equal(buildTvProviderSymbol('FX_IDC', 'CADJPY'), 'FX_IDC:CADJPY');
   assert.equal(TV_FX_WS_SYMBOLS.EURUSD, 'OANDA:EURUSD');
   assert.equal(getTradingViewSymbol('EURUSD'), 'OANDA:EURUSD');
   assert.equal(getTradingViewSymbol('GBPUSD'), 'OANDA:GBPUSD');
+});
+
+test('isLowPrecisionQuantizedSeries flags 4-decimal FX_IDC barcode bars and accepts true 5-decimal OANDA bars', () => {
+  const fxIdcBars: Candle[] = Array.from({ length: 12 }, (_, i) => ({
+    time: 1798741000 + i * 60,
+    open: 1.2667 + (i % 2) * 0.0001,
+    high: 1.2668 + (i % 2) * 0.0001,
+    low: 1.2667,
+    close: 1.2667 + ((i + 1) % 2) * 0.0001,
+    volume: 120,
+  }));
+  assert.equal(isLowPrecisionQuantizedSeries(fxIdcBars, 5), true);
+
+  const oandaBars: Candle[] = Array.from({ length: 12 }, (_, i) => ({
+    time: 1798741000 + i * 60,
+    open: 1.26673 + i * 0.00001,
+    high: 1.26684 + i * 0.00001,
+    low: 1.26668 + i * 0.00001,
+    close: 1.26679 + i * 0.00001,
+    volume: 75,
+  }));
+  assert.equal(isLowPrecisionQuantizedSeries(oandaBars, 5), false);
 });
 
 test('isTvBarFresh accepts live bars and rejects frozen multi-hour stale broker feeds', () => {

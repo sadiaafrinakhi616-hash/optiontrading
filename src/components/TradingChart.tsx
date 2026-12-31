@@ -271,6 +271,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   otcFeedModeRef.current = otcFeedMode;
   const loadedControlSigRef = useRef<string | null>(null);
   const loadedOtcControlRef = useRef<OtcMarketControl | null>(null);
+  const loadedRealProviderKeyRef = useRef<string>('');
   const lastAttemptedControlResyncSigRef = useRef<string | null>(null);
   const lastLocalControlSigRef = useRef<string | null>(null);
   const resyncInFlightRef = useRef(false);
@@ -1341,6 +1342,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
     loadedSymbolTfKeyRef.current = '';
     setLoadedSymbolTfKey('');
     loadedControlSigRef.current = null;
+    loadedRealProviderKeyRef.current = '';
     loadedOtcControlRef.current = null;
     lastAttemptedControlResyncSigRef.current = null;
     resyncInFlightRef.current = false;
@@ -1569,7 +1571,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           setCandleCount(merged.length);
           const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
             ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
-            : timeframe;
+            : isRealMarketSymbol(selectedSymbol) && loadedRealProviderKeyRef.current
+              ? `${timeframe}:${loadedRealProviderKeyRef.current}`
+              : timeframe;
           void writeCachedCandles(selectedSymbol, cacheKey, merged);
           entriesPrimitiveRef.current?.requestUpdate();
           drawingsPrimitiveRef.current?.requestUpdate();
@@ -1828,7 +1832,9 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           lastCacheWriteAtRef.current = nowSave;
           const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
             ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
-            : timeframe;
+            : isRealMarketSymbol(selectedSymbol) && loadedRealProviderKeyRef.current
+              ? `${timeframe}:${loadedRealProviderKeyRef.current}`
+              : timeframe;
           void writeCachedCandles(selectedSymbol, cacheKey, nextCandles);
         }
       }
@@ -1983,6 +1989,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
           candles?: Candle[];
           hasMore?: boolean;
           source?: 'otc' | 'live_fx';
+          providerSymbol?: string;
           control?: OtcMarketControl;
           controlSig?: string;
           streamSupported?: boolean;
@@ -2020,15 +2027,24 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             loadedOtcControlRef.current = null;
             loadedControlSigRef.current = null;
           }
+          const isReal = isRealMarketSymbol(selectedSymbol);
+          const providerKey =
+            isReal && typeof parsed.data.providerSymbol === 'string' && parsed.data.providerSymbol.trim()
+              ? parsed.data.providerSymbol.trim().replace(/[^A-Z0-9_:]/gi, '')
+              : '';
+          loadedRealProviderKeyRef.current = providerKey;
           const cacheKey = isOtcSymbol(selectedSymbol) && loadedControlSigRef.current
             ? `${timeframe}:${loadedControlSigRef.current.slice(0, 16)}`
-            : timeframe;
-          const cachedBars = isOtcSymbol(selectedSymbol)
-            ? await readCachedCandles(selectedSymbol, cacheKey).catch(() => [] as Candle[])
-            : await cachedPromise;
-          // Merge older locally-persisted candles behind fresh server history so refreshes never erase old data.
-          // For Real FX pairs, drop stale cached history across a seam cliff (>0.5%) and let fresh server bars win.
-          const isReal = isRealMarketSymbol(selectedSymbol);
+            : isReal && providerKey
+              ? `${timeframe}:${providerKey}`
+              : timeframe;
+          const cachedBars =
+            isOtcSymbol(selectedSymbol) || (isReal && providerKey)
+              ? await readCachedCandles(selectedSymbol, cacheKey).catch(() => [] as Candle[])
+              : await cachedPromise;
+          // Merge older locally-persisted candles behind fresh server history from the SAME broker only.
+          // For Real FX pairs, strictly reject cached history across any mismatch (>0.05%) so old FX_IDC/Yahoo
+          // bars never pollute OANDA refreshes.
           const serverBars = parsed.data.candles;
           let usableCache = cachedBars;
           if (isReal && cachedBars.length > 0 && serverBars.length > 0) {
@@ -2038,12 +2054,14 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             const overlapCached = cachedBars.find((c) => c.time === firstServer.time);
             const seamBad =
               (overlapCached &&
-                Math.abs(overlapCached.open - firstServer.open) / Math.max(firstServer.open, 1e-6) >
-                  0.005) ||
+                (Math.abs(overlapCached.open - firstServer.open) / Math.max(firstServer.open, 1e-6) >
+                  0.0005 ||
+                  Math.abs(overlapCached.close - firstServer.close) / Math.max(firstServer.close, 1e-6) >
+                    0.0005)) ||
               (lastOlder &&
                 Math.abs(lastOlder.close - firstServer.open) / Math.max(firstServer.open, 1e-6) >
-                  0.005);
-            if (seamBad) {
+                  0.0005);
+            if (seamBad || !providerKey) {
               usableCache = [];
             }
           }

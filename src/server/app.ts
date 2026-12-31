@@ -287,6 +287,7 @@ import {
   getRealForexLiveBar,
   getRealForexLivePrice,
   getRealForexPrevBar,
+  getRealForexProviderSymbol,
   initializeRealForexEngine,
   pollRealForexMarkets,
 } from './realForexEngine.ts';
@@ -4070,14 +4071,17 @@ export async function createBrokerApp(
     const forexMarketStatus = isForexMarketOpenUtc();
 
     if (isRealMarketSymbol(symbolParam)) {
+      // Load authoritative broker history FIRST so cold serverless starts never race a single
+      // scanner/fallback tick in front of the real OANDA candle series.
+      const page = await getRealForexCandlesPage(symbolParam, interval, { limit, before });
       if (forexMarketStatus.open && before === undefined) {
         await ensureFreshRealForexQuotes(1000).catch(() => {});
       }
-      const page = await getRealForexCandlesPage(symbolParam, interval, { limit, before });
       res.json({
         symbol: symbolParam,
         interval,
         source: 'live_fx',
+        providerSymbol: getRealForexProviderSymbol(symbolParam),
         forexMarketStatus,
         candles: page.candles,
         hasMore: page.hasMore,

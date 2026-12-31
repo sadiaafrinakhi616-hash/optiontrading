@@ -14,10 +14,10 @@ export const TV_FX_WS_URL = 'wss://data.tradingview.com/socket.io/websocket';
 
 export const TV_FX_PROVIDER_PREFIXES = [
   'OANDA',
-  'FX_IDC',
   'PEPPERSTONE',
-  'CAPITALCOM',
   'FX',
+  'CAPITALCOM',
+  'FX_IDC',
 ] as const;
 
 export type TvFxProviderPrefix = (typeof TV_FX_PROVIDER_PREFIXES)[number];
@@ -69,6 +69,33 @@ export function isTvBarFresh(
   const ageSec = nowSec - barTimeSec;
   if (ageSec < -120) return false;
   return ageSec <= getMaxStaleSecondsForInterval(intervalSec);
+}
+
+/**
+ * Detects feeds like FX_IDC:GBPUSD that silently drop the final pippet digit
+ * (e.g. 4-decimal 1.2667/1.2668 quantization on a 5-decimal pair), which renders
+ * rigid 1-pip staircase / flat barcode candles.
+ */
+export function isLowPrecisionQuantizedSeries(
+  bars: readonly Candle[],
+  decimals: number
+): boolean {
+  if (decimals < 3 || bars.length < 8) return false;
+  const sample = bars.slice(-24);
+  const scale = Math.pow(10, decimals);
+  let totalPrices = 0;
+  let quantizedTo10 = 0;
+  for (const b of sample) {
+    for (const p of [b.open, b.high, b.low, b.close]) {
+      if (!Number.isFinite(p) || p <= 0) continue;
+      totalPrices += 1;
+      const units = Math.round(p * scale);
+      if (Math.abs(units % 10) === 0) {
+        quantizedTo10 += 1;
+      }
+    }
+  }
+  return totalPrices >= 16 && quantizedTo10 / totalPrices >= 0.85;
 }
 
 export function encodeTvFrame(payload: string | Record<string, unknown>): string {
@@ -334,13 +361,21 @@ export class TradingViewFxStream {
         const st = this.symbolStates[sym];
         const barTime1m = st.lastBarTimeSec['1m'];
         const barStale = barTime1m > 0 && !isTvBarFresh(barTime1m, nowSec, 60);
-        // Only rotate for silence after 90s so calm Forex minutes don't trigger broker hopping / spread cliffs.
-        const silentTooLong = st.lastMessageAt > 0 && nowMs - st.lastMessageAt > 90_000;
-        const neverReceived = st.lastMessageAt === 0 && nowMs - this.lastMessageAt < 25_000 && st.lastRotateAt > 0
-          ? nowMs - st.lastRotateAt > 12_000
-          : false;
+        // Keep calm Forex pairs pinned to OANDA/full-precision brokers; only rotate on real silence/staleness.
+        const silentTooLong = st.lastMessageAt > 0 && nowMs - st.lastMessageAt > 110_000;
+        const neverReceived =
+          st.lastMessageAt === 0 && nowMs - this.lastMessageAt < 30_000 && st.lastRotateAt > 0
+            ? nowMs - st.lastRotateAt > 22_000
+            : false;
+        // If forced onto last-resort FX_IDC, periodically probe back to OANDA (index 0).
+        const onLastResort = TV_FX_PROVIDER_PREFIXES[st.providerIdx] === 'FX_IDC';
+        const retryPrimaryFromLastResort =
+          onLastResort && st.lastRotateAt > 0 && nowMs - st.lastRotateAt > 45_000;
         if (barStale || silentTooLong || neverReceived) {
           this.rotateSymbolProvider(sym, nowMs);
+        } else if (retryPrimaryFromLastResort) {
+          st.providerIdx = TV_FX_PROVIDER_PREFIXES.length - 1; // rotateSymbolProvider increments mod len -> 0 (OANDA)
+          this.rotateSymbolProvider(sym, nowMs, true);
         }
       }
     }, 10_000);
@@ -732,21 +767,28 @@ export async function fetchTradingViewHistorySnapshotWithMeta(
   const preferredPrefix = preferredTvSymbol?.includes(':')
     ? (preferredTvSymbol.split(':')[0] as TvFxProviderPrefix)
     : null;
+  // Never stay pinned to FX_IDC (4-decimal quantized barcode on major pairs); always prefer OANDA first.
   const orderedPrefixes =
-    preferredPrefix && (TV_FX_PROVIDER_PREFIXES as readonly string[]).includes(preferredPrefix)
+    preferredPrefix &&
+    preferredPrefix !== 'FX_IDC' &&
+    (TV_FX_PROVIDER_PREFIXES as readonly string[]).includes(preferredPrefix)
       ? [
           preferredPrefix,
           ...TV_FX_PROVIDER_PREFIXES.filter((p) => p !== preferredPrefix),
         ]
       : TV_FX_PROVIDER_PREFIXES;
 
-  for (const prefix of orderedPrefixes) {
+  let bestFreshLowPrec: TvHistorySnapshotResult | null = null;
+
+  for (let i = 0; i < orderedPrefixes.length; i += 1) {
+    const prefix = orderedPrefixes[i];
     const elapsed = Date.now() - startedAt;
     const remaining = timeoutMs - elapsed;
     if (remaining <= 400) break;
 
     const tvSym = buildTvProviderSymbol(prefix, symbol);
-    const attemptBudget = Math.min(2400, remaining);
+    // Give the primary/pinned broker (OANDA) extra headroom so cold starts stay 100% consistent across refreshes.
+    const attemptBudget = i === 0 ? Math.min(3600, remaining) : Math.min(2200, remaining);
     const bars = await fetchSingleTvProviderSnapshot(
       tvSym,
       tvInterval,
@@ -761,18 +803,25 @@ export async function fetchTradingViewHistorySnapshotWithMeta(
       if (b.time > maxTime) maxTime = b.time;
     }
 
-    if (maxTime > bestFallbackLastTime) {
+    const lowPrec = isLowPrecisionQuantizedSeries(bars, decimals);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const fresh = !marketOpen || isTvBarFresh(maxTime, nowSec, intervalSec);
+
+    if (fresh && !lowPrec) {
+      return { bars, tvSymbol: tvSym };
+    }
+    if (fresh && lowPrec && !bestFreshLowPrec) {
+      bestFreshLowPrec = { bars, tvSymbol: tvSym };
+      continue;
+    }
+
+    if (maxTime > bestFallbackLastTime && (!lowPrec || !bestFallback)) {
       bestFallbackLastTime = maxTime;
       bestFallback = { bars, tvSymbol: tvSym };
     }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!marketOpen || isTvBarFresh(maxTime, nowSec, intervalSec)) {
-      return { bars, tvSymbol: tvSym };
-    }
   }
 
-  return bestFallback;
+  return bestFreshLowPrec ?? bestFallback;
 }
 
 export async function fetchTradingViewHistorySnapshot(

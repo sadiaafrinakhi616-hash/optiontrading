@@ -43,11 +43,15 @@ export interface RealForexTicker {
 
 const TV_PROVIDER_PRIORITY: Record<TvFxProviderPrefix, number> = {
   OANDA: 5,
-  FX_IDC: 4,
-  PEPPERSTONE: 3,
+  PEPPERSTONE: 4,
+  FX: 3,
   CAPITALCOM: 2,
-  FX: 1,
+  FX_IDC: 1,
 };
+
+export function getRealForexProviderSymbol(symbol: RealMarketSymbol): string {
+  return fxStore[symbol].activeTvSymbol;
+}
 
 const TV_TO_SYMBOL: Record<string, { symbol: RealMarketSymbol; priority: number }> = {};
 const TV_SCANNER_TICKERS: string[] = [];
@@ -244,14 +248,9 @@ async function patchRecentExactBars(
     const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, nowBucket, maxBars);
     state.candles[interval] = merged.candles;
   } else {
-    const olderNonOverlap = state.candles[interval].filter((b) => b.time < exact[0].time);
-    const seamOk =
-      olderNonOverlap.length > 0 &&
-      Math.abs(olderNonOverlap[olderNonOverlap.length - 1].close - exact[0].open) /
-        Math.max(exact[0].open, 1e-6) <=
-        0.005;
-    const base = seamOk ? [...olderNonOverlap, ...exact] : exact;
-    state.candles[interval] = base.length > maxBars ? base.slice(-maxBars) : base;
+    // Never splice two different brokers' candles in a tiny 12-bar patch; keep same-broker bars intact
+    // and let full refresh handle a clean single-broker switch.
+    return false;
   }
   state.tvExactLoaded[interval] = true;
   state.lastBarTimeSec[interval] = exactLatestTime;
@@ -414,14 +413,8 @@ function applyExactTvBars(
       const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, maxBucket, maxBars);
       state.candles[interval] = merged.candles;
     } else {
-      const olderNonOverlap = state.candles[interval].filter((b) => b.time < exact[0].time);
-      const seamOk =
-        olderNonOverlap.length > 0 &&
-        Math.abs(olderNonOverlap[olderNonOverlap.length - 1].close - exact[0].open) /
-          Math.max(exact[0].open, 1e-6) <=
-          0.005;
-      const base = seamOk ? [...olderNonOverlap, ...exact] : exact;
-      state.candles[interval] = base.length > maxBars ? base.slice(-maxBars) : base;
+      // Clean single-broker replacement: never stitch candles from two different brokers (prevents spread cliffs & refresh morphing).
+      state.candles[interval] = exact.length > maxBars ? exact.slice(-maxBars) : exact;
     }
     state.tvExactLoaded[interval] = true;
     state.lastHistFetchAt[interval] = nowMs;
@@ -1565,14 +1558,18 @@ export async function refreshRealForexHistory(
     return state.candles[interval];
   }
 
-  // 1. Primary exact source: TradingView FX snapshot preferring the currently active WS broker
-  // (then automatic failover OANDA -> FX_IDC -> PEPPERSTONE -> CAPITALCOM -> FX).
+  // 1. Primary exact source: TradingView FX snapshot preferring the currently active full-precision broker
+  // (auto-upgrading away from quantized FX_IDC back to OANDA -> PEPPERSTONE -> FX -> CAPITALCOM).
+  const preferredTv =
+    state.activeTvSymbol && !state.activeTvSymbol.startsWith('FX_IDC:')
+      ? state.activeTvSymbol
+      : undefined;
   const tvSnap = await fetchTradingViewHistorySnapshotWithMeta(
     symbol,
     interval,
     360,
-    5500,
-    state.activeTvSymbol
+    6000,
+    preferredTv
   );
   if (tvSnap && tvSnap.bars.length > 0) {
     const exact = normalizeExactRealOhlcBars(tvSnap.bars, decimals, nowBucket, 500);
@@ -1590,14 +1587,8 @@ export async function refreshRealForexHistory(
             const merged = mergeExactRealOhlcBars(state.candles[interval], exact, decimals, nowBucket, maxBars);
             state.candles[interval] = merged.candles;
           } else {
-            const olderNonOverlap = state.candles[interval].filter((b) => b.time < exact[0].time);
-            const seamOk =
-              olderNonOverlap.length > 0 &&
-              Math.abs(olderNonOverlap[olderNonOverlap.length - 1].close - exact[0].open) /
-                Math.max(exact[0].open, 1e-6) <=
-                0.005;
-            const base = seamOk ? [...olderNonOverlap, ...exact] : exact;
-            state.candles[interval] = base.length > maxBars ? base.slice(-maxBars) : base;
+            // Single authoritative broker only: never stitch candles from two different brokers together.
+            state.candles[interval] = exact.length > maxBars ? exact.slice(-maxBars) : exact;
           }
           state.tvExactLoaded[interval] = true;
           state.lastHistFetchAt[interval] = nowMs;
@@ -1628,6 +1619,16 @@ export async function refreshRealForexHistory(
         // TwelveData / Kraken / Yahoo live recovery instead of locking in frozen bars!
       }
     }
+  }
+
+  // Never let lower-fidelity fallback feeds (Kraken 2.5-pip spread / Yahoo flat quote-only bars)
+  // overwrite an existing exact TradingView FX history on a transient snapshot timeout.
+  if (
+    state.tvExactLoaded[interval] &&
+    state.candles[interval].length >= 20 &&
+    nowSec - state.lastBarTimeSec[interval] <= 600
+  ) {
+    return state.candles[interval];
   }
 
   // Fetch authoritative TradingView FX/OANDA live quote in parallel for fallback sources
@@ -2313,10 +2314,10 @@ export async function pollRealForexMarkets(
         // Prevent transient TV scanner timeouts from injecting Yahoo/Binance price spikes
         // that flip candles red/green over a recent FRESH TradingView FX quote.
         if (
-          barIsFresh &&
+          (barIsFresh || (state.tvExactLoaded['1m'] && Math.floor(nowMs / 1000) - state.lastBarTimeSec['1m'] <= 300)) &&
           state.provider === 'tradingview_fx' &&
           state.updatedAt > 0 &&
-          nowMs - state.updatedAt < 30_000
+          nowMs - state.updatedAt < 45_000
         ) {
           const arr15s = state.candles['15s'];
           const arr1m = state.candles['1m'];
