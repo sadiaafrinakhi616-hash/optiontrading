@@ -1543,6 +1543,29 @@ const AUTO_MIXED_SEQUENCES: readonly (readonly AutoMixedChartPatternKind[])[] = 
   ],
 ];
 
+// Macro regime envelopes across the 12-episode cycle (~5.5h) so zooming out on AUTO_MIXED
+// reveals genuine multi-hour Uptrends, Downtrends, Reversals, and Ranges rather than a flat box.
+// Each value in [-1, 1] biases bullish episodes up & bearish episodes down while keeping every
+// individual pattern's breakout/breakdown direction intact.
+const AUTO_MIXED_MACRO_ENVELOPES: readonly (readonly number[])[] = [
+  // 0: Strong Uptrend -> peak consolidation -> Downtrend
+  [0.95, 1.0, 0.9, 0.8, 0.4, 0.0, -0.5, -0.95, -1.0, -0.9, -0.7, -0.4],
+  // 1: Strong Downtrend -> base accumulation -> Uptrend
+  [-0.95, -1.0, -0.9, -0.7, -0.3, 0.1, 0.6, 0.95, 1.0, 0.9, 0.6, 0.25],
+  // 2: Range -> Breakout Uptrend -> Sharp Reversal
+  [0.0, 0.1, -0.1, 0.85, 1.0, 0.95, 0.6, -0.65, -1.0, -0.95, -0.6, -0.1],
+  // 3: Range -> Breakdown Downtrend -> V-Recovery
+  [0.0, -0.1, 0.1, -0.85, -1.0, -0.95, -0.6, 0.65, 1.0, 0.95, 0.6, 0.1],
+  // 4: Stepped Uptrend -> High Reversal -> Range -> Drop
+  [0.85, 0.6, 0.95, 1.0, 0.4, -0.6, -0.9, -0.3, 0.1, -0.8, -1.0, -0.7],
+  // 5: Stepped Downtrend -> Low Reversal -> Range -> Rally
+  [-0.85, -0.6, -0.95, -1.0, -0.4, 0.6, 0.9, 0.3, -0.1, 0.8, 1.0, 0.7],
+  // 6: Multi-swing rally -> sharp drop -> rally -> drop
+  [1.0, 0.8, -0.8, -1.0, -0.4, 0.9, 1.0, 0.4, -0.9, -1.0, -0.3, 0.6],
+  // 7: Multi-swing drop -> sharp rally -> drop -> rally
+  [-1.0, -0.8, 0.8, 1.0, 0.4, -0.9, -1.0, -0.4, 0.9, 1.0, 0.3, -0.6],
+];
+
 const AUTO_MIXED_SYMBOL_PROFILES: Partial<
   Record<
     AssetSymbol,
@@ -1552,27 +1575,30 @@ const AUTO_MIXED_SYMBOL_PROFILES: Partial<
       episodeBars: number;
       phaseFrac: number;
       bandMult: number;
+      macroWaveIdx: number;
+      macroShift: number;
+      macroAmp: number;
     }
   >
 > = {
-  EURUSD_OTC: { seqIdx: 0, episodeOffset: 0, episodeBars: 108, phaseFrac: 0.08, bandMult: 0.96 },
-  GBPUSD_OTC: { seqIdx: 1, episodeOffset: 2, episodeBars: 116, phaseFrac: 0.43, bandMult: 1.06 },
-  USDJPY_OTC: { seqIdx: 2, episodeOffset: 4, episodeBars: 104, phaseFrac: 0.71, bandMult: 1.10 },
-  EURJPY_OTC: { seqIdx: 0, episodeOffset: 6, episodeBars: 120, phaseFrac: 0.27, bandMult: 0.92 },
-  CADJPY_OTC: { seqIdx: 1, episodeOffset: 8, episodeBars: 112, phaseFrac: 0.59, bandMult: 1.02 },
-  USDCAD_OTC: { seqIdx: 2, episodeOffset: 10, episodeBars: 124, phaseFrac: 0.84, bandMult: 1.08 },
-  EURCAD_OTC: { seqIdx: 0, episodeOffset: 3, episodeBars: 100, phaseFrac: 0.19, bandMult: 0.90 },
-  USDBRL_OTC: { seqIdx: 1, episodeOffset: 7, episodeBars: 114, phaseFrac: 0.52, bandMult: 1.04 },
-  USDMXN_OTC: { seqIdx: 2, episodeOffset: 1, episodeBars: 118, phaseFrac: 0.66, bandMult: 0.98 },
-  USDEGP_OTC: { seqIdx: 0, episodeOffset: 5, episodeBars: 106, phaseFrac: 0.14, bandMult: 0.95 },
-  USDBDT_OTC: { seqIdx: 1, episodeOffset: 9, episodeBars: 122, phaseFrac: 0.38, bandMult: 1.07 },
-  NZDUSD_OTC: { seqIdx: 2, episodeOffset: 3, episodeBars: 110, phaseFrac: 0.61, bandMult: 1.01 },
-  CADCHF_OTC: { seqIdx: 0, episodeOffset: 8, episodeBars: 115, phaseFrac: 0.87, bandMult: 0.93 },
-  NZDJPY_OTC: { seqIdx: 1, episodeOffset: 0, episodeBars: 126, phaseFrac: 0.22, bandMult: 1.09 },
-  USDNGN_OTC: { seqIdx: 2, episodeOffset: 6, episodeBars: 102, phaseFrac: 0.49, bandMult: 0.97 },
-  USDPKR_OTC: { seqIdx: 0, episodeOffset: 2, episodeBars: 119, phaseFrac: 0.76, bandMult: 1.05 },
-  GBPNZD_OTC: { seqIdx: 1, episodeOffset: 4, episodeBars: 109, phaseFrac: 0.05, bandMult: 0.91 },
-  EURNZD_OTC: { seqIdx: 2, episodeOffset: 4, episodeBars: 97, phaseFrac: 0.72, bandMult: 1.03 },
+  EURUSD_OTC: { seqIdx: 0, episodeOffset: 0, episodeBars: 108, phaseFrac: 0.08, bandMult: 0.96, macroWaveIdx: 0, macroShift: 0, macroAmp: 1.05 },
+  GBPUSD_OTC: { seqIdx: 1, episodeOffset: 2, episodeBars: 116, phaseFrac: 0.43, bandMult: 1.06, macroWaveIdx: 0, macroShift: 0, macroAmp: 1.15 },
+  USDJPY_OTC: { seqIdx: 2, episodeOffset: 4, episodeBars: 104, phaseFrac: 0.71, bandMult: 1.10, macroWaveIdx: 7, macroShift: 3, macroAmp: 1.10 },
+  EURJPY_OTC: { seqIdx: 0, episodeOffset: 6, episodeBars: 120, phaseFrac: 0.27, bandMult: 0.92, macroWaveIdx: 6, macroShift: 10, macroAmp: 1.20 },
+  CADJPY_OTC: { seqIdx: 1, episodeOffset: 8, episodeBars: 112, phaseFrac: 0.59, bandMult: 1.02, macroWaveIdx: 2, macroShift: 0, macroAmp: 1.00 },
+  USDCAD_OTC: { seqIdx: 2, episodeOffset: 10, episodeBars: 124, phaseFrac: 0.84, bandMult: 1.08, macroWaveIdx: 0, macroShift: 8, macroAmp: 1.12 },
+  EURCAD_OTC: { seqIdx: 0, episodeOffset: 3, episodeBars: 100, phaseFrac: 0.19, bandMult: 0.90, macroWaveIdx: 4, macroShift: 3, macroAmp: 1.18 },
+  USDBRL_OTC: { seqIdx: 1, episodeOffset: 7, episodeBars: 114, phaseFrac: 0.52, bandMult: 1.04, macroWaveIdx: 1, macroShift: 10, macroAmp: 1.24 },
+  USDMXN_OTC: { seqIdx: 2, episodeOffset: 1, episodeBars: 118, phaseFrac: 0.66, bandMult: 0.98, macroWaveIdx: 6, macroShift: 1, macroAmp: 1.22 },
+  USDEGP_OTC: { seqIdx: 0, episodeOffset: 5, episodeBars: 106, phaseFrac: 0.14, bandMult: 0.95, macroWaveIdx: 4, macroShift: 11, macroAmp: 1.15 },
+  USDBDT_OTC: { seqIdx: 1, episodeOffset: 9, episodeBars: 122, phaseFrac: 0.38, bandMult: 1.07, macroWaveIdx: 6, macroShift: 2, macroAmp: 1.22 },
+  NZDUSD_OTC: { seqIdx: 2, episodeOffset: 3, episodeBars: 110, phaseFrac: 0.61, bandMult: 1.01, macroWaveIdx: 7, macroShift: 5, macroAmp: 1.18 },
+  CADCHF_OTC: { seqIdx: 0, episodeOffset: 8, episodeBars: 115, phaseFrac: 0.87, bandMult: 0.93, macroWaveIdx: 2, macroShift: 7, macroAmp: 1.20 },
+  NZDJPY_OTC: { seqIdx: 1, episodeOffset: 0, episodeBars: 126, phaseFrac: 0.22, bandMult: 1.09, macroWaveIdx: 2, macroShift: 7, macroAmp: 1.18 },
+  USDNGN_OTC: { seqIdx: 2, episodeOffset: 6, episodeBars: 102, phaseFrac: 0.49, bandMult: 0.97, macroWaveIdx: 3, macroShift: 6, macroAmp: 1.18 },
+  USDPKR_OTC: { seqIdx: 0, episodeOffset: 2, episodeBars: 119, phaseFrac: 0.76, bandMult: 1.05, macroWaveIdx: 7, macroShift: 1, macroAmp: 1.18 },
+  GBPNZD_OTC: { seqIdx: 1, episodeOffset: 4, episodeBars: 109, phaseFrac: 0.05, bandMult: 0.91, macroWaveIdx: 6, macroShift: 7, macroAmp: 1.24 },
+  EURNZD_OTC: { seqIdx: 2, episodeOffset: 4, episodeBars: 97, phaseFrac: 0.72, bandMult: 1.03, macroWaveIdx: 6, macroShift: 1, macroAmp: 1.16 },
 };
 
 function getAutoMixedProfile(symbol: AssetSymbol): {
@@ -1581,6 +1607,9 @@ function getAutoMixedProfile(symbol: AssetSymbol): {
   episodeBars: number;
   phaseOffset: number;
   bandMult: number;
+  macroWaveIdx: number;
+  macroShift: number;
+  macroAmp: number;
 } {
   const symSeed = getDeterministicSymbolSeed(symbol);
   const p = AUTO_MIXED_SYMBOL_PROFILES[symbol];
@@ -1591,7 +1620,63 @@ function getAutoMixedProfile(symbol: AssetSymbol): {
   const phaseFrac = p ? p.phaseFrac : hashUnit(symSeed, 1817, 4);
   const phaseOffset = Math.floor(phaseFrac * episodeBars);
   const bandMult = p ? p.bandMult : 0.92 + hashUnit(symSeed, 1819, 5) * 0.18;
-  return { seq, episodeOffset, episodeBars, phaseOffset, bandMult };
+  const macroWaveIdx = p
+    ? p.macroWaveIdx
+    : Math.floor(hashUnit(symSeed, 1831, 6) * AUTO_MIXED_MACRO_ENVELOPES.length);
+  const macroShift = p ? p.macroShift : Math.floor(hashUnit(symSeed, 1839, 8) * seq.length);
+  const macroAmp = p ? p.macroAmp : 0.95 + hashUnit(symSeed, 1837, 7) * 0.25;
+  return {
+    seq,
+    episodeOffset,
+    episodeBars,
+    phaseOffset,
+    bandMult,
+    macroWaveIdx,
+    macroShift,
+    macroAmp,
+  };
+}
+
+function getAutoMixedMacroBases(
+  seq: readonly AutoMixedChartPatternKind[],
+  episodeOffset: number,
+  macroWaveIdx: number,
+  macroShift: number,
+  macroAmp: number
+): number[] {
+  const len = seq.length;
+  const env = AUTO_MIXED_MACRO_ENVELOPES[macroWaveIdx % AUTO_MIXED_MACRO_ENVELOPES.length];
+  const rawDeltas: number[] = [];
+  let posSum = 0;
+  let negSum = 0;
+  for (let i = 0; i < len; i += 1) {
+    const slot = (((i + episodeOffset) % len) + len) % len;
+    const bias = AUTO_MIXED_PATTERN_SPECS[seq[slot]].bias;
+    const e = env[(((i + macroShift) % env.length) + env.length) % env.length];
+    // Always preserve sign of each pattern's breakout/breakdown while letting macro regime
+    // dictate whether the market climbs in an Uptrend, drops in a Downtrend, or ranges.
+    const d = bias === 'BULLISH' ? 0.85 + 0.62 * e : -(0.85 - 0.62 * e);
+    rawDeltas.push(d);
+    if (d >= 0) posSum += d;
+    else negSum += Math.abs(d);
+  }
+  const target = ((posSum + negSum) * 0.5) * macroAmp;
+  const posScale = posSum > 1e-6 ? target / posSum : 1;
+  const negScale = negSum > 1e-6 ? target / negSum : 1;
+
+  const bases: number[] = new Array(len).fill(0);
+  let acc = 0;
+  for (let i = 0; i < len; i += 1) {
+    bases[i] = acc;
+    const d = rawDeltas[i] >= 0 ? rawDeltas[i] * posScale : rawDeltas[i] * negScale;
+    acc += d;
+  }
+  // Center cycle around 0 so long-term average stays anchored cleanly
+  const mean = bases.reduce((a, b) => a + b, 0) / len;
+  for (let i = 0; i < len; i += 1) {
+    bases[i] -= mean;
+  }
+  return bases;
 }
 
 function sampleAutoMixedRawAtRelBar(
@@ -1636,10 +1721,28 @@ function sampleAutoMixedRawAtRelBar(
   return { episodeIndex, pattern, u, val };
 }
 
+function sampleAutoMixedTrendBaselineAtRelBar(symbol: AssetSymbol, relBar: number): number {
+  const { seq, episodeOffset, episodeBars, phaseOffset, macroWaveIdx, macroShift, macroAmp } =
+    getAutoMixedProfile(symbol);
+  const shiftedPos = relBar + phaseOffset;
+  const episodeIndex = Math.floor(shiftedPos / episodeBars);
+  const u = Math.max(0, Math.min(0.999999, (shiftedPos - episodeIndex * episodeBars) / episodeBars));
+  const len = seq.length;
+  const bases = getAutoMixedMacroBases(seq, episodeOffset, macroWaveIdx, macroShift, macroAmp);
+  const bIdx = ((episodeIndex % len) + len) % len;
+  const nIdx = (bIdx + 1) % len;
+  const b0 = bases[bIdx];
+  const b1 = bases[nIdx];
+  const smoothU = u * 0.62 + ((1 - Math.cos(u * Math.PI)) * 0.5) * 0.38;
+  return b0 + (b1 - b0) * smoothU;
+}
+
 function sampleAutoMixedMacroAtRelBar(symbol: AssetSymbol, relBar: number): number {
-  const c0 = sampleAutoMixedRawAtRelBar(symbol, relBar).val;
-  const cm1 = sampleAutoMixedRawAtRelBar(symbol, relBar - 1).val;
-  const cp1 = sampleAutoMixedRawAtRelBar(symbol, relBar + 1).val;
+  const pat = (r: number) =>
+    sampleAutoMixedRawAtRelBar(symbol, r).val + sampleAutoMixedTrendBaselineAtRelBar(symbol, r);
+  const c0 = pat(relBar);
+  const cm1 = pat(relBar - 1);
+  const cp1 = pat(relBar + 1);
   return c0 * 0.56 + (cm1 + cp1) * 0.22;
 }
 
