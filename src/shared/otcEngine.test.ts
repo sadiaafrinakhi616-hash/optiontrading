@@ -45,7 +45,7 @@ function makeOtcTrade(overrides: Partial<ActiveTrade>): ActiveTrade {
   };
 }
 
-test('all 9 user currency pairs default to Simple Mode (NEUTRAL) so Live trades never counter-steer by default', () => {
+test('all 18 user currency pairs default to Simple Mode (NEUTRAL) so Live trades never counter-steer by default', () => {
   const expected = [
     'EURUSD_OTC',
     'GBPUSD_OTC',
@@ -56,6 +56,15 @@ test('all 9 user currency pairs default to Simple Mode (NEUTRAL) so Live trades 
     'EURCAD_OTC',
     'USDBRL_OTC',
     'USDMXN_OTC',
+    'USDEGP_OTC',
+    'USDBDT_OTC',
+    'NZDUSD_OTC',
+    'CADCHF_OTC',
+    'NZDJPY_OTC',
+    'USDNGN_OTC',
+    'USDPKR_OTC',
+    'GBPNZD_OTC',
+    'EURNZD_OTC',
   ] as const;
   assert.equal(OTC_SYMBOLS.length, expected.length);
   for (const sym of expected) {

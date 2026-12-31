@@ -1164,6 +1164,15 @@ export function inspectSrtrStructureAtMs(
     EURCAD_OTC: 853,
     USDBRL_OTC: 971,
     USDMXN_OTC: 347,
+    USDEGP_OTC: 79,
+    USDBDT_OTC: 223,
+    NZDUSD_OTC: 389,
+    CADCHF_OTC: 509,
+    NZDJPY_OTC: 653,
+    USDNGN_OTC: 787,
+    USDPKR_OTC: 919,
+    GBPNZD_OTC: 1031,
+    EURNZD_OTC: 163,
   };
   const symPhaseSec =
     SRTR_PHASE_OFFSET_SEC[symbol] ?? Math.floor(hashUnit(symSeed, 1117, 1) * SRTR_CYCLE_SEC);
@@ -1555,6 +1564,15 @@ const AUTO_MIXED_SYMBOL_PROFILES: Partial<
   EURCAD_OTC: { seqIdx: 0, episodeOffset: 3, episodeBars: 100, phaseFrac: 0.19, bandMult: 0.90 },
   USDBRL_OTC: { seqIdx: 1, episodeOffset: 7, episodeBars: 114, phaseFrac: 0.52, bandMult: 1.04 },
   USDMXN_OTC: { seqIdx: 2, episodeOffset: 1, episodeBars: 118, phaseFrac: 0.66, bandMult: 0.98 },
+  USDEGP_OTC: { seqIdx: 0, episodeOffset: 5, episodeBars: 106, phaseFrac: 0.14, bandMult: 0.95 },
+  USDBDT_OTC: { seqIdx: 1, episodeOffset: 9, episodeBars: 122, phaseFrac: 0.38, bandMult: 1.07 },
+  NZDUSD_OTC: { seqIdx: 2, episodeOffset: 3, episodeBars: 110, phaseFrac: 0.61, bandMult: 1.01 },
+  CADCHF_OTC: { seqIdx: 0, episodeOffset: 8, episodeBars: 115, phaseFrac: 0.87, bandMult: 0.93 },
+  NZDJPY_OTC: { seqIdx: 1, episodeOffset: 0, episodeBars: 126, phaseFrac: 0.22, bandMult: 1.09 },
+  USDNGN_OTC: { seqIdx: 2, episodeOffset: 6, episodeBars: 102, phaseFrac: 0.49, bandMult: 0.97 },
+  USDPKR_OTC: { seqIdx: 0, episodeOffset: 2, episodeBars: 119, phaseFrac: 0.76, bandMult: 1.05 },
+  GBPNZD_OTC: { seqIdx: 1, episodeOffset: 4, episodeBars: 109, phaseFrac: 0.05, bandMult: 0.91 },
+  EURNZD_OTC: { seqIdx: 2, episodeOffset: 4, episodeBars: 97, phaseFrac: 0.72, bandMult: 1.03 },
 };
 
 function getAutoMixedProfile(symbol: AssetSymbol): {
@@ -1756,6 +1774,15 @@ function getRawAdjusted15sEndpoint(
       EURCAD_OTC: { templateIdx: 6, polarity: 1, pivotBars: 18, phaseFrac: 0.16, bandMult: 0.91, smoothLinWeight: 0.55, microFreq: 2.2 },
       USDBRL_OTC: { templateIdx: 7, polarity: -1, pivotBars: 15, phaseFrac: 0.58, bandMult: 1.04, smoothLinWeight: 0.46, microFreq: 2.9 },
       USDMXN_OTC: { templateIdx: 8, polarity: 1, pivotBars: 16, phaseFrac: 0.74, bandMult: 0.97, smoothLinWeight: 0.64, microFreq: 1.9 },
+      USDEGP_OTC: { templateIdx: 0, polarity: -1, pivotBars: 14, phaseFrac: 0.72, bandMult: 1.03, smoothLinWeight: 0.54, microFreq: 2.3 },
+      USDBDT_OTC: { templateIdx: 1, polarity: 1, pivotBars: 17, phaseFrac: 0.12, bandMult: 0.92, smoothLinWeight: 0.49, microFreq: 1.6 },
+      NZDUSD_OTC: { templateIdx: 2, polarity: -1, pivotBars: 15, phaseFrac: 0.42, bandMult: 1.08, smoothLinWeight: 0.61, microFreq: 2.7 },
+      CADCHF_OTC: { templateIdx: 3, polarity: 1, pivotBars: 15, phaseFrac: 0.51, bandMult: 0.95, smoothLinWeight: 0.47, microFreq: 2.0 },
+      NZDJPY_OTC: { templateIdx: 4, polarity: 1, pivotBars: 14, phaseFrac: 0.64, bandMult: 1.05, smoothLinWeight: 0.47, microFreq: 2.8 },
+      USDNGN_OTC: { templateIdx: 5, polarity: 1, pivotBars: 16, phaseFrac: 0.27, bandMult: 0.90, smoothLinWeight: 0.63, microFreq: 1.8 },
+      USDPKR_OTC: { templateIdx: 6, polarity: -1, pivotBars: 14, phaseFrac: 0.78, bandMult: 1.09, smoothLinWeight: 0.51, microFreq: 2.8 },
+      GBPNZD_OTC: { templateIdx: 7, polarity: 1, pivotBars: 18, phaseFrac: 0.19, bandMult: 0.96, smoothLinWeight: 0.57, microFreq: 2.1 },
+      EURNZD_OTC: { templateIdx: 8, polarity: -1, pivotBars: 13, phaseFrac: 0.45, bandMult: 1.02, smoothLinWeight: 0.48, microFreq: 2.5 },
     };
     const profile = RANGING_SYMBOL_PROFILES[symbol];
     const template = profile

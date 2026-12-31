@@ -773,6 +773,34 @@ export async function refreshLiveFxAnchors(): Promise<void> {
     if (typeof r.MXN === 'number' && Number.isFinite(r.MXN)) {
       updates.USDMXN_OTC = roundToDecimals(r.MXN, 4);
     }
+    if (typeof r.EGP === 'number' && Number.isFinite(r.EGP)) {
+      updates.USDEGP_OTC = roundToDecimals(r.EGP, 3);
+    }
+    if (typeof r.BDT === 'number' && Number.isFinite(r.BDT)) {
+      updates.USDBDT_OTC = roundToDecimals(r.BDT, 3);
+    }
+    if (typeof r.NGN === 'number' && Number.isFinite(r.NGN)) {
+      updates.USDNGN_OTC = roundToDecimals(r.NGN, 2);
+    }
+    if (typeof r.PKR === 'number' && Number.isFinite(r.PKR)) {
+      updates.USDPKR_OTC = roundToDecimals(r.PKR, 3);
+    }
+    if (typeof r.NZD === 'number' && Number.isFinite(r.NZD) && r.NZD > 0) {
+      const nzdusd = 1 / r.NZD;
+      updates.NZDUSD_OTC = roundToDecimals(nzdusd, 5);
+      updates.NZDJPY_OTC = roundToDecimals(usdjpy * nzdusd, 3);
+      updates.GBPNZD_OTC = roundToDecimals(gbpusd * r.NZD, 5);
+      updates.EURNZD_OTC = roundToDecimals(eurusd * r.NZD, 5);
+    }
+    if (
+      typeof r.CHF === 'number' &&
+      Number.isFinite(r.CHF) &&
+      typeof r.CAD === 'number' &&
+      Number.isFinite(r.CAD) &&
+      r.CAD > 0
+    ) {
+      updates.CADCHF_OTC = roundToDecimals(r.CHF / r.CAD, 5);
+    }
 
     for (const [symKey, val] of Object.entries(updates)) {
       const sym = symKey as AssetSymbol;

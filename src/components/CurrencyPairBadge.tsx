@@ -106,6 +106,106 @@ function renderSingleCurrencyIcon(code: string, sizePx: number) {
           </g>
         </svg>
       );
+    case 'AUD':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <clipPath id={`aud-${sizePx}`}>
+            <circle cx="12" cy="12" r="12" />
+          </clipPath>
+          <g clipPath={`url(#aud-${sizePx})`}>
+            <rect width="24" height="24" fill="#00247d" />
+            <path d="M0 0 L12 12 M12 0 L0 12" stroke="#ffffff" strokeWidth="2.4" />
+            <path d="M0 0 L12 12 M12 0 L0 12" stroke="#cf142b" strokeWidth="1.2" />
+            <path d="M6 0 V12 M0 6 H12" stroke="#ffffff" strokeWidth="3.2" />
+            <path d="M6 0 V12 M0 6 H12" stroke="#cf142b" strokeWidth="1.8" />
+            <circle cx="17.5" cy="7.5" r="1.2" fill="#ffffff" />
+            <circle cx="19.8" cy="11.8" r="1" fill="#ffffff" />
+            <circle cx="15.4" cy="12.5" r="1" fill="#ffffff" />
+            <circle cx="17.6" cy="17" r="1.2" fill="#ffffff" />
+            <circle cx="6.2" cy="17.5" r="1.7" fill="#ffffff" />
+          </g>
+        </svg>
+      );
+    case 'NZD':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <clipPath id={`nzd-${sizePx}`}>
+            <circle cx="12" cy="12" r="12" />
+          </clipPath>
+          <g clipPath={`url(#nzd-${sizePx})`}>
+            <rect width="24" height="24" fill="#00247d" />
+            <path d="M0 0 L12 12 M12 0 L0 12" stroke="#ffffff" strokeWidth="2.4" />
+            <path d="M0 0 L12 12 M12 0 L0 12" stroke="#cc142b" strokeWidth="1.2" />
+            <path d="M6 0 V12 M0 6 H12" stroke="#ffffff" strokeWidth="3.2" />
+            <path d="M6 0 V12 M0 6 H12" stroke="#cc142b" strokeWidth="1.8" />
+            <circle cx="17.5" cy="7.5" r="1.5" fill="#ffffff" />
+            <circle cx="17.5" cy="7.5" r="0.95" fill="#cc142b" />
+            <circle cx="19.8" cy="12.2" r="1.3" fill="#ffffff" />
+            <circle cx="19.8" cy="12.2" r="0.8" fill="#cc142b" />
+            <circle cx="15.2" cy="12.6" r="1.3" fill="#ffffff" />
+            <circle cx="15.2" cy="12.6" r="0.8" fill="#cc142b" />
+            <circle cx="17.5" cy="17.4" r="1.5" fill="#ffffff" />
+            <circle cx="17.5" cy="17.4" r="0.95" fill="#cc142b" />
+          </g>
+        </svg>
+      );
+    case 'CHF':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="12" fill="#d52b1e" />
+          <rect x="9.75" y="5.5" width="4.5" height="13" fill="#ffffff" rx="0.6" />
+          <rect x="5.5" y="9.75" width="13" height="4.5" fill="#ffffff" rx="0.6" />
+        </svg>
+      );
+    case 'EGP':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <clipPath id={`egp-${sizePx}`}>
+            <circle cx="12" cy="12" r="12" />
+          </clipPath>
+          <g clipPath={`url(#egp-${sizePx})`}>
+            <rect width="24" height="8" y="0" fill="#ce1126" />
+            <rect width="24" height="8" y="8" fill="#ffffff" />
+            <rect width="24" height="8" y="16" fill="#000000" />
+            <path d="M12 9.4 L13.8 11.4 L12.9 14.3 H11.1 L10.2 11.4 Z" fill="#c09300" />
+          </g>
+        </svg>
+      );
+    case 'BDT':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="12" fill="#006a4e" />
+          <circle cx="10.8" cy="12" r="5.3" fill="#f42a41" />
+        </svg>
+      );
+    case 'NGN':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <clipPath id={`ngn-${sizePx}`}>
+            <circle cx="12" cy="12" r="12" />
+          </clipPath>
+          <g clipPath={`url(#ngn-${sizePx})`}>
+            <rect width="8" height="24" x="0" fill="#008751" />
+            <rect width="8" height="24" x="8" fill="#ffffff" />
+            <rect width="8" height="24" x="16" fill="#008751" />
+          </g>
+        </svg>
+      );
+    case 'PKR':
+      return (
+        <svg width={sizePx} height={sizePx} viewBox="0 0 24 24" aria-hidden="true">
+          <clipPath id={`pkr-${sizePx}`}>
+            <circle cx="12" cy="12" r="12" />
+          </clipPath>
+          <g clipPath={`url(#pkr-${sizePx})`}>
+            <rect width="7" height="24" x="0" fill="#ffffff" />
+            <rect width="17" height="24" x="7" fill="#01411c" />
+            <circle cx="14.6" cy="12" r="4.6" fill="#ffffff" />
+            <circle cx="16.1" cy="10.8" r="4.1" fill="#01411c" />
+            <circle cx="16.8" cy="9.6" r="1.25" fill="#ffffff" />
+          </g>
+        </svg>
+      );
     default: {
       const coin = COIN_COLORS[code] ?? { bg: '#334155', text: '#ffffff', label: code[0] ?? '$' };
       return (

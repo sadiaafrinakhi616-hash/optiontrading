@@ -35,6 +35,15 @@ export const TV_FX_WS_SYMBOLS: Record<RealMarketSymbol, string> = {
   USDJPY: buildTvProviderSymbol('OANDA', 'USDJPY'),
   EURJPY: buildTvProviderSymbol('OANDA', 'EURJPY'),
   CADJPY: buildTvProviderSymbol('OANDA', 'CADJPY'),
+  AUDCAD: buildTvProviderSymbol('OANDA', 'AUDCAD'),
+  GBPAUD: buildTvProviderSymbol('OANDA', 'GBPAUD'),
+  EURAUD: buildTvProviderSymbol('OANDA', 'EURAUD'),
+  GBPCAD: buildTvProviderSymbol('OANDA', 'GBPCAD'),
+  USDCAD: buildTvProviderSymbol('OANDA', 'USDCAD'),
+  CHFJPY: buildTvProviderSymbol('OANDA', 'CHFJPY'),
+  EURCHF: buildTvProviderSymbol('OANDA', 'EURCHF'),
+  USDCHF: buildTvProviderSymbol('OANDA', 'USDCHF'),
+  GBPJPY: buildTvProviderSymbol('OANDA', 'GBPJPY'),
 };
 
 /**

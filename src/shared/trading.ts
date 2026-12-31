@@ -3,7 +3,16 @@ export type RealMarketSymbol =
   | 'GBPUSD'
   | 'USDJPY'
   | 'EURJPY'
-  | 'CADJPY';
+  | 'CADJPY'
+  | 'AUDCAD'
+  | 'GBPAUD'
+  | 'EURAUD'
+  | 'GBPCAD'
+  | 'USDCAD'
+  | 'CHFJPY'
+  | 'EURCHF'
+  | 'USDCHF'
+  | 'GBPJPY';
 
 export type OtcSymbol =
   | 'EURUSD_OTC'
@@ -14,7 +23,16 @@ export type OtcSymbol =
   | 'USDCAD_OTC'
   | 'EURCAD_OTC'
   | 'USDBRL_OTC'
-  | 'USDMXN_OTC';
+  | 'USDMXN_OTC'
+  | 'USDEGP_OTC'
+  | 'USDBDT_OTC'
+  | 'NZDUSD_OTC'
+  | 'CADCHF_OTC'
+  | 'NZDJPY_OTC'
+  | 'USDNGN_OTC'
+  | 'USDPKR_OTC'
+  | 'GBPNZD_OTC'
+  | 'EURNZD_OTC';
 
 export type AssetSymbol = RealMarketSymbol | OtcSymbol;
 
@@ -191,6 +209,123 @@ export const ASSETS: readonly AssetConfig[] = [
     basePrice: 20.385,
     initialChange24h: -0.22,
   },
+  {
+    symbol: 'USDEGP_OTC',
+    pair: 'USD/EGP (OTC)',
+    base: 'USD',
+    quote: 'EGP',
+    name: 'US Dollar / Egyptian Pound OTC',
+    payoutPercent: 93,
+    decimals: 3,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 53.27,
+    initialChange24h: -0.11,
+  },
+  {
+    symbol: 'USDBDT_OTC',
+    pair: 'USD/BDT (OTC)',
+    base: 'USD',
+    quote: 'BDT',
+    name: 'US Dollar / Bangladeshi Taka OTC',
+    payoutPercent: 93,
+    decimals: 3,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 125.39,
+    initialChange24h: 0.08,
+  },
+  {
+    symbol: 'NZDUSD_OTC',
+    pair: 'NZD/USD (OTC)',
+    base: 'NZD',
+    quote: 'USD',
+    name: 'New Zealand Dollar / US Dollar OTC',
+    payoutPercent: 90,
+    decimals: 5,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 0.53328,
+    initialChange24h: -0.26,
+  },
+  {
+    symbol: 'CADCHF_OTC',
+    pair: 'CAD/CHF (OTC)',
+    base: 'CAD',
+    quote: 'CHF',
+    name: 'Canadian Dollar / Swiss Franc OTC',
+    payoutPercent: 89,
+    decimals: 5,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 0.605,
+    initialChange24h: 0.42,
+  },
+  {
+    symbol: 'NZDJPY_OTC',
+    pair: 'NZD/JPY (OTC)',
+    base: 'NZD',
+    quote: 'JPY',
+    name: 'New Zealand Dollar / Japanese Yen OTC',
+    payoutPercent: 90,
+    decimals: 3,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 86.844,
+    initialChange24h: 0.01,
+  },
+  {
+    symbol: 'USDNGN_OTC',
+    pair: 'USD/NGN (OTC)',
+    base: 'USD',
+    quote: 'NGN',
+    name: 'US Dollar / Nigerian Naira OTC',
+    payoutPercent: 92,
+    decimals: 2,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 1385.0,
+    initialChange24h: 0.08,
+  },
+  {
+    symbol: 'USDPKR_OTC',
+    pair: 'USD/PKR (OTC)',
+    base: 'USD',
+    quote: 'PKR',
+    name: 'US Dollar / Pakistani Rupee OTC',
+    payoutPercent: 92,
+    decimals: 3,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 275.74,
+    initialChange24h: 0.05,
+  },
+  {
+    symbol: 'GBPNZD_OTC',
+    pair: 'GBP/NZD (OTC)',
+    base: 'GBP',
+    quote: 'NZD',
+    name: 'British Pound / New Zealand Dollar OTC',
+    payoutPercent: 91,
+    decimals: 5,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 2.37954,
+    initialChange24h: 0.17,
+  },
+  {
+    symbol: 'EURNZD_OTC',
+    pair: 'EUR/NZD (OTC)',
+    base: 'EUR',
+    quote: 'NZD',
+    name: 'Euro / New Zealand Dollar OTC',
+    payoutPercent: 91,
+    decimals: 5,
+    category: 'OTC',
+    sourceKind: 'OTC',
+    basePrice: 1.98058,
+    initialChange24h: -0.08,
+  },
   // Real Market (Live Forex — Listed After OTC)
   {
     symbol: 'EURUSD',
@@ -262,6 +397,132 @@ export const ASSETS: readonly AssetConfig[] = [
     initialChange24h: 0.11,
     tradingViewSymbol: 'OANDA:CADJPY',
   },
+  {
+    symbol: 'AUDCAD',
+    pair: 'AUD/CAD',
+    base: 'AUD',
+    quote: 'CAD',
+    name: 'Australian Dollar / Canadian Dollar',
+    payoutPercent: 86,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 0.93657,
+    initialChange24h: 0.35,
+    tradingViewSymbol: 'OANDA:AUDCAD',
+  },
+  {
+    symbol: 'GBPAUD',
+    pair: 'GBP/AUD',
+    base: 'GBP',
+    quote: 'AUD',
+    name: 'British Pound / Australian Dollar',
+    payoutPercent: 87,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 1.956,
+    initialChange24h: -0.35,
+    tradingViewSymbol: 'OANDA:GBPAUD',
+  },
+  {
+    symbol: 'EURAUD',
+    pair: 'EUR/AUD',
+    base: 'EUR',
+    quote: 'AUD',
+    name: 'Euro / Australian Dollar',
+    payoutPercent: 87,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 1.62804,
+    initialChange24h: -0.6,
+    tradingViewSymbol: 'OANDA:EURAUD',
+  },
+  {
+    symbol: 'GBPCAD',
+    pair: 'GBP/CAD',
+    base: 'GBP',
+    quote: 'CAD',
+    name: 'British Pound / Canadian Dollar',
+    payoutPercent: 86,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 1.83196,
+    initialChange24h: -0.01,
+    tradingViewSymbol: 'OANDA:GBPCAD',
+  },
+  {
+    symbol: 'USDCAD',
+    pair: 'USD/CAD',
+    base: 'USD',
+    quote: 'CAD',
+    name: 'US Dollar / Canadian Dollar',
+    payoutPercent: 88,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 1.44376,
+    initialChange24h: 0.07,
+    tradingViewSymbol: 'OANDA:USDCAD',
+  },
+  {
+    symbol: 'CHFJPY',
+    pair: 'CHF/JPY',
+    base: 'CHF',
+    quote: 'JPY',
+    name: 'Swiss Franc / Japanese Yen',
+    payoutPercent: 87,
+    decimals: 3,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 186.444,
+    initialChange24h: -0.26,
+    tradingViewSymbol: 'OANDA:CHFJPY',
+  },
+  {
+    symbol: 'EURCHF',
+    pair: 'EUR/CHF',
+    base: 'EUR',
+    quote: 'CHF',
+    name: 'Euro / Swiss Franc',
+    payoutPercent: 87,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 0.92255,
+    initialChange24h: 0.2,
+    tradingViewSymbol: 'OANDA:EURCHF',
+  },
+  {
+    symbol: 'USDCHF',
+    pair: 'USD/CHF',
+    base: 'USD',
+    quote: 'CHF',
+    name: 'US Dollar / Swiss Franc',
+    payoutPercent: 88,
+    decimals: 5,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 0.8735,
+    initialChange24h: 0.53,
+    tradingViewSymbol: 'OANDA:USDCHF',
+  },
+  {
+    symbol: 'GBPJPY',
+    pair: 'GBP/JPY',
+    base: 'GBP',
+    quote: 'JPY',
+    name: 'British Pound / Japanese Yen',
+    payoutPercent: 88,
+    decimals: 3,
+    category: 'REAL',
+    sourceKind: 'LIVE_FX',
+    basePrice: 206.655,
+    initialChange24h: 0.19,
+    tradingViewSymbol: 'OANDA:GBPJPY',
+  },
 ] as const;
 
 export const REAL_MARKET_SYMBOLS: readonly RealMarketSymbol[] = [
@@ -270,6 +531,15 @@ export const REAL_MARKET_SYMBOLS: readonly RealMarketSymbol[] = [
   'USDJPY',
   'EURJPY',
   'CADJPY',
+  'AUDCAD',
+  'GBPAUD',
+  'EURAUD',
+  'GBPCAD',
+  'USDCAD',
+  'CHFJPY',
+  'EURCHF',
+  'USDCHF',
+  'GBPJPY',
 ] as const;
 
 export const OTC_SYMBOLS: readonly OtcSymbol[] = [
@@ -282,6 +552,15 @@ export const OTC_SYMBOLS: readonly OtcSymbol[] = [
   'EURCAD_OTC',
   'USDBRL_OTC',
   'USDMXN_OTC',
+  'USDEGP_OTC',
+  'USDBDT_OTC',
+  'NZDUSD_OTC',
+  'CADCHF_OTC',
+  'NZDJPY_OTC',
+  'USDNGN_OTC',
+  'USDPKR_OTC',
+  'GBPNZD_OTC',
+  'EURNZD_OTC',
 ] as const;
 
 export const ASSET_MAP: Record<AssetSymbol, AssetConfig> = Object.fromEntries(
@@ -332,6 +611,15 @@ const TRADINGVIEW_SYMBOL_ALLOWLIST: Record<RealMarketSymbol, string> = {
   USDJPY: 'OANDA:USDJPY',
   EURJPY: 'OANDA:EURJPY',
   CADJPY: 'OANDA:CADJPY',
+  AUDCAD: 'OANDA:AUDCAD',
+  GBPAUD: 'OANDA:GBPAUD',
+  EURAUD: 'OANDA:EURAUD',
+  GBPCAD: 'OANDA:GBPCAD',
+  USDCAD: 'OANDA:USDCAD',
+  CHFJPY: 'OANDA:CHFJPY',
+  EURCHF: 'OANDA:EURCHF',
+  USDCHF: 'OANDA:USDCHF',
+  GBPJPY: 'OANDA:GBPJPY',
 };
 
 export function getTradingViewSymbol(symbol: AssetSymbol): string | null {

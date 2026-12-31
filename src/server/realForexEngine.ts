@@ -70,6 +70,15 @@ const YAHOO_FX_TICKERS: Record<RealMarketSymbol, string> = {
   USDJPY: 'USDJPY=X',
   EURJPY: 'EURJPY=X',
   CADJPY: 'CADJPY=X',
+  AUDCAD: 'AUDCAD=X',
+  GBPAUD: 'GBPAUD=X',
+  EURAUD: 'EURAUD=X',
+  GBPCAD: 'GBPCAD=X',
+  USDCAD: 'USDCAD=X',
+  CHFJPY: 'CHFJPY=X',
+  EURCHF: 'EURCHF=X',
+  USDCHF: 'USDCHF=X',
+  GBPJPY: 'GBPJPY=X',
 };
 
 const TWELVE_DATA_SYMBOLS: Record<RealMarketSymbol, string> = {
@@ -78,6 +87,15 @@ const TWELVE_DATA_SYMBOLS: Record<RealMarketSymbol, string> = {
   USDJPY: 'USD/JPY',
   EURJPY: 'EUR/JPY',
   CADJPY: 'CAD/JPY',
+  AUDCAD: 'AUD/CAD',
+  GBPAUD: 'GBP/AUD',
+  EURAUD: 'EUR/AUD',
+  GBPCAD: 'GBP/CAD',
+  USDCAD: 'USD/CAD',
+  CHFJPY: 'CHF/JPY',
+  EURCHF: 'EUR/CHF',
+  USDCHF: 'USD/CHF',
+  GBPJPY: 'GBP/JPY',
 };
 
 // Binance GBPUSDT is delisted/zeroed; keep only active EURUSDT as last-resort spot fallback.
@@ -2081,14 +2099,31 @@ async function pollOpenErApiRates(): Promise<Partial<Record<RealMarketSymbol, nu
   const gbpusd = 1 / r.GBP;
   const usdjpy = r.JPY;
   const eurjpy = eurusd * usdjpy;
+  const usdcad = typeof r.CAD === 'number' && r.CAD > 0 ? r.CAD : fxStore.USDCAD.price;
   const cadjpy = typeof r.CAD === 'number' && r.CAD > 0 ? usdjpy / r.CAD : fxStore.CADJPY.price;
-  return {
+  const audusd = typeof r.AUD === 'number' && r.AUD > 0 ? 1 / r.AUD : fxStore.GBPAUD.price > 0 ? gbpusd / fxStore.GBPAUD.price : 0.65;
+  const usdchf = typeof r.CHF === 'number' && r.CHF > 0 ? r.CHF : fxStore.USDCHF.price;
+  const out: Partial<Record<RealMarketSymbol, number>> = {
     EURUSD: roundToDecimals(eurusd, 5),
     GBPUSD: roundToDecimals(gbpusd, 5),
     USDJPY: roundToDecimals(usdjpy, 3),
     EURJPY: roundToDecimals(eurjpy, 3),
     CADJPY: roundToDecimals(cadjpy, 3),
+    USDCAD: roundToDecimals(usdcad, 5),
+    GBPCAD: roundToDecimals(gbpusd * usdcad, 5),
+    GBPJPY: roundToDecimals(gbpusd * usdjpy, 3),
   };
+  if (typeof r.AUD === 'number' && r.AUD > 0) {
+    out.AUDCAD = roundToDecimals(audusd * usdcad, 5);
+    out.GBPAUD = roundToDecimals(gbpusd / audusd, 5);
+    out.EURAUD = roundToDecimals(eurusd / audusd, 5);
+  }
+  if (typeof r.CHF === 'number' && r.CHF > 0) {
+    out.USDCHF = roundToDecimals(usdchf, 5);
+    out.EURCHF = roundToDecimals(eurusd * usdchf, 5);
+    out.CHFJPY = roundToDecimals(usdjpy / usdchf, 3);
+  }
+  return out;
 }
 
 let pollInFlight = false;
