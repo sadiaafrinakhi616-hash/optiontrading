@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -52,8 +52,13 @@ import {
 } from '../utils/platformSettings';
 import { Logo } from './Logo';
 import { HeroTerminalShowcase } from './HeroTerminalShowcase';
-import { ThreeTradingChartBackground } from './ThreeTradingChartBackground';
 import type { AuthMode } from './AuthView';
+
+const ThreeTradingChartBackground = lazy(() =>
+  import('./ThreeTradingChartBackground').then((m) => ({
+    default: m.ThreeTradingChartBackground,
+  }))
+);
 
 type InfoModalTopic = 'about' | 'faq' | 'blog' | 'forgot' | 'terms' | 'privacy' | null;
 type LandingView = 'home' | 'auth';
@@ -610,7 +615,9 @@ export const LandingAuthPage: React.FC<LandingAuthPageProps> = ({
         </div>
       ) : (
         <>
-          <ThreeTradingChartBackground />
+          <Suspense fallback={null}>
+            <ThreeTradingChartBackground />
+          </Suspense>
           <div
             aria-hidden="true"
             className="pointer-events-none fixed inset-0 z-[1]"

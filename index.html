@@ -171,6 +171,42 @@
     <script>
       (function () {
         var shown = false;
+        var RETRY_KEY = '__zm_boot_retry_at';
+
+        function isSameOriginUrl(raw) {
+          if (!raw) return false;
+          try {
+            var u = new URL(raw, window.location.href);
+            return u.origin === window.location.origin;
+          } catch (_) {
+            return false;
+          }
+        }
+
+        function cacheBustReload() {
+          try {
+            var u = new URL(window.location.href);
+            u.searchParams.set('_zm_r', String(Date.now()));
+            window.location.replace(u.toString());
+          } catch (_) {
+            window.location.reload();
+          }
+        }
+
+        function tryOneTimeAutoReload() {
+          try {
+            var last = Number(window.sessionStorage.getItem(RETRY_KEY) || '0');
+            if (Date.now() - last > 15000) {
+              window.sessionStorage.setItem(RETRY_KEY, String(Date.now()));
+              cacheBustReload();
+              return true;
+            }
+          } catch (_) {
+            // sessionStorage may be blocked in strict private mode
+          }
+          return false;
+        }
+
         function showFatalFallback(msg) {
           if (window.__ZM_APP_MOUNTED || shown) return;
           var root = document.getElementById('root');
@@ -180,35 +216,43 @@
           var wrap = document.createElement('div');
           wrap.style.cssText = 'min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:#0b0e11;text-align:center;color:#f8fafc;';
           var inner = document.createElement('div');
-          inner.style.cssText = 'max-width:320px;';
+          inner.style.cssText = 'max-width:340px;';
           var p = document.createElement('p');
-          p.style.cssText = 'font-size:13px;line-height:1.5;color:#94a3b8;margin:0 0 16px;';
+          p.style.cssText = 'font-size:13px;line-height:1.55;color:#94a3b8;margin:0 0 16px;';
           p.textContent = msg;
           var btn = document.createElement('button');
           btn.type = 'button';
           btn.textContent = 'Reload';
-          btn.style.cssText = 'border:none;border-radius:10px;padding:9px 18px;font-size:13px;font-weight:700;cursor:pointer;background:#00e676;color:#04130a;';
+          btn.style.cssText = 'border:none;border-radius:10px;padding:10px 20px;font-size:13px;font-weight:700;cursor:pointer;background:#00e676;color:#04130a;';
           btn.addEventListener('click', function () {
-            window.location.reload();
+            try { window.sessionStorage.removeItem(RETRY_KEY); } catch (_) {}
+            cacheBustReload();
           });
           inner.appendChild(p);
           inner.appendChild(btn);
           wrap.appendChild(inner);
           root.appendChild(wrap);
         }
+
         window.addEventListener('error', function (evt) {
           if (window.__ZM_APP_MOUNTED) return;
           var target = evt && evt.target;
-          if (target && target !== window && target.tagName && target.tagName.toUpperCase() !== 'SCRIPT') {
+          // Ignore resource load errors except same-origin <script> tags
+          if (target && target !== window && target.tagName) {
+            if (target.tagName.toUpperCase() !== 'SCRIPT') return;
+            var src = target.getAttribute('src') || target.src || '';
+            if (!isSameOriginUrl(src)) return;
+            if (tryOneTimeAutoReload()) return;
+            showFatalFallback('Could not finish loading on this browser. Tap Reload, or open this link in Safari or Chrome.');
             return;
           }
+          // Ignore opaque cross-origin / browser extension runtime errors
+          var filename = (evt && evt.filename) || '';
+          var msg = (evt && evt.message) || '';
+          if (msg === 'Script error.' && !filename) return;
+          if (filename && !isSameOriginUrl(filename)) return;
           showFatalFallback('Could not finish loading on this browser. Tap Reload, or open this link in Safari or Chrome.');
         }, true);
-        window.addEventListener('unhandledrejection', function () {
-          if (!window.__ZM_APP_MOUNTED) {
-            showFatalFallback('Could not finish loading on this browser. Tap Reload, or open this link in Safari or Chrome.');
-          }
-        });
       })();
     </script>
     <noscript>

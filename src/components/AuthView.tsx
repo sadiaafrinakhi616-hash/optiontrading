@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -25,7 +25,12 @@ import {
   type OtpChallengePrompt,
 } from '../shared/emailAlerts';
 import { Logo } from './Logo';
-import { ThreeTradingChartBackground } from './ThreeTradingChartBackground';
+
+const ThreeTradingChartBackground = lazy(() =>
+  import('./ThreeTradingChartBackground').then((m) => ({
+    default: m.ThreeTradingChartBackground,
+  }))
+);
 
 export type AuthMode = 'login' | 'signup';
 
@@ -227,7 +232,9 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
   return (
     <div className="relative flex-1 overflow-auto p-4 sm:p-8 flex items-center justify-center bg-[#04060b]">
-      <ThreeTradingChartBackground />
+      <Suspense fallback={null}>
+        <ThreeTradingChartBackground />
+      </Suspense>
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 z-[1]"
