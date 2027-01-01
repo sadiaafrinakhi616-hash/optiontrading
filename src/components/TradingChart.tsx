@@ -46,6 +46,7 @@ import {
   type ActiveTrade,
   type AssetPayoutMap,
   type AssetSymbol,
+  type ClosedTrade,
   type OtcControlMap,
   type OtcMarketControl,
   type Timeframe,
@@ -83,6 +84,7 @@ import {
   getDefaultRightOffsetPixels,
   getResponsivePriceScaleMargins,
   parseSavedChartZoom,
+  resolveTimeCoordinateStable,
   shouldAutoScrollToLiveCandle,
   updatePriceScaleCompressionFromDrag,
   type OverlayBox,
@@ -128,6 +130,16 @@ import {
   type ScreenPoint,
 } from '../utils/chartDrawings';
 import { AssetSelector, type TickerQuote } from './AssetSelector';
+import {
+  PROFIT_POPUP_DURATION_MS,
+  PROFIT_POPUP_EXIT_MS,
+  PROFIT_POPUP_MAX_VISIBLE,
+  TradeProfitPopupLayer,
+  computeProfitPopupLayout,
+  selectFreshWinningTrades,
+  type ProfitPopupDomRefs,
+  type ProfitPopupEntry,
+} from './TradeProfitPopup';
 
 interface TradingChartProps {
   selectedSymbol: AssetSymbol;
@@ -139,6 +151,7 @@ interface TradingChartProps {
   otcControls?: OtcControlMap;
   onLivePrice: (symbol: AssetSymbol, price: number) => void;
   activeTrades: ActiveTrade[];
+  closedTrades?: ClosedTrade[];
   clockOffsetMs?: number;
   accountMode?: AccountMode;
   forexMarketOpen?: boolean;
@@ -205,6 +218,7 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   otcControls,
   onLivePrice,
   activeTrades,
+  closedTrades = [],
   clockOffsetMs = 0,
   accountMode = 'DEMO',
   forexMarketOpen = isForexMarketOpenUtc().open,
@@ -450,6 +464,314 @@ export const TradingChart: React.FC<TradingChartProps> = ({
   isLoadingRef.current = effectiveLoading;
   const isLightThemeRef = useRef(isLightTheme);
   isLightThemeRef.current = isLightTheme;
+
+  // Freshly settled winning trade popups (Obsidian Glass on-chart tickets)
+  const [profitPopups, setProfitPopups] = useState<ProfitPopupEntry[]>([]);
+  const profitPopupsRef = useRef<ProfitPopupEntry[]>([]);
+  profitPopupsRef.current = profitPopups;
+  const seenClosedTradeIdsRef = useRef<Set<string> | null>(null);
+  const profitDomRefsMapRef = useRef<Map<string, ProfitPopupDomRefs>>(new Map());
+  const profitTimersRef = useRef<
+    Map<
+      string,
+      {
+        dismissTimer: number | null;
+        removeTimer: number | null;
+        remainingMs: number;
+        startedAt: number;
+        hovered: boolean;
+      }
+    >
+  >(new Map());
+
+  const clearProfitTimers = useCallback((id: string) => {
+    const entry = profitTimersRef.current.get(id);
+    if (!entry) return;
+    if (entry.dismissTimer !== null) window.clearTimeout(entry.dismissTimer);
+    if (entry.removeTimer !== null) window.clearTimeout(entry.removeTimer);
+    profitTimersRef.current.delete(id);
+  }, []);
+
+  const dismissProfitPopup = useCallback(
+    (id: string) => {
+      const existingTimer = profitTimersRef.current.get(id);
+      if (existingTimer) {
+        if (existingTimer.dismissTimer !== null) {
+          window.clearTimeout(existingTimer.dismissTimer);
+          existingTimer.dismissTimer = null;
+        }
+        if (existingTimer.removeTimer !== null) return;
+      }
+      setProfitPopups((prev) => {
+        if (!prev.some((p) => p.trade.id === id)) return prev;
+        return prev.map((p) => (p.trade.id === id ? { ...p, exiting: true } : p));
+      });
+      const removeTimer = window.setTimeout(() => {
+        clearProfitTimers(id);
+        setProfitPopups((prev) => prev.filter((p) => p.trade.id !== id));
+      }, PROFIT_POPUP_EXIT_MS);
+      const nextEntry = existingTimer ?? {
+        dismissTimer: null,
+        removeTimer: null,
+        remainingMs: 0,
+        startedAt: Date.now(),
+        hovered: false,
+      };
+      nextEntry.removeTimer = removeTimer;
+      profitTimersRef.current.set(id, nextEntry);
+    },
+    [clearProfitTimers]
+  );
+
+  const scheduleProfitDismiss = useCallback(
+    (id: string, delayMs: number) => {
+      const current = profitTimersRef.current.get(id) ?? {
+        dismissTimer: null,
+        removeTimer: null,
+        remainingMs: delayMs,
+        startedAt: Date.now(),
+        hovered: false,
+      };
+      if (current.dismissTimer !== null) {
+        window.clearTimeout(current.dismissTimer);
+      }
+      current.remainingMs = Math.max(0, delayMs);
+      current.startedAt = Date.now();
+      current.dismissTimer = window.setTimeout(() => {
+        current.dismissTimer = null;
+        dismissProfitPopup(id);
+      }, current.remainingMs);
+      profitTimersRef.current.set(id, current);
+    },
+    [dismissProfitPopup]
+  );
+
+  const handleProfitHoverChange = useCallback(
+    (id: string, hovered: boolean) => {
+      const current = profitTimersRef.current.get(id);
+      if (!current || current.removeTimer !== null || current.hovered === hovered) return;
+      current.hovered = hovered;
+      if (hovered) {
+        if (current.dismissTimer !== null) {
+          window.clearTimeout(current.dismissTimer);
+          current.dismissTimer = null;
+        }
+        const elapsed = Date.now() - current.startedAt;
+        current.remainingMs = Math.max(1200, current.remainingMs - elapsed);
+      } else {
+        scheduleProfitDismiss(id, current.remainingMs);
+      }
+    },
+    [scheduleProfitDismiss]
+  );
+
+  const positionProfitPopups = useCallback(
+    (override?: {
+      paneWidth?: number;
+      paneHeight?: number;
+      latestBarX?: number | null;
+      barSpacing?: number;
+    }) => {
+      const popups = profitPopupsRef.current;
+      if (popups.length === 0) return;
+
+      const chart = chartApiRef.current;
+      const series = seriesRef.current;
+      const geom = geometryRef.current;
+      const paneWidth = override?.paneWidth ?? geom.width;
+      const paneHeight = override?.paneHeight ?? geom.height;
+      const latestBarX =
+        override?.latestBarX !== undefined ? override.latestBarX : geom.latestBarX;
+      const barSpacing = override?.barSpacing ?? geom.barSpacing;
+      if (!chart || !series || paneWidth <= 0 || paneHeight <= 0) return;
+
+      const candles = candlesRef.current;
+      const latestBarSec = candles.length > 0 ? candles[candles.length - 1].time : null;
+      const safeInterval = intervalSecondsRef.current;
+      const timeScale = chart.timeScale();
+      const timeToCoord = (t: number) => timeScale.timeToCoordinate(t as UTCTimestamp);
+
+      const usedRects: { left: number; right: number; top: number; bottom: number }[] = [];
+
+      const applyTransform = (
+        el: HTMLDivElement | null,
+        visible: boolean,
+        transform?: string,
+        widthPx?: number
+      ) => {
+        if (!el) return;
+        const nextDisplay = visible ? '' : 'none';
+        if (el.dataset.lastDisplay !== nextDisplay) {
+          el.dataset.lastDisplay = nextDisplay;
+          el.style.display = nextDisplay;
+        }
+        if (!visible) return;
+        if (transform && el.dataset.lastTransform !== transform) {
+          el.dataset.lastTransform = transform;
+          el.style.transform = transform;
+        }
+        if (typeof widthPx === 'number') {
+          const w = `${Math.round(widthPx)}px`;
+          if (el.dataset.lastWidth !== w) {
+            el.dataset.lastWidth = w;
+            el.style.width = w;
+          }
+        }
+      };
+
+      for (let i = 0; i < popups.length; i += 1) {
+        const popup = popups[i];
+        const refs = profitDomRefsMapRef.current.get(popup.trade.id);
+        if (!refs) continue;
+
+        const targetSec = (popup.trade.expiresAt || popup.trade.settledAt) / 1000;
+        const anchorX = resolveTimeCoordinateStable({
+          targetSec,
+          exactBarX: null,
+          candles,
+          latestBarSec,
+          latestBarX,
+          barSpacing,
+          intervalSeconds: safeInterval,
+          timeToCoord,
+        });
+        const anchorY = series.priceToCoordinate(popup.trade.closePrice);
+
+        const layout = computeProfitPopupLayout({
+          anchorX: typeof anchorX === 'number' && Number.isFinite(anchorX) ? anchorX : null,
+          anchorY: typeof anchorY === 'number' && Number.isFinite(anchorY) ? anchorY : null,
+          paneWidth,
+          paneHeight,
+          stackIndex: i,
+          usedCardRects: usedRects,
+        });
+
+        usedRects.push({
+          left: layout.cardLeft,
+          right: layout.cardLeft + layout.cardWidth,
+          top: layout.cardTop,
+          bottom: layout.cardTop + layout.cardHeight,
+        });
+
+        applyTransform(
+          refs.guideLineEl,
+          layout.showAnchor,
+          `translate3d(${Math.round(layout.anchorX)}px, 0, 0)`
+        );
+        applyTransform(
+          refs.beaconEl,
+          layout.showAnchor,
+          `translate3d(${Math.round(layout.anchorX)}px, ${Math.round(layout.anchorY)}px, 0)`
+        );
+        applyTransform(
+          refs.connectorEl,
+          layout.showConnector,
+          `translate3d(${Math.round(layout.connectorLeft)}px, ${Math.round(layout.connectorY)}px, 0)`,
+          layout.connectorWidth
+        );
+        applyTransform(
+          refs.cardWrapEl,
+          true,
+          `translate3d(${Math.round(layout.cardLeft)}px, ${Math.round(layout.cardTop)}px, 0)`,
+          layout.cardWidth
+        );
+      }
+    },
+    []
+  );
+  const positionProfitPopupsRef = useRef(positionProfitPopups);
+  positionProfitPopupsRef.current = positionProfitPopups;
+
+  const registerProfitDom = useCallback(
+    (id: string, refs: ProfitPopupDomRefs | null) => {
+      if (refs) {
+        profitDomRefsMapRef.current.set(id, refs);
+        positionProfitPopupsRef.current();
+      } else {
+        profitDomRefsMapRef.current.delete(id);
+      }
+    },
+    []
+  );
+
+  // Detect freshly settled winning trades for the active symbol
+  useEffect(() => {
+    if (seenClosedTradeIdsRef.current === null) {
+      seenClosedTradeIdsRef.current = new Set(closedTrades.map((t) => t.id));
+      return;
+    }
+
+    const seen = seenClosedTradeIdsRef.current;
+    const nowMs = Date.now() + clockOffsetRef.current;
+    const freshWins = selectFreshWinningTrades({
+      closedTrades,
+      selectedSymbol,
+      seenIds: seen,
+      nowMs,
+    });
+
+    // Mark every observed closed trade as seen so switching symbols never replays old trades
+    for (const trade of closedTrades) {
+      seen.add(trade.id);
+    }
+
+    if (freshWins.length === 0) return;
+
+    const newestWins = freshWins.slice(0, PROFIT_POPUP_MAX_VISIBLE);
+    setProfitPopups((prev) => {
+      const existingIds = new Set(prev.map((p) => p.trade.id));
+      const additions: ProfitPopupEntry[] = newestWins
+        .filter((t) => !existingIds.has(t.id))
+        .map((trade) => ({ trade, createdAt: Date.now(), exiting: false }));
+      if (additions.length === 0) return prev;
+      const merged = [...additions, ...prev].slice(0, PROFIT_POPUP_MAX_VISIBLE);
+      const keptIds = new Set(merged.map((m) => m.trade.id));
+      for (const old of prev) {
+        if (!keptIds.has(old.trade.id)) {
+          clearProfitTimers(old.trade.id);
+        }
+      }
+      return merged;
+    });
+
+    for (const win of newestWins) {
+      scheduleProfitDismiss(win.id, PROFIT_POPUP_DURATION_MS);
+    }
+  }, [closedTrades, selectedSymbol, scheduleProfitDismiss, clearProfitTimers]);
+
+  // Clear visible symbol-anchored popups when switching assets
+  useEffect(() => {
+    setProfitPopups((prev) => {
+      const kept = prev.filter((p) => p.trade.symbol === selectedSymbol);
+      if (kept.length === prev.length) return prev;
+      const keptIds = new Set(kept.map((p) => p.trade.id));
+      for (const old of prev) {
+        if (!keptIds.has(old.trade.id)) {
+          clearProfitTimers(old.trade.id);
+        }
+      }
+      return kept;
+    });
+  }, [selectedSymbol, clearProfitTimers]);
+
+  // Immediately reposition whenever active popups or loading state changes
+  useEffect(() => {
+    if (profitPopups.length > 0 && !effectiveLoading) {
+      positionProfitPopupsRef.current();
+    }
+  }, [profitPopups, effectiveLoading, timeframe]);
+
+  // Clean up any pending auto-dismiss timers on unmount
+  useEffect(() => {
+    const timersMap = profitTimersRef.current;
+    return () => {
+      timersMap.forEach((entry) => {
+        if (entry.dismissTimer !== null) window.clearTimeout(entry.dismissTimer);
+        if (entry.removeTimer !== null) window.clearTimeout(entry.removeTimer);
+      });
+      timersMap.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isRealPair && chartViewMode === 'tradingview') {
@@ -2784,6 +3106,15 @@ export const TradingChart: React.FC<TradingChartProps> = ({
       if (!showSwingLow) {
         applyDomBox(swingLowBoxRef.current, false);
       }
+
+      if (profitPopupsRef.current.length > 0 && !effectiveLoadingRef.current) {
+        positionProfitPopupsRef.current({
+          paneWidth: snapshot.paneWidth,
+          paneHeight: snapshot.paneHeight,
+          latestBarX: snapshot.latestBarX,
+          barSpacing: snapshot.barSpacing,
+        });
+      }
     },
     [selectedSymbol]
   );
@@ -4618,6 +4949,17 @@ export const TradingChart: React.FC<TradingChartProps> = ({
             />
           ))}
         </div>
+
+        {/* Premium On-Chart Trade Profit Settlement Tickets (anchored to candle close) */}
+        {!showOfficialTvWidget && !effectiveLoading && profitPopups.length > 0 && (
+          <TradeProfitPopupLayer
+            entries={profitPopups}
+            isLightTheme={isLightTheme}
+            onDismiss={dismissProfitPopup}
+            onHoverChange={handleProfitHoverChange}
+            registerDom={registerProfitDom}
+          />
+        )}
 
         {isScrolledBack && !effectiveLoading && (
           <button

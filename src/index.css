@@ -191,3 +191,103 @@ html[data-theme='light'] ::-webkit-scrollbar-thumb {
 ::-webkit-scrollbar-thumb:hover {
   background: #303c4d;
 }
+
+/* On-Chart Trade Profit Settlement Ticket Animations (Compositor-Only) */
+@keyframes profitCardEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.92);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -1px, 0) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes profitCardExit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.95);
+  }
+}
+
+@keyframes profitBeaconRipple {
+  0% {
+    opacity: 0.72;
+    transform: translate(-50%, -50%) scale(0.8);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.8);
+  }
+}
+
+@keyframes profitProgressDrain {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes profitCheckDraw {
+  from {
+    stroke-dashoffset: 18;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.profit-card-enter {
+  animation: profitCardEnter 320ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.profit-card-exit {
+  animation: profitCardExit 220ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.profit-beacon-ripple {
+  animation: profitBeaconRipple 1800ms cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.profit-progress-bar {
+  transform-origin: left center;
+  animation: profitProgressDrain var(--profit-duration, 9000ms) linear forwards;
+}
+
+.profit-card-surface:hover .profit-progress-bar {
+  animation-play-state: paused;
+}
+
+.profit-check-path {
+  stroke-dasharray: 18;
+  stroke-dashoffset: 18;
+  animation: profitCheckDraw 420ms cubic-bezier(0.16, 1, 0.3, 1) 120ms forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .profit-card-enter,
+  .profit-card-exit,
+  .profit-beacon-ripple,
+  .profit-progress-bar,
+  .profit-check-path {
+    animation: none !important;
+  }
+  .profit-check-path {
+    stroke-dashoffset: 0;
+  }
+  .profit-beacon-ripple {
+    opacity: 0;
+  }
+}
+

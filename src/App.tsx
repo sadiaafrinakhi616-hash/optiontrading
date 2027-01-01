@@ -8795,6 +8795,7 @@ export default function App() {
                   otcControls={otcControls}
                   onLivePrice={handleLivePrice}
                   activeTrades={account.activeTrades}
+                  closedTrades={account.closedTrades}
                   clockOffsetMs={clockOffsetMs}
                   accountMode={account.accountMode}
                   forexMarketOpen={forexMarketOpen}
