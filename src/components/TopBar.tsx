@@ -28,6 +28,7 @@ interface TopBarProps {
   balance: number;
   demoBalance: number;
   liveBalance: number;
+  balanceLoading?: boolean;
   activeTradesCount: number;
   user: UserProfile | null;
   switchingAccount?: boolean;
@@ -53,6 +54,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   balance,
   demoBalance,
   liveBalance,
+  balanceLoading = false,
   activeTradesCount,
   user,
   switchingAccount = false,
@@ -169,7 +171,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => setSwitcherOpen((prev) => !prev)}
             aria-haspopup="menu"
             aria-expanded={switcherOpen}
-            aria-label={`Switch account, currently ${isLive ? 'Live' : 'Demo'} account with balance ${formatCurrency(balance)}`}
+            aria-label={`Switch account, currently ${isLive ? 'Live' : 'Demo'} account${balanceLoading && isLive ? ' (loading balance)' : ` with balance ${formatCurrency(balance)}`}`}
             data-testid="account-switcher-trigger"
             className={`flex items-center gap-1.5 sm:gap-2.5 bg-gradient-to-b from-[#121721] to-[#05070a] hover:from-[#171e2b] hover:to-[#080b10] border rounded-lg min-h-[34px] px-2 sm:px-3 py-1 sm:py-1.5 transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_4px_12px_rgba(0,0,0,0.75)] ${
               isLive ? 'border-[#00c853]/45' : 'border-[#38bdf8]/45'
@@ -201,9 +203,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </span>
               <span
                 data-testid="account-balance"
-                className="text-[11px] sm:text-[15px] font-semibold text-white font-mono tabular-nums whitespace-nowrap mt-0.5 sm:mt-0"
+                className="text-[11px] sm:text-[15px] font-semibold text-white font-mono tabular-nums whitespace-nowrap mt-0.5 sm:mt-0 inline-flex items-center"
               >
-                {formatCurrency(balance)}
+                {balanceLoading && isLive ? (
+                  <span
+                    aria-label="Loading live balance"
+                    className="inline-block h-3.5 w-14 sm:h-4 sm:w-16 rounded bg-white/15 animate-pulse"
+                  />
+                ) : (
+                  formatCurrency(balance)
+                )}
               </span>
               </div>
             </div>
@@ -263,9 +272,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <div className="flex items-center gap-2 shrink-0">
                   <span
                     data-testid="menu-live-balance"
-                    className="text-sm font-mono tabular-nums font-bold text-white"
+                    className="text-sm font-mono tabular-nums font-bold text-white inline-flex items-center"
                   >
-                    {formatCurrency(liveBalance)}
+                    {balanceLoading ? (
+                      <span
+                        aria-label="Loading live balance"
+                        className="inline-block h-4 w-16 rounded bg-white/15 animate-pulse"
+                      />
+                    ) : (
+                      formatCurrency(liveBalance)
+                    )}
                   </span>
                   {isLive && <Check className="w-4 h-4 text-[#00c853]" aria-hidden="true" />}
                 </div>
@@ -382,7 +398,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 )}
               </button>
 
-              {isLive && liveBalance < 10 && (
+              {isLive && !balanceLoading && liveBalance < 10 && (
                 <button
                   type="button"
                   onClick={() => {

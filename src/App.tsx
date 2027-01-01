@@ -759,6 +759,9 @@ export default function App() {
   const isOwnerAdmin = isOwnerAdminEmail(user?.email);
   const [authChecked, setAuthChecked] = useState(false);
   const [isHydratingAccount, setIsHydratingAccount] = useState(false);
+  const [liveBalanceLoaded, setLiveBalanceLoaded] = useState(false);
+  const liveBalanceLoadedRef = useRef(false);
+  liveBalanceLoadedRef.current = liveBalanceLoaded;
   const [demoAccessGranted, setDemoAccessGranted] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const params = new URLSearchParams(window.location.search);
@@ -1253,35 +1256,86 @@ export default function App() {
   const applyInitialAccountHint = useCallback(
     (profile: UserProfile, state?: AccountState | null) => {
       const sameOwner = accountStateOwnerRef.current === profile.id;
-      // When Supabase is configured and browser direct reads are available, avoid flashing stale balances before hydration finishes.
+      // When Supabase is configured and browser direct reads are available, still show a
+      // server-confirmed balance immediately instead of wiping liveBalance back to $0.00.
       if (
         getSupabaseConfig().configured &&
         !supabaseDirectReadBlockedRef.current &&
         !isSupabaseAnonBlocked()
       ) {
+        const hasConfirmedServerHint = Boolean(
+          state &&
+            ((typeof state.liveBalance === 'number' && Number.isFinite(state.liveBalance) && state.liveBalance > 0) ||
+              (typeof state.ledgerUpdatedAt === 'number' && state.ledgerUpdatedAt > 0))
+        );
         accountStateOwnerRef.current = profile.id;
-        if (!sameOwner) {
+        if (!sameOwner || hasConfirmedServerHint) {
           const preferredMode = readPreferredAccountMode(profile.id);
           const hintMode: AccountMode =
             preferredMode === 'LIVE' || state?.accountMode === 'LIVE' ? 'LIVE' : 'DEMO';
-          liveLedgerRef.current = {
-            liveBalance: 0,
-            activeTrades: [],
-            closedTrades: [],
-            transactions: [],
-          };
-          latestLiveClosedTradesRef.current = [];
+          const hintLiveBalance =
+            hasConfirmedServerHint && typeof state?.liveBalance === 'number' && Number.isFinite(state.liveBalance)
+              ? Math.max(0, state.liveBalance)
+              : sameOwner
+                ? liveLedgerRef.current.liveBalance
+                : 0;
+          const hintDemoBalance =
+            typeof state?.demoBalance === 'number' && Number.isFinite(state.demoBalance)
+              ? Math.max(0, state.demoBalance)
+              : demoLedgerRef.current.demoBalance;
+          if (!sameOwner) {
+            liveLedgerRef.current = {
+              liveBalance: hintLiveBalance,
+              activeTrades: hasConfirmedServerHint && Array.isArray(state?.activeTrades) ? state.activeTrades : [],
+              closedTrades: hasConfirmedServerHint && Array.isArray(state?.closedTrades) ? state.closedTrades : [],
+              transactions: hasConfirmedServerHint && Array.isArray(state?.transactions) ? state.transactions : [],
+            };
+            latestLiveClosedTradesRef.current =
+              hasConfirmedServerHint && Array.isArray(state?.closedTrades)
+                ? mergeClosedTradesById(state.closedTrades, [], 500)
+                : [];
+          } else if (hasConfirmedServerHint && liveLedgerRef.current.liveBalance === 0 && hintLiveBalance > 0) {
+            liveLedgerRef.current = {
+              ...liveLedgerRef.current,
+              liveBalance: hintLiveBalance,
+            };
+          }
+          if (hasConfirmedServerHint) {
+            liveBalanceLoadedRef.current = true;
+            setLiveBalanceLoaded(true);
+          }
           setAccount((prev) => {
+            const nextLive =
+              hasConfirmedServerHint && (prev.liveBalance === 0 || !sameOwner)
+                ? hintLiveBalance
+                : prev.liveBalance;
             const updated: AccountState = {
               ...prev,
-              accountMode: hintMode,
-              demoBalance: demoLedgerRef.current.demoBalance,
-              liveBalance: 0,
-              balance: hintMode === 'LIVE' ? 0 : demoLedgerRef.current.demoBalance,
-              activeTrades: hintMode === 'LIVE' ? [] : demoLedgerRef.current.activeTrades,
-              closedTrades: hintMode === 'LIVE' ? [] : demoLedgerRef.current.closedTrades,
-              transactions: hintMode === 'LIVE' ? [] : demoLedgerRef.current.transactions,
-              ledgerUpdatedAt: 0,
+              accountMode: sameOwner ? prev.accountMode : hintMode,
+              demoBalance: hintDemoBalance,
+              liveBalance: nextLive,
+              balance: (sameOwner ? prev.accountMode : hintMode) === 'LIVE' ? nextLive : hintDemoBalance,
+              activeTrades:
+                sameOwner
+                  ? prev.activeTrades
+                  : hintMode === 'LIVE'
+                    ? liveLedgerRef.current.activeTrades
+                    : demoLedgerRef.current.activeTrades,
+              closedTrades:
+                sameOwner
+                  ? prev.closedTrades
+                  : hintMode === 'LIVE'
+                    ? liveLedgerRef.current.closedTrades
+                    : demoLedgerRef.current.closedTrades,
+              transactions:
+                sameOwner
+                  ? prev.transactions
+                  : hintMode === 'LIVE'
+                    ? liveLedgerRef.current.transactions
+                    : demoLedgerRef.current.transactions,
+              ledgerUpdatedAt: sameOwner
+                ? Math.max(prev.ledgerUpdatedAt ?? 0, state?.ledgerUpdatedAt ?? 0)
+                : state?.ledgerUpdatedAt ?? 0,
             };
             accountRef.current = updated;
             return updated;
@@ -1850,6 +1904,8 @@ export default function App() {
             transactions: reconciled.transactions,
           };
           quotexAccountModeRef.current = 'LIVE';
+          liveBalanceLoadedRef.current = true;
+          setLiveBalanceLoaded(true);
           accountRef.current = reconciled;
           return reconciled;
         }
@@ -2542,7 +2598,15 @@ export default function App() {
         : Math.max(0, Math.floor(seedHint?.closedTradesCount ?? accountRef.current.closedTrades.length));
       const todayKey = getUtcDayKey(Date.now() + clockOffsetMsRef.current);
       try {
-        let [snapshot, cloudSubs, cloudDailyRows, cloudLeaderboardRes] = await Promise.all([
+        // Start secondary daily-history and leaderboard fetches in parallel without blocking balance hydration.
+        const dailyBalancesPromise = loadDailyBalancesFromSupabase(profile.id, profile.email).catch(
+          () => []
+        );
+        const leaderboardPromise = loadDailyLeaderboardFromSupabaseSafe(todayKey).catch(() => ({
+          ok: false,
+          entries: [] as CloudRestoredLeaderboardDailyEntry[],
+        }));
+        let [snapshot, cloudSubs] = await Promise.all([
           loadUserProfileSnapshotFromSupabase(profile.id, profile.email).catch(() => ({
             quotexUser: null,
             account: null,
@@ -2554,14 +2618,36 @@ export default function App() {
             userName: profile.fullName,
             userEmail: profile.email,
           }).catch(() => null),
-          loadDailyBalancesFromSupabase(profile.id, profile.email).catch(() => []),
-          loadDailyLeaderboardFromSupabaseSafe(todayKey).catch(() => ({
-            ok: false,
-            entries: [] as CloudRestoredLeaderboardDailyEntry[],
-          })),
         ]);
-        let cloudLeaderboard = cloudLeaderboardRes.entries;
-        let cloudLeaderboardOk = cloudLeaderboardRes.ok;
+        let cloudDailyRows: DailyBalanceDoc[] = [];
+        let cloudLeaderboard: CloudRestoredLeaderboardDailyEntry[] = [];
+        let cloudLeaderboardOk = false;
+
+        // Apply daily balances & leaderboard asynchronously once ready (never delays showing liveBalance).
+        let skipAsyncSecondary = false;
+        void dailyBalancesPromise.then((rows) => {
+          if (skipAsyncSecondary || currentUserRef.current?.id !== profile.id || rows.length === 0) return;
+          setDailyBalances((prev) => {
+            const byDate = new Map(prev.map((d) => [d.dateKey, d]));
+            for (const row of rows) {
+              const existing = byDate.get(row.dateKey);
+              if (
+                !existing ||
+                row.tradesCount >= existing.tradesCount ||
+                (row.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)
+              ) {
+                byDate.set(row.dateKey, row);
+              }
+            }
+            return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+          });
+        });
+        void leaderboardPromise.then((res) => {
+          if (skipAsyncSecondary || currentUserRef.current?.id !== profile.id || !res.ok || !isSupabaseConfigured) {
+            return;
+          }
+          commitDailyLeaderboardEntries(res.entries);
+        });
 
         if (currentUserRef.current?.id !== profile.id) {
           return true;
@@ -2714,6 +2800,7 @@ export default function App() {
             return true;
           }
           if (refreshedAfterSettle) {
+            skipAsyncSecondary = true;
             snapshot = refreshedAfterSettle.snapshot;
             cloudSubs = refreshedAfterSettle.subcollections;
             cloudDailyRows = refreshedAfterSettle.dailyBalances;
@@ -3103,6 +3190,8 @@ export default function App() {
             accountRef.current = updated;
             return updated;
           });
+          liveBalanceLoadedRef.current = true;
+          setLiveBalanceLoaded(true);
           supabaseDirectReadBlockedRef.current = false;
           return true;
         }
@@ -3110,6 +3199,8 @@ export default function App() {
           supabaseDirectReadBlockedRef.current = true;
           return false;
         }
+        liveBalanceLoadedRef.current = true;
+        setLiveBalanceLoaded(true);
         return true;
       } finally {
         hasHydratedUserAccountRef.current = true;
@@ -3170,10 +3261,9 @@ export default function App() {
           ? withBootTimeout<Response | null>(apiFetch('/api/auth/me').catch(() => null), 8000, null)
           : Promise.resolve(null);
 
-      await Promise.all([
-        withBootTimeout(runtimeConfigPromise, 2000, getSupabaseConfig()),
-        withBootTimeout(earlyTickersPromise, 2000, undefined),
-      ]);
+      // Never block auth/balance hydration on market tickers; tickers stream in asynchronously.
+      void earlyTickersPromise;
+      await withBootTimeout(runtimeConfigPromise, 1200, getSupabaseConfig());
       if (isBootstrapAborted()) {
         if (authRequestEpochRef.current !== bootstrapEpoch) {
           return;
@@ -3268,54 +3358,93 @@ export default function App() {
               if (isBootstrapAborted()) {
                 return;
               }
+              const hasConfirmedServerBalance = Boolean(
+                authData.state &&
+                  ((typeof authData.state.liveBalance === 'number' &&
+                    Number.isFinite(authData.state.liveBalance) &&
+                    authData.state.liveBalance > 0) ||
+                    (typeof authData.state.ledgerUpdatedAt === 'number' &&
+                      authData.state.ledgerUpdatedAt > 0) ||
+                    !getSupabaseConfig().configured)
+              );
               const shouldShowHydrationLoader =
-                !hasHydratedUserAccountRef.current && !currentUserRef.current;
+                !hasHydratedUserAccountRef.current &&
+                !currentUserRef.current &&
+                !hasConfirmedServerBalance;
               currentUserRef.current = authData.user;
               persistActiveSession(authData.token ?? authTokenRef.current, authData.user);
-              if (!getSupabaseConfig().configured) {
-                applyInitialAccountHint(authData.user, authData.state);
+              // Apply server-confirmed balance immediately so mobile users never see fake $0.00.
+              applyInitialAccountHint(authData.user, authData.state);
+              if (hasConfirmedServerBalance) {
+                liveBalanceLoadedRef.current = true;
+                setLiveBalanceLoaded(true);
               }
               if (shouldShowHydrationLoader) {
                 setIsHydratingAccount(true);
               }
               setUser(authData.user);
+              setAuthChecked(true);
               try {
                 let hydrationFailed = false;
                 const shouldBypassBrowserCloud =
                   isSupabaseAnonBlocked() || supabaseDirectReadBlockedRef.current;
-                const hydratedFromBrowserCloud = shouldBypassBrowserCloud
-                  ? false
-                  : await withBootTimeout(
-                      hydrateUserFromSupabase(authData.user, {
-                        liveBalance: authData.state?.liveBalance,
-                        demoBalance: authData.state?.demoBalance,
-                        accountMode: authData.state?.accountMode,
-                        closedTradesCount: authData.state?.closedTrades?.length,
-                      }).catch(() => {
-                        hydrationFailed = true;
-                        return false;
-                      }),
-                      4000,
-                      false
-                    );
-                if (isBootstrapAborted()) {
-                  return;
-                }
-                if (getSupabaseConfig().configured) {
-                  if (!hydratedFromBrowserCloud && authData.state) {
-                    supabaseDirectReadBlockedRef.current = true;
-                    applyAccountState(authData.state, { authoritativeMutation: true });
-                  } else if (hydrationFailed && !quotexUserRef.current && authData.state) {
-                    applyAccountState(authData.state, { authoritativeMutation: true });
-                    showToast('error', 'Could not reach Supabase balance. Showing server-confirmed balance.');
-                  } else {
-                    applyServerMetadataOnly(authData.state);
-                    if (hydrationFailed) {
-                      showToast('error', 'Could not refresh balance from database. Showing last confirmed state.');
-                    }
-                  }
+                if (getSupabaseConfig().configured && !shouldBypassBrowserCloud && hasConfirmedServerBalance) {
+                  // Already displaying real server-confirmed balance — reconcile direct Supabase in background!
+                  applyServerMetadataOnly(authData.state);
+                  void hydrateUserFromSupabase(authData.user, {
+                    liveBalance: authData.state?.liveBalance,
+                    demoBalance: authData.state?.demoBalance,
+                    accountMode: authData.state?.accountMode,
+                    closedTradesCount: authData.state?.closedTrades?.length,
+                  })
+                    .then((ok) => {
+                      if (!ok && authRequestEpochRef.current === bootstrapEpoch && authData.state) {
+                        supabaseDirectReadBlockedRef.current = true;
+                        applyAccountState(authData.state, { authoritativeMutation: true });
+                      }
+                      if (authRequestEpochRef.current === bootstrapEpoch) {
+                        liveBalanceLoadedRef.current = true;
+                        setLiveBalanceLoaded(true);
+                      }
+                    })
+                    .catch(() => undefined);
                 } else {
-                  applyAccountState(authData.state);
+                  const hydratedFromBrowserCloud = shouldBypassBrowserCloud
+                    ? false
+                    : await withBootTimeout(
+                        hydrateUserFromSupabase(authData.user, {
+                          liveBalance: authData.state?.liveBalance,
+                          demoBalance: authData.state?.demoBalance,
+                          accountMode: authData.state?.accountMode,
+                          closedTradesCount: authData.state?.closedTrades?.length,
+                        }).catch(() => {
+                          hydrationFailed = true;
+                          return false;
+                        }),
+                        3500,
+                        false
+                      );
+                  if (isBootstrapAborted()) {
+                    return;
+                  }
+                  if (getSupabaseConfig().configured) {
+                    if (!hydratedFromBrowserCloud && authData.state) {
+                      supabaseDirectReadBlockedRef.current = true;
+                      applyAccountState(authData.state, { authoritativeMutation: true });
+                    } else if (hydrationFailed && !quotexUserRef.current && authData.state) {
+                      applyAccountState(authData.state, { authoritativeMutation: true });
+                      showToast('error', 'Could not reach Supabase balance. Showing server-confirmed balance.');
+                    } else {
+                      applyServerMetadataOnly(authData.state);
+                      if (hydrationFailed) {
+                        showToast('error', 'Could not refresh balance from database. Showing last confirmed state.');
+                      }
+                    }
+                  } else {
+                    applyAccountState(authData.state);
+                  }
+                  liveBalanceLoadedRef.current = true;
+                  setLiveBalanceLoaded(true);
                 }
               } finally {
                 if (shouldShowHydrationLoader) {
@@ -4826,10 +4955,10 @@ export default function App() {
 
   // Load initial session, account state, and refresh all market tickers periodically
   useEffect(() => {
-    // Hard safety net: never leave the user stuck on the splash spinner if cloud/network stalls
+    // Hard safety net: never leave mobile users stuck on the splash spinner if cloud/network stalls
     const bootFailsafe = window.setTimeout(() => {
       setAuthChecked(true);
-    }, 10000);
+    }, 5000);
     void bootstrapSessionAndMarket().finally(() => {
       window.clearTimeout(bootFailsafe);
     });
@@ -6108,6 +6237,8 @@ export default function App() {
       }
       walletRequestsOwnerRef.current = nextUserId;
       accountStateOwnerRef.current = nextUserId;
+      liveBalanceLoadedRef.current = false;
+      setLiveBalanceLoaded(false);
       quotexAccountModeRef.current = 'DEMO';
       setAccount((prev) => {
         const updated: AccountState = {
@@ -6594,6 +6725,8 @@ export default function App() {
     firebaseUidRef.current = null;
     setFirebaseActiveUser(null);
     setIsHydratingAccount(false);
+    liveBalanceLoadedRef.current = false;
+    setLiveBalanceLoaded(false);
     hasHydratedUserAccountRef.current = false;
     accountStateOwnerRef.current = null;
     walletRequestsOwnerRef.current = null;
@@ -8500,6 +8633,7 @@ export default function App() {
         balance={account.balance}
         demoBalance={account.demoBalance}
         liveBalance={account.liveBalance}
+        balanceLoading={account.accountMode === 'LIVE' && Boolean(user) && !liveBalanceLoaded}
         activeTradesCount={account.activeTrades.length}
         user={user}
         switchingAccount={isSwitchingAccount}

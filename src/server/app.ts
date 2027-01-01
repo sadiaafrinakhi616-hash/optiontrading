@@ -2395,9 +2395,11 @@ export async function createBrokerApp(
   app.get('/api/auth/me', async (req, res) => {
     maybeLazyStepMarkets();
     if (isServerSupabaseConfigured()) {
-      // Hydrate platform first so a cached platform snapshot never overwrites fresh user balance/trades.
-      await hydratePlatformFromCloud(false, { skipAdmin: true });
-      await hydrateAuthenticatedUserFromHeaders(req, true);
+      // skipAdmin ensures platform hydration never touches user balances, so both run safely in parallel.
+      await Promise.all([
+        hydratePlatformFromCloud(false, { skipAdmin: true }),
+        hydrateAuthenticatedUserFromHeaders(req, true),
+      ]);
     } else {
       await hydrateAuthenticatedUserFromHeaders(req);
     }
@@ -2416,9 +2418,6 @@ export async function createBrokerApp(
         [],
         settled.newlyClosedLive
       );
-    }
-    if (ctx.user) {
-      await syncUserKycFromCloudIfNeeded(ctx.user, false);
     }
     let freshToken: string | undefined;
     if (ctx.user) {
