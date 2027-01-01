@@ -615,14 +615,17 @@ function loadTerminalPrefs(): TerminalPrefs {
     const raw = window.localStorage.getItem(TERMINAL_PREFS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<TerminalPrefs>;
+    const resolvedSymbol = isValidAssetSymbol(parsed.selectedSymbol)
+      ? parsed.selectedSymbol
+      : defaults.selectedSymbol;
+    const rawDuration = isValidExpiration(parsed.durationSeconds)
+      ? parsed.durationSeconds
+      : defaults.durationSeconds;
     return {
-      selectedSymbol: isValidAssetSymbol(parsed.selectedSymbol)
-        ? parsed.selectedSymbol
-        : defaults.selectedSymbol,
+      selectedSymbol: resolvedSymbol,
       timeframe: isValidTimeframe(parsed.timeframe) ? parsed.timeframe : defaults.timeframe,
-      durationSeconds: isValidExpiration(parsed.durationSeconds)
-        ? parsed.durationSeconds
-        : defaults.durationSeconds,
+      durationSeconds:
+        !isOtcSymbol(resolvedSymbol) && rawDuration < 60 ? 60 : rawDuration,
       expiryMode: parsed.expiryMode === 'clock' ? 'clock' : 'timer',
       investment:
         typeof parsed.investment === 'number' &&
@@ -1078,6 +1081,13 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [selectedSymbol, timeframe, durationSeconds, expiryMode, investment]);
+
+  // 5s, 15s, and 30s timer expirations are OTC-only; reset to 01:00 on Real Forex pairs
+  useEffect(() => {
+    if (!isOtcSymbol(selectedSymbol) && durationSeconds < 60) {
+      setDurationSeconds(60);
+    }
+  }, [selectedSymbol, durationSeconds]);
 
   useEffect(() => {
     if (expiryMode !== 'clock') return;

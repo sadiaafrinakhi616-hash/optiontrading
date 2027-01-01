@@ -2279,7 +2279,7 @@ export async function loadUserSubcollectionsFromSupabase(
       const openedAt = q.openedAt ?? Math.max(0, settledAt - 60_000);
       const expiresAt = q.expiresAt ?? settledAt;
       const durationSec = Math.max(
-        30,
+        5,
         Math.round((expiresAt - openedAt) / 1000)
       ) as ClosedTrade['durationSeconds'];
       const symbol =

@@ -10,8 +10,8 @@ import {
 } from 'lucide-react';
 import {
   ASSET_MAP,
-  EXPIRATION_OPTIONS,
   EXPIRATION_PRESET_GRID,
+  OTC_FAST_EXPIRATION_PRESETS,
   calculatePayout,
   evaluateFloatingOutcome,
   formatAssetPrice,
@@ -19,6 +19,7 @@ import {
   formatCountdown,
   formatCurrency,
   getClockExpirySlots,
+  getExpirationOptionsForSymbol,
   getFirstAvailableClockExpiryMs,
   isForexMarketOpenUtc,
   isRealMarketSymbol,
@@ -229,10 +230,11 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
       onChangeClockExpiryMs?.(clockSlots[nextIdx].expiresAtMs);
       return;
     }
-    const idx = EXPIRATION_OPTIONS.findIndex((o) => o.seconds === durationSeconds);
+    const options = getExpirationOptionsForSymbol(selectedSymbol);
+    const idx = options.findIndex((o) => o.seconds === durationSeconds);
     const currentIdx = idx >= 0 ? idx : 0;
-    const nextIdx = (currentIdx + dir + EXPIRATION_OPTIONS.length) % EXPIRATION_OPTIONS.length;
-    onChangeDuration(EXPIRATION_OPTIONS[nextIdx].seconds);
+    const nextIdx = (currentIdx + dir + options.length) % options.length;
+    onChangeDuration(options[nextIdx].seconds);
   };
 
   const canAfford =
@@ -410,6 +412,31 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                   </>
                 ) : (
                   <>
+                    {!isRealPair && (
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {OTC_FAST_EXPIRATION_PRESETS.map((opt) => {
+                          const active = durationSeconds === opt.seconds;
+                          return (
+                            <button
+                              key={`mob-dur-${opt.seconds}`}
+                              type="button"
+                              data-testid={`mobile-time-preset-${opt.seconds}`}
+                              onClick={() => {
+                                onChangeDuration(opt.seconds);
+                                setMobileTimeMenuOpen(false);
+                              }}
+                              className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#2563eb] text-white'
+                                  : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="grid grid-cols-4 gap-1.5">
                       {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
                         const active = durationSeconds === opt.seconds;
@@ -759,6 +786,31 @@ export const TradeExecutionPanel: React.FC<TradeExecutionPanelProps> = ({
                   </>
                 ) : (
                   <>
+                    {!isRealPair && (
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {OTC_FAST_EXPIRATION_PRESETS.map((opt) => {
+                          const active = durationSeconds === opt.seconds;
+                          return (
+                            <button
+                              key={`desk-dur-${opt.seconds}`}
+                              type="button"
+                              data-testid={`desktop-time-preset-${opt.seconds}`}
+                              onClick={() => {
+                                onChangeDuration(opt.seconds);
+                                setDesktopTimeMenuOpen(false);
+                              }}
+                              className={`h-9 rounded-md text-[11px] font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#2563eb] text-white'
+                                  : 'bg-[#363d4d] text-slate-100 hover:bg-[#434c60]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="grid grid-cols-4 gap-1.5">
                       {EXPIRATION_PRESET_GRID.slice(0, 8).map((opt) => {
                         const active = durationSeconds === opt.seconds;

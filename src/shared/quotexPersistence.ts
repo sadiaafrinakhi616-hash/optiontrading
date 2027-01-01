@@ -424,7 +424,7 @@ export function quotexTradeDocToClosedTrade(docItem: QuotexTradeDoc): ClosedTrad
   const settledAt = docItem.settledAt ?? docItem.createdAtMs;
   const openedAt = docItem.openedAt ?? Math.max(0, settledAt - 60_000);
   const expiresAt = docItem.expiresAt ?? settledAt;
-  const durationSec = Math.max(30, Math.round((expiresAt - openedAt) / 1000)) as ClosedTrade['durationSeconds'];
+  const durationSec = Math.max(5, Math.round((expiresAt - openedAt) / 1000)) as ClosedTrade['durationSeconds'];
   const totalReturn =
     docItem.result === 'WIN'
       ? roundUsd(docItem.amount + docItem.pnl)

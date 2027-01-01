@@ -55,6 +55,8 @@ export type Timeframe =
   | '1d';
 export type BaseTimeframe = '15s' | '1m' | '5m';
 export type ExpirationSeconds =
+  | 5
+  | 15
   | 30
   | 60
   | 120
@@ -684,6 +686,12 @@ export function buildTradingViewWidgetUrl(
   return `https://www.tradingview-widget.com/embed-widget/advanced-chart/?locale=en#${encodeURIComponent(JSON.stringify(settings))}`;
 }
 
+export const OTC_FAST_EXPIRATION_PRESETS: readonly { label: string; seconds: ExpirationSeconds }[] = [
+  { label: '00:05', seconds: 5 },
+  { label: '00:15', seconds: 15 },
+  { label: '00:30', seconds: 30 },
+] as const;
+
 export const EXPIRATION_PRESET_GRID: readonly { label: string; seconds: ExpirationSeconds; spanCols?: number }[] = [
   { label: '01:00', seconds: 60 },
   { label: '02:00', seconds: 120 },
@@ -701,6 +709,8 @@ export const EXPIRATION_PRESET_GRID: readonly { label: string; seconds: Expirati
 ] as const;
 
 export const EXPIRATION_OPTIONS: readonly { label: string; seconds: ExpirationSeconds }[] = [
+  { label: '5s', seconds: 5 },
+  { label: '15s', seconds: 15 },
   { label: '30s', seconds: 30 },
   { label: '01:00', seconds: 60 },
   { label: '02:00', seconds: 120 },
@@ -1680,8 +1690,30 @@ export function isValidClockExpiryTimestamp(
 
 const VALID_EXPIRATION_SET = new Set<number>(EXPIRATION_OPTIONS.map((o) => o.seconds));
 
+export function isOtcFastExpiration(value: unknown): boolean {
+  return value === 5 || value === 15 || value === 30;
+}
+
 export function isValidExpiration(value: unknown): value is ExpirationSeconds {
   return typeof value === 'number' && VALID_EXPIRATION_SET.has(value);
+}
+
+export function getExpirationOptionsForSymbol(
+  symbol: AssetSymbol
+): readonly { label: string; seconds: ExpirationSeconds }[] {
+  if (isOtcSymbol(symbol)) {
+    return EXPIRATION_OPTIONS;
+  }
+  return EXPIRATION_PRESET_GRID;
+}
+
+export function isValidExpirationForSymbol(
+  value: unknown,
+  symbol: AssetSymbol
+): value is ExpirationSeconds {
+  if (!isValidExpiration(value)) return false;
+  if (isOtcFastExpiration(value) && !isOtcSymbol(symbol)) return false;
+  return true;
 }
 
 export function isValidAccountMode(value: unknown): value is AccountMode {
@@ -2000,6 +2032,9 @@ export function validateTradeOrder(params: {
     isValidClockExpiryTimestamp(params.expiresAt, params.nowMs);
   if (!hasValidClockExpiry && !isValidExpiration(params.durationSeconds)) {
     return { valid: false, error: 'Invalid expiration duration.' };
+  }
+  if (!hasValidClockExpiry && !isValidExpirationForSymbol(params.durationSeconds, params.symbol)) {
+    return { valid: false, error: '5s, 15s, and 30s expirations are available on OTC markets only.' };
   }
   if (hasValidClockExpiry && !isValidTradeDurationSeconds(params.durationSeconds)) {
     return { valid: false, error: 'Invalid expiration duration.' };

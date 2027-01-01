@@ -1346,7 +1346,7 @@ export async function fetchUserProfileAndTradesFromSupabaseRest(
           const openedAt = parseTimestampMs(row.opened_at) ?? Math.max(0, settledAt - 60_000);
           const expiresAt = parseTimestampMs(row.expires_at) ?? settledAt;
           const durationSeconds = Math.max(
-            30,
+            5,
             Math.round((expiresAt - openedAt) / 1000)
           ) as ClosedTrade['durationSeconds'];
           const rawSym = typeof row.symbol === 'string' ? row.symbol.trim() : '';

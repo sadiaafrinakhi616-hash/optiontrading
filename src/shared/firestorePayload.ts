@@ -2433,8 +2433,10 @@ export function cloudUserClosedTradeDocToItem(
       : outcome === 'TIE'
         ? amount
         : 0;
-  const rawDur = Math.max(30, Math.round((expiresAt - openedAt) / 1000));
-  const durationSeconds = (rawDur <= 30 ? 30 : rawDur <= 60 ? 60 : rawDur) as ExpirationSeconds;
+  const rawDur = Math.max(5, Math.round((expiresAt - openedAt) / 1000));
+  const durationSeconds = (
+    rawDur <= 5 ? 5 : rawDur <= 15 ? 15 : rawDur <= 30 ? 30 : rawDur <= 60 ? 60 : rawDur
+  ) as ExpirationSeconds;
   const accountType: AccountMode = isValidAccountMode(raw.accountType) ? raw.accountType : 'DEMO';
 
   return {
